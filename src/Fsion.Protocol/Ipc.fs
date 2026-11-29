@@ -24,12 +24,56 @@ let sanitizeName (name: string) =
             else '_')
     new String(mapped)
 
-let defaultEndpointName () =
-    "fsion-" + sanitizeName Environment.UserName + "-" + sanitizeName Fsion.Protocol.buildFingerprint
+module private WindowsIdentitySid =
+    [<DllImport("ntdll.dll", ExactSpelling = true)>]
+    extern int NtOpenProcessToken(nativeint processHandle, uint32 desiredAccess, nativeint& tokenHandle)
 
-let validateEndpointName (name: string) =
-    if name.Contains '\\' || name.Contains '/' then
-        raise (ArgumentException("pipe name must not contain path separators"))
+    [<DllImport("ntdll.dll", ExactSpelling = true)>]
+    extern int NtQueryInformationToken(nativeint tokenHandle, uint32 tokenInfoClass, nativeint tokenInfo, uint32 tokenInfoLength, uint32& returnLength)
+
+    [<DllImport("kernel32.dll", ExactSpelling = true)>]
+    extern bool CloseHandle(nativeint handle)
+
+    // Formats a binary Windows SID (Revision, SubAuthorityCount, 6-byte big-endian Authority, N * uint32 SubAuthorities)
+    // as "S-<rev>-<auth>-<sub0>-...". Purely uses ntdll/kernel32 so WindowsIdentity / advapi32 is never needed.
+    let currentTokenOwnerSid () : string option =
+        let mutable token = 0n
+        if NtOpenProcessToken(-1n, 0x0008u, &token) < 0 || token = 0n then
+            None
+        else
+            try
+                let mutable needed = 0u
+                let mutable len = 256u
+                let mutable buf = Marshal.AllocHGlobal(int len)
+                try
+                    let mutable st = NtQueryInformationToken(token, 4u, buf, len, &needed)
+                    if st = int 0xC0000023u && needed > len && needed <= 65536u then
+                        Marshal.FreeHGlobal(buf)
+                        len <- needed
+                        buf <- Marshal.AllocHGlobal(int len)
+                        st <- NtQueryInformationToken(token, 4u, buf, len, &needed)
+                    if st < 0 || needed < uint32 IntPtr.Size then
+                        None
+                    else
+                        let sidPtr = Marshal.ReadIntPtr(buf, 0)
+                        if sidPtr = 0n then
+                            None
+                        else
+                            let rev = Marshal.ReadByte(sidPtr, 0)
+                            let subCount = int (Marshal.ReadByte(sidPtr, 1))
+                            let mutable auth = 0UL
+                            for i in 0 .. 5 do
+                                auth <- (auth <<< 8) ||| uint64 (Marshal.ReadByte(sidPtr, 2 + i))
+                            let sb = StringBuilder(64)
+                            sb.Append('S').Append('-').Append(rev).Append('-').Append(auth) |> ignore
+                            for i in 0 .. subCount - 1 do
+                                let sub = uint32 (Marshal.ReadInt32(sidPtr, 8 + i * 4))
+                                sb.Append('-').Append(sub) |> ignore
+                            Some(sb.ToString())
+                finally
+                    Marshal.FreeHGlobal(buf)
+            finally
+                CloseHandle(token) |> ignore
 
 module private PosixSecurity =
     [<DllImport("libc", EntryPoint = "chmod", SetLastError = true)>]
@@ -46,6 +90,24 @@ module private PosixSecurity =
 
     let [<Literal>] LOCK_EX = 2
     let [<Literal>] LOCK_NB = 4
+
+let private defaultUserIdentity () =
+    if isWindows then
+        match WindowsIdentitySid.currentTokenOwnerSid () with
+        | Some sid -> sid
+        | None -> sanitizeName Environment.UserName
+    else
+        try
+            "u" + string (PosixSecurity.geteuid ())
+        with _ ->
+            sanitizeName Environment.UserName
+
+let defaultEndpointName () =
+    "fsion-" + defaultUserIdentity () + "-" + sanitizeName Fsion.Protocol.buildFingerprint
+
+let validateEndpointName (name: string) =
+    if name.Contains '\\' || name.Contains '/' then
+        raise (ArgumentException("pipe name must not contain path separators"))
 
 let private ensurePrivatePosixDirectory (dir: string) =
     if not isWindows then

@@ -96,7 +96,7 @@ try {
 
         $publishDir = Join-Path $repoRoot "artifacts/publish/fsion/$tfm"
         Invoke-Checked "build Zig hot-path shim ($tfm)" {
-            & (Join-Path $repoRoot 'eng/build-shim.ps1') -OutputDirectory $publishDir
+            & (Join-Path $repoRoot 'eng/build-shim.ps1') -OutputDirectory $publishDir -Framework $tfm
         }
 
         $native = Join-Path $publishDir $clientName

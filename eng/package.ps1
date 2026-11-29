@@ -134,15 +134,6 @@ Write-Host "runtime: $Runtime"
 Write-Host "framework: $Framework"
 Write-Host "bundle: $stage"
 
-# VS18's vcvarsall.bat calls vswhere.exe by bare name; without the Installer directory on
-# PATH that error text pollutes ILCompiler 10's findvcvarsall capture and corrupts link.exe.
-if ($IsWindows) {
-    $vsInstaller = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer'
-
-    if (Test-Path (Join-Path $vsInstaller 'vswhere.exe')) {
-        $env:PATH = "$vsInstaller$separator$env:PATH"
-    }
-}
 
 if (Test-Path -LiteralPath $stage) {
     Remove-Item -LiteralPath $stage -Recurse -Force
@@ -150,20 +141,15 @@ if (Test-Path -LiteralPath $stage) {
 
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-Invoke-DotnetPublish "dotnet publish src/fsion -c Release -f $Framework -r $Runtime (NativeAOT)" @(
-    'publish', (Join-Path $repoRoot 'src/fsion/fsion.fsproj'),
-    '-c', 'Release', '-f', $Framework, '-r', $Runtime, '-o', $stage
-)
-
 Invoke-DotnetPublish "dotnet publish src/fsiond -c Release -f $Framework -r $Runtime (framework-dependent ReadyToRun)" @(
     'publish', (Join-Path $repoRoot 'src/fsiond/fsiond.fsproj'),
     '-c', 'Release', '-f', $Framework, '-r', $Runtime, '--self-contained', 'false', '-p:PublishReadyToRun=true', '-o', $stage
 )
 
-Write-Host "==> build Zig hot-path shim ($Runtime)"
-& (Join-Path $repoRoot 'eng/build-shim.ps1') -OutputDirectory $stage -Runtime $Runtime -Framework $Framework -ProtocolAssembly (Join-Path $stage 'Fsion.Protocol.dll')
+Write-Host "==> build unified Zig client ($Runtime)"
+& (Join-Path $repoRoot 'eng/build-client.ps1') -OutputDirectory $stage -Runtime $Runtime -Framework $Framework -ProtocolAssembly (Join-Path $stage 'Fsion.Protocol.dll')
 if ($LASTEXITCODE -ne 0) {
-    throw "build-shim.ps1 failed with exit code $LASTEXITCODE"
+    throw "build-client.ps1 failed with exit code $LASTEXITCODE"
 }
 
 Get-ChildItem -LiteralPath $stage -Filter '*.pdb' | Remove-Item -Force
@@ -185,7 +171,7 @@ $bundleReadme = @"
 fsion $Framework for $Runtime
 =============================
 
-  $clientName   NativeAOT thin client (no .NET runtime required)
+  $clientName   Zero-CRT native Zig thin client (no .NET runtime required)
   $daemonName   fsiond daemon (framework-dependent; requires the $Framework runtime)
 
 Run a script from this directory:

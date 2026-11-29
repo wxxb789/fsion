@@ -1,0 +1,608 @@
+const std = @import("std");
+const common = @import("common.zig");
+const Buf = common.Buf;
+const is_linux = common.is_linux;
+const is_macos = common.is_macos;
+
+const AF_UNIX: u32 = 1;
+const SOCK_STREAM: u32 = 1;
+
+pub const ConnectResult = union(enum) {
+    connected: i32,
+    not_found,
+    security_rejected,
+};
+
+pub const ReadStatus = enum { ok, eof, timed_out };
+
+const SockAddrUnLinux = extern struct {
+    family: u16,
+    path: [108]u8,
+};
+
+const SockAddrUnMac = extern struct {
+    len: u8,
+    family: u8,
+    path: [104]u8,
+};
+
+extern "c" fn isatty(fd: i32) i32;
+extern "c" fn setsid() i32;
+extern "c" fn fork() i32;
+extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) i32;
+extern "c" fn nanosleep(req: *const std.posix.timespec, rem: ?*std.posix.timespec) i32;
+extern "c" fn clock_gettime(clk_id: i32, tp: *std.posix.timespec) i32;
+extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) i32;
+
+pub fn nowNs() i64 {
+    if (is_linux) {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(i64, ts.sec) * 1_000_000_000 + @as(i64, ts.nsec);
+    } else {
+        var ts: std.posix.timespec = undefined;
+        // macOS CLOCK_MONOTONIC = 6
+        _ = clock_gettime(6, &ts);
+        return @as(i64, ts.sec) * 1_000_000_000 + @as(i64, ts.nsec);
+    }
+}
+
+pub fn sleepMs(ms: u32) void {
+    if (is_linux) {
+        const req = std.os.linux.timespec{
+            .sec = @intCast(ms / 1000),
+            .nsec = @intCast((ms % 1000) * 1_000_000),
+        };
+        _ = std.os.linux.nanosleep(&req, null);
+    } else {
+        const req = std.posix.timespec{
+            .sec = @intCast(ms / 1000),
+            .nsec = @intCast((ms % 1000) * 1_000_000),
+        };
+        _ = nanosleep(&req, null);
+    }
+}
+
+pub fn getPid() u32 {
+    if (is_linux) {
+        return @intCast(std.os.linux.getpid());
+    } else {
+        return @intCast(std.c.getpid());
+    }
+}
+
+pub fn getEuid() u32 {
+    if (is_linux) {
+        return std.os.linux.geteuid();
+    } else {
+        return std.c.geteuid();
+    }
+}
+
+pub fn isStdinRedirected() bool {
+    if (is_linux) {
+        // TIOCGWINSZ (0x5413) succeeds iff fd 0 is a TTY.
+        var ws: [4]u16 = undefined;
+        const rc: isize = @bitCast(std.os.linux.ioctl(0, 0x5413, @intFromPtr(&ws)));
+        return rc < 0;
+    } else {
+        return isatty(0) == 0;
+    }
+}
+
+pub fn writeFd(fd: i32, data: []const u8) bool {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc: isize = if (is_linux)
+            @bitCast(std.os.linux.write(fd, data.ptr + off, data.len - off))
+        else
+            std.c.write(fd, data.ptr + off, data.len - off);
+        if (rc <= 0) {
+            if (is_linux and rc == -4) continue; // EINTR
+            return false;
+        }
+        off += @intCast(rc);
+    }
+    return true;
+}
+
+pub fn writeStdout(data: []const u8) void {
+    _ = writeFd(1, data);
+}
+
+pub fn writeStderr(data: []const u8) void {
+    _ = writeFd(2, data);
+}
+
+pub fn closeFd(fd: i32) void {
+    if (is_linux) {
+        _ = std.os.linux.close(fd);
+    } else {
+        _ = std.c.close(fd);
+    }
+}
+
+pub fn readFdSome(fd: i32, dst: []u8) isize {
+    while (true) {
+        const rc: isize = if (is_linux)
+            @bitCast(std.os.linux.read(fd, dst.ptr, dst.len))
+        else
+            std.c.read(fd, dst.ptr, dst.len);
+        if (is_linux and rc == -4) continue; // EINTR
+        return rc;
+    }
+}
+
+pub fn readAllStdin() []u8 {
+    var out = Buf{};
+    var tmp: [16384]u8 = undefined;
+    while (true) {
+        const rc = readFdSome(0, &tmp);
+        if (rc <= 0) break;
+        out.bytes(tmp[0..@intCast(rc)]);
+    }
+    const s = out.slice();
+    if (s.len >= 3 and s[0] == 0xEF and s[1] == 0xBB and s[2] == 0xBF) {
+        return out.data[3..out.len];
+    }
+    return out.data[0..out.len];
+}
+
+pub fn getEnvNonEmpty(env_block: [:null]const ?[*:0]const u8, name: []const u8) ?[]const u8 {
+    for (env_block) |maybe_entry| {
+        const entry = maybe_entry orelse break;
+        const s = std.mem.span(entry);
+        if (s.len > name.len and s[name.len] == '=' and std.mem.eql(u8, s[0..name.len], name)) {
+            const val = s[name.len + 1 ..];
+            if (val.len == 0) return null;
+            return val;
+        }
+    }
+    return null;
+}
+
+pub fn hasEnv(env_block: [:null]const ?[*:0]const u8, name: []const u8) bool {
+    return getEnvNonEmpty(env_block, name) != null;
+}
+
+pub fn getCwdSlice(buf: []u8) []const u8 {
+    if (is_linux) {
+        const rc: isize = @bitCast(std.os.linux.getcwd(buf.ptr, buf.len));
+        if (rc <= 0) return "";
+        return std.mem.sliceTo(buf, 0);
+    } else {
+        if (std.c.getcwd(buf.ptr, buf.len) == null) return "";
+        return std.mem.sliceTo(buf, 0);
+    }
+}
+
+pub fn writeCwd(req: *Buf) void {
+    var buf: [4096]u8 = undefined;
+    req.str(getCwdSlice(&buf));
+}
+
+pub fn writeEnv(env_block: [:null]const ?[*:0]const u8, req: *Buf) void {
+    var count: i32 = 0;
+    for (env_block) |maybe_entry| {
+        const entry = maybe_entry orelse break;
+        const s = std.mem.span(entry);
+        if (std.mem.indexOfScalar(u8, s, '=')) |eq| {
+            if (eq > 0) count += 1;
+        }
+    }
+    req.i32Le(count);
+    for (env_block) |maybe_entry| {
+        const entry = maybe_entry orelse break;
+        const s = std.mem.span(entry);
+        if (std.mem.indexOfScalar(u8, s, '=')) |eq| {
+            if (eq > 0) {
+                req.str(s[0..eq]);
+                req.str(s[eq + 1 ..]);
+            }
+        }
+    }
+}
+
+pub fn fileExists(path: []const u8) bool {
+    if (path.len == 0) return false;
+    var zbuf: [4096]u8 = undefined;
+    if (path.len >= zbuf.len) return false;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    const z: [*:0]const u8 = @ptrCast(&zbuf);
+    if (is_linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc: isize = @bitCast(std.os.linux.statx(
+            std.os.linux.AT.FDCWD,
+            z,
+            0,
+            .{ .TYPE = true },
+            &stx,
+        ));
+        if (rc < 0) return false;
+        return (stx.mode & 0o170000) != 0o040000;
+    } else {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstatat(std.c.AT.FDCWD, z, &st, 0) != 0) return false;
+        return (st.mode & 0o170000) != 0o040000;
+    }
+}
+
+pub fn getFullPath(path: []const u8) []u8 {
+    var raw = Buf{};
+    defer raw.deinit();
+    if (path.len > 0 and path[0] == '/') {
+        raw.bytes(path);
+    } else {
+        var cwd_buf: [4096]u8 = undefined;
+        const cwd = getCwdSlice(&cwd_buf);
+        raw.bytes(cwd);
+        if (cwd.len == 0 or cwd[cwd.len - 1] != '/') raw.u8Val('/');
+        raw.bytes(path);
+    }
+    // Lexical normalization of "." and ".." segments.
+    var parts: [256][]const u8 = undefined;
+    var part_count: usize = 0;
+    var it = std.mem.splitScalar(u8, raw.slice(), '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (part_count > 0) part_count -= 1;
+        } else if (part_count < parts.len) {
+            parts[part_count] = seg;
+            part_count += 1;
+        }
+    }
+    var out = Buf{};
+    if (part_count == 0) {
+        out.u8Val('/');
+    } else {
+        for (parts[0..part_count]) |seg| {
+            out.u8Val('/');
+            out.bytes(seg);
+        }
+    }
+    return out.data[0..out.len];
+}
+
+pub fn getExeDirectory(out: []u8) ?[]const u8 {
+    if (is_linux) {
+        const rc: isize = @bitCast(std.os.linux.readlink("/proc/self/exe", out.ptr, out.len - 1));
+        if (rc <= 0) return null;
+        var len: usize = @intCast(rc);
+        while (len > 0 and out[len - 1] != '/') len -= 1;
+        return out[0..len];
+    } else {
+        var sz: u32 = @intCast(out.len - 1);
+        if (_NSGetExecutablePath(out.ptr, &sz) != 0) return null;
+        var len = std.mem.indexOfScalar(u8, out[0..out.len], 0) orelse return null;
+        while (len > 0 and out[len - 1] != '/') len -= 1;
+        return out[0..len];
+    }
+}
+
+pub fn findDaemonBinary(env_block: [:null]const ?[*:0]const u8) ?[]u8 {
+    if (getEnvNonEmpty(env_block, "FSIOND_PATH")) |env_path| {
+        return common.dupBytes(env_path);
+    }
+    var dir_buf: [4096]u8 = undefined;
+    const dir = getExeDirectory(&dir_buf) orelse return null;
+    var b = Buf{};
+    b.bytes(dir);
+    b.bytes("fsiond");
+    if (fileExists(b.slice())) {
+        return b.data[0..b.len];
+    }
+    b.deinit();
+    return null;
+}
+
+pub fn spawnDetachedDaemon(daemon_path: []const u8, args: []const []const u8, env_block: [:null]const ?[*:0]const u8) bool {
+    var path_z_buf = Buf{};
+    defer path_z_buf.deinit();
+    path_z_buf.bytes(daemon_path);
+    path_z_buf.u8Val(0);
+    const path_z: [*:0]const u8 = @ptrCast(path_z_buf.data.ptr);
+
+    // Build null-terminated argv array (argv[0] = daemon_path).
+    const argv_raw = common.osAlloc((args.len + 2) * @sizeOf(?[*:0]const u8));
+    defer common.osFree(argv_raw);
+    const argv_ptrs: [*]?[*:0]const u8 = @ptrCast(@alignCast(argv_raw.ptr));
+    argv_ptrs[0] = path_z;
+
+    const arg_bufs_raw = common.osAlloc(args.len * @sizeOf(Buf));
+    defer common.osFree(arg_bufs_raw);
+    const arg_bufs: [*]Buf = @ptrCast(@alignCast(arg_bufs_raw.ptr));
+    for (args, 0..) |a, idx| {
+        arg_bufs[idx] = Buf{};
+        arg_bufs[idx].bytes(a);
+        arg_bufs[idx].u8Val(0);
+        argv_ptrs[idx + 1] = @ptrCast(arg_bufs[idx].data.ptr);
+    }
+    defer {
+        for (0..args.len) |idx| arg_bufs[idx].deinit();
+    }
+    argv_ptrs[args.len + 1] = null;
+    // Build directory path for chdir(daemon_dir) in child (parity with Ipc.fs).
+    var dir_end: usize = daemon_path.len;
+    while (dir_end > 0 and daemon_path[dir_end - 1] != '/') dir_end -= 1;
+    var dir_z_buf = Buf{};
+    defer dir_z_buf.deinit();
+    if (dir_end > 0) {
+        dir_z_buf.bytes(daemon_path[0..dir_end]);
+        dir_z_buf.u8Val(0);
+    }
+
+    const pid: isize = if (is_linux) @bitCast(std.os.linux.fork()) else fork();
+    if (pid < 0) return false;
+    if (pid > 0) return true;
+
+    // Child process: detach into new session, chdir to daemon dir, redirect stdio to /dev/null, exec daemon.
+    if (is_linux) {
+        _ = std.os.linux.setsid();
+        if (dir_z_buf.len > 1) _ = std.os.linux.chdir(@ptrCast(dir_z_buf.data.ptr));
+        const devnull: isize = @bitCast(std.os.linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0));
+        if (devnull >= 0) {
+            const dn: i32 = @intCast(devnull);
+            _ = std.os.linux.dup2(dn, 0);
+            _ = std.os.linux.dup2(dn, 1);
+            _ = std.os.linux.dup2(dn, 2);
+            if (dn > 2) _ = std.os.linux.close(dn);
+        }
+        _ = std.os.linux.execve(path_z, @ptrCast(argv_ptrs), @ptrCast(env_block.ptr));
+        std.os.linux.exit_group(127);
+    } else {
+        _ = setsid();
+        if (dir_z_buf.len > 1) _ = std.c.chdir(@ptrCast(dir_z_buf.data.ptr));
+        const dn = std.c.open("/dev/null", .{ .ACCMODE = .RDWR });
+        if (dn >= 0) {
+            _ = std.c.dup2(dn, 0);
+            _ = std.c.dup2(dn, 1);
+            _ = std.c.dup2(dn, 2);
+            if (dn > 2) _ = std.c.close(dn);
+        }
+        _ = execv(path_z, @ptrCast(argv_ptrs));
+        std.c._exit(127);
+    }
+}
+
+pub fn formatDefaultEndpoint(fingerprint: []const u8, out: []u8) ?[]const u8 {
+    var uid_buf: [24]u8 = undefined;
+    const uid_s = common.formatU64(getEuid(), &uid_buf);
+    const total = 7 + uid_s.len + 1 + fingerprint.len;
+    if (total > out.len) return null;
+    var pos: usize = 0;
+    @memcpy(out[pos .. pos + 7], "fsion-u");
+    pos += 7;
+    @memcpy(out[pos .. pos + uid_s.len], uid_s);
+    pos += uid_s.len;
+    out[pos] = '-';
+    pos += 1;
+    @memcpy(out[pos .. pos + fingerprint.len], fingerprint);
+    pos += fingerprint.len;
+    return out[0..pos];
+}
+
+const DirCheck = enum { ok, missing, unsafe };
+
+fn verifyPrivateSocketDir(dir_z: [*:0]const u8) DirCheck {
+    const my_uid = getEuid();
+    if (is_linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc: isize = @bitCast(std.os.linux.statx(
+            std.os.linux.AT.FDCWD,
+            dir_z,
+            std.os.linux.AT.SYMLINK_NOFOLLOW,
+            .{ .TYPE = true, .MODE = true, .UID = true },
+            &stx,
+        ));
+        if (rc < 0) {
+            if (rc == -2 or rc == -20) return .missing;
+            return .unsafe;
+        }
+        if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID) return .unsafe;
+        if ((stx.mode & 0o170000) != 0o040000) return .unsafe;
+        if (stx.uid != my_uid) return .unsafe;
+        if ((stx.mode & 0o077) != 0) return .unsafe;
+        return .ok;
+    } else {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstatat(std.c.AT.FDCWD, dir_z, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) {
+            const err = std.c._errno().*;
+            if (err == 2 or err == 20) return .missing;
+            return .unsafe;
+        }
+        if ((st.mode & 0o170000) != 0o040000) return .unsafe;
+        if (st.uid != my_uid) return .unsafe;
+        if ((st.mode & 0o077) != 0) return .unsafe;
+        return .ok;
+    }
+}
+
+const SocketPathResult = union(enum) {
+    path: []const u8,
+    missing,
+    unsafe,
+};
+
+fn buildDirPath(base_root: []const u8, uid_s: []const u8, out: []u8) ?usize {
+    var root_len = base_root.len;
+    while (root_len > 1 and base_root[root_len - 1] == '/') root_len -= 1;
+    const total = root_len + 7 + uid_s.len;
+    if (total + 1 > out.len) return null;
+    var pos: usize = 0;
+    @memcpy(out[pos .. pos + root_len], base_root[0..root_len]);
+    pos += root_len;
+    @memcpy(out[pos .. pos + 7], "/fsion-");
+    pos += 7;
+    @memcpy(out[pos .. pos + uid_s.len], uid_s);
+    pos += uid_s.len;
+    out[pos] = 0;
+    return pos;
+}
+
+fn resolveSocketPath(env_block: [:null]const ?[*:0]const u8, endpoint: []const u8, out: []u8) SocketPathResult {
+    var uid_buf: [24]u8 = undefined;
+    const uid_s = common.formatU64(getEuid(), &uid_buf);
+
+    const base_root = getEnvNonEmpty(env_block, "XDG_RUNTIME_DIR") orelse getEnvNonEmpty(env_block, "TMPDIR") orelse "/tmp";
+
+    var san_buf = Buf{};
+    defer san_buf.deinit();
+    san_buf.ensure(endpoint.len);
+    for (endpoint) |c| san_buf.u8Val(common.sanitizeChar(c));
+    const san_s = san_buf.slice();
+
+    var dir_pos = buildDirPath(base_root, uid_s, out) orelse return .missing;
+    const direct_len = dir_pos + 1 + san_s.len + 5;
+
+    if (direct_len <= 100 and direct_len + 1 <= out.len) {
+        switch (verifyPrivateSocketDir(@ptrCast(out.ptr))) {
+            .ok => {},
+            .missing => return .missing,
+            .unsafe => return .unsafe,
+        }
+        out[dir_pos] = '/';
+        dir_pos += 1;
+        @memcpy(out[dir_pos .. dir_pos + san_s.len], san_s);
+        dir_pos += san_s.len;
+        @memcpy(out[dir_pos .. dir_pos + 5], ".sock");
+        dir_pos += 5;
+        out[dir_pos] = 0;
+        return .{ .path = out[0..dir_pos] };
+    }
+
+    // Long socket path (> 100 bytes): mirror Ipc.fs SHA-256 shortening ("fsion-<sha256[0..16]>.sock").
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(san_s, &digest, .{});
+    var hex_buf: [16]u8 = undefined;
+    const hash16 = common.formatHexLower(digest[0..8], &hex_buf);
+
+    // Check if base_dir + "/fsion-0123456789abcdef.sock" fits in <= 100 bytes; otherwise use /tmp/fsion-<uid>.
+    if (dir_pos + 28 > 100) {
+        dir_pos = buildDirPath("/tmp", uid_s, out) orelse return .missing;
+    }
+    if (dir_pos + 29 > out.len) return .missing;
+
+    switch (verifyPrivateSocketDir(@ptrCast(out.ptr))) {
+        .ok => {},
+        .missing => return .missing,
+        .unsafe => return .unsafe,
+    }
+    @memcpy(out[dir_pos .. dir_pos + 7], "/fsion-");
+    dir_pos += 7;
+    @memcpy(out[dir_pos .. dir_pos + 16], hash16);
+    dir_pos += 16;
+    @memcpy(out[dir_pos .. dir_pos + 5], ".sock");
+    dir_pos += 5;
+    out[dir_pos] = 0;
+    return .{ .path = out[0..dir_pos] };
+}
+
+pub fn connectEndpointOnce(env_block: [:null]const ?[*:0]const u8, endpoint: []const u8) ConnectResult {
+    var spath_buf: [128]u8 = undefined;
+    const spath = switch (resolveSocketPath(env_block, endpoint, &spath_buf)) {
+        .path => |p| p,
+        .missing => return .not_found,
+        .unsafe => return .security_rejected,
+    };
+    if (spath.len >= 104) return .not_found;
+    const fd_signed: isize = if (is_linux)
+        @bitCast(std.os.linux.socket(AF_UNIX, SOCK_STREAM | std.os.linux.SOCK.CLOEXEC, 0))
+    else
+        std.c.socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd_signed < 0) return .not_found;
+    const fd: i32 = @intCast(fd_signed);
+
+    if (is_macos) {
+        var addr = SockAddrUnMac{
+            .len = @intCast(2 + spath.len + 1),
+            .family = @intCast(AF_UNIX),
+            .path = @splat(0),
+        };
+        @memcpy(addr.path[0..spath.len], spath);
+        if (std.c.connect(fd, @ptrCast(&addr), addr.len) != 0) {
+            closeFd(fd);
+            return .not_found;
+        }
+    } else {
+        var addr = SockAddrUnLinux{
+            .family = @intCast(AF_UNIX),
+            .path = @splat(0),
+        };
+        @memcpy(addr.path[0..spath.len], spath);
+        const rc: isize = @bitCast(std.os.linux.connect(fd, @ptrCast(&addr), @intCast(2 + spath.len + 1)));
+        if (rc != 0) {
+            closeFd(fd);
+            return .not_found;
+        }
+    }
+    return .{ .connected = fd };
+}
+
+pub fn connectEndpointWithTimeout(env_block: [:null]const ?[*:0]const u8, endpoint: []const u8, timeout_ms: u32) ConnectResult {
+    const start_ns = nowNs();
+    const deadline_ns = start_ns + @as(i64, timeout_ms) * 1_000_000;
+    while (true) {
+        const res = connectEndpointOnce(env_block, endpoint);
+        switch (res) {
+            .connected, .security_rejected => return res,
+            .not_found => {},
+        }
+        if (nowNs() >= deadline_ns) return .not_found;
+        sleepMs(15);
+    }
+}
+
+pub fn pollConnOrStdin(conn_fd: i32, stdin_pending: bool, deadline_ns: ?i64) u32 {
+    var fds: [2]std.posix.pollfd = .{
+        .{ .fd = conn_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    const nfds: usize = if (stdin_pending) 2 else 1;
+    var timeout_ms: i32 = -1;
+    if (deadline_ns) |dl| {
+        const rem_ns = dl - nowNs();
+        if (rem_ns <= 0) return 4; // timeout bit
+        timeout_ms = @intCast(@min(@divTrunc(rem_ns + 999_999, 1_000_000), 0x7FFFFFFF));
+    }
+    const rc: isize = if (is_linux)
+        @bitCast(std.os.linux.poll(&fds, @intCast(nfds), timeout_ms))
+    else
+        std.c.poll(&fds, @intCast(nfds), timeout_ms);
+    if (rc == 0) return 4; // timeout
+    if (rc < 0) return 0;
+    var mask: u32 = 0;
+    if (fds[0].revents != 0) mask |= 1;
+    if (stdin_pending and fds[1].revents != 0) mask |= 2;
+    return mask;
+}
+
+fn readExactFd(fd: i32, dst: []u8, deadline_ns: ?i64) ReadStatus {
+    var off: usize = 0;
+    while (off < dst.len) {
+        if (deadline_ns) |dl| {
+            const mask = pollConnOrStdin(fd, false, dl);
+            if ((mask & 4) != 0) return .timed_out;
+            if ((mask & 1) == 0) return .eof;
+        }
+        const rc = readFdSome(fd, dst[off..]);
+        if (rc <= 0) return .eof;
+        off += @intCast(rc);
+    }
+    return .ok;
+}
+
+pub fn readFrameFd(fd: i32, out_buf: *[]u8, deadline_ns: ?i64) ReadStatus {
+    var hdr: [4]u8 = undefined;
+    const hst = readExactFd(fd, &hdr, deadline_ns);
+    if (hst != .ok) return hst;
+    const plen = std.mem.readInt(i32, &hdr, .little);
+    if (plen <= 0 or plen > 64 * 1024 * 1024) return .eof;
+    const ulen: usize = @intCast(plen);
+    if (out_buf.len < ulen) {
+        if (out_buf.len > 0) common.osFree(out_buf.*);
+        out_buf.* = common.osAlloc(ulen);
+    }
+    return readExactFd(fd, out_buf.*[0..ulen], deadline_ns);
+}

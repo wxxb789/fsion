@@ -175,8 +175,17 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
 
                 if options.Oneshot && not report.Wedged then
                     hooks.Stop ()
-            | Ping (preludePath, noPrelude) ->
-                hooks.EnsureWarm (Prelude.specOfOptions preludePath noPrelude)
+            | Ping (preludePath, noPrelude, workingDirectory, environment) ->
+                let spec =
+                    if noPrelude then
+                        Prelude.Spec.Bare
+                    elif preludePath.IsSome then
+                        Prelude.specOfOptions preludePath false
+                    else
+                        match Fsion.PreludeConfig.userPreludePathForEnvironment workingDirectory environment with
+                        | Some path -> Prelude.Spec.File(Path.GetFullPath path)
+                        | None -> Prelude.Spec.Builtin
+                hooks.EnsureWarm spec
                 sendResponse connection Pong
             | GetStatus -> sendResponseWithVersion requestVersion connection (Status(hooks.Status ()))
             | GetMetrics -> sendResponse connection (Metrics(hooks.Metrics ()))

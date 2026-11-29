@@ -13,25 +13,24 @@ Fast, Windows-first F# script execution (`fsion` NativeAOT thin CLI + `fsiond` C
 
 | Path | Kind | Purpose |
 |---|---|---|
-| `src/Fsion.Protocol` | F# library, `net10.0;net11.0` | Wire framing/DTOs (`Protocol.fs`) and local IPC (`Ipc.fs`: Windows named pipe, Unix domain socket, detached child-process spawn). Shared by both executables; keep AOT-clean. |
-| `src/fsion` | NativeAOT exe | Thin CLI: arg parsing, daemon discovery/auto-start, IPC client, stdout/stderr/exit passthrough. Never use F# `printf`/`sprintf`/`failwithf` here (AOT `MakeGenericMethod` trap). |
+| `src/Fsion.Protocol` | F# library, `net10.0;net11.0` | Wire framing/DTOs (`Protocol.fs`), prelude config (`Prelude.fs`), and local IPC (`Ipc.fs`: Windows named pipe, Unix domain socket, detached child-process spawn). |
+| `src/fsion-client` | Zig native exe | Standalone zero-CRT thin CLI (`main.zig`, `cli.zig`, `protocol.zig`, `json.zig`, `win32.zig`, `posix.zig`, `common.zig`): arg parsing, deterministic endpoint resolution, daemon auto-start/lifecycle, IPC client, `--json`, `--timeout`, stdout/stderr/exit passthrough. |
 | `src/fsiond` | CoreCLR exe | Reactor: endpoint listener, background-replenished collectible `FsiEvaluationSession` pool and process-state gate (`SessionHost.fs`), `AsyncLocal` console routing (`Ambient.fs`), prelude `exit` shadowing. |
-| `tests/Fsion.Tests` | xunit, `net10.0;net11.0` | Black-box tests driving the published `fsion` binary over real IPC against `dotnet fsi`; per-test `FSION_PIPE`/`FSIOND_PATH` isolation and per-test daemon shutdown. |
+| `tests/Fsion.Tests` | xunit, `net10.0;net11.0` | Black-box tests driving the built `fsion` binary over real IPC against `dotnet fsi`; per-test `FSION_PIPE`/`FSIOND_PATH` isolation and per-test daemon shutdown. |
 | `bench/` | python + json | Interleaved unseen-script benchmark harness (`run-bench.py`, `data.json`); generated scripts live under the gitignored `bench/.work/`. |
+| `eng/build-client.ps1` | script | Builds the cross-platform zero-CRT Zig client (`fsion`/`fsion.exe`) with build-time MVID fingerprint injection from `Fsion.Protocol.dll`. |
 | `eng/gate.ps1` | script | The runnable repository gate. |
-| `eng/package.ps1` | script | Host-RID distribution bundle build (NativeAOT `fsion` + framework-dependent ReadyToRun `fsiond`), fresh-temp smoke test, archive. |
+| `eng/package.ps1` | script | Host-RID distribution bundle build (zero-CRT Zig `fsion` + framework-dependent ReadyToRun `fsiond`), fresh-temp smoke test, archive. |
 | `.github/workflows/ci.yml` | workflow | 3-OS (`windows-latest`, `macos-latest`, `ubuntu-latest`) gate + packaging smoke test. |
 | `docs/plans/` | docs | Per-goal implementation-choice records. |
 | `docs/evidence/` | docs | Per-goal measured evidence records. |
 
 ## Build & Verification Rules
 
-- **Single gate**: `cd Q:/repos/fsion && pwsh -NoProfile -File eng/gate.ps1` builds Release (both TFMs), publishes NativeAOT `fsion` for `net10.0` and `net11.0` into `artifacts/publish/fsion/<tfm>/`, runs `dotnet test` per TFM, and checks LF hygiene. Tests resolve the published `fsion` and `src/fsiond/bin/Release/<tfm>/fsiond.exe`, so publish before testing.
-- **100% F# (`net10.0;net11.0`)**: Keep all product and test projects in F# under `Directory.Build.props` (`TreatWarningsAsErrors=true`, `Deterministic=true`).
+- **Single gate**: `cd Q:/repos/fsion && pwsh -NoProfile -File eng/gate.ps1` builds Release (both TFMs), builds the Zig `fsion` client for `net10.0` and `net11.0` into `artifacts/publish/fsion/<tfm>/`, runs `dotnet test` per TFM, and checks LF hygiene. Tests resolve `artifacts/publish/fsion/<tfm>/fsion(.exe)` and `src/fsiond/bin/Release/<tfm>/fsiond.exe`, so build before testing.
 - **Two shipping binaries**:
-  - `fsion`: NativeAOT (`PublishAot=true`) thin client with zero AOT/trim warnings and zero `printf` reflection traps (`MakeGenericMethod`).
-  - `fsiond`: CoreCLR reactor hosting `FSharp.Compiler.Service` over private local IPC (Windows Named Pipe on Windows; Unix Domain Socket on macOS/Linux).
-- **Windows AOT publish toolchain**: ILCompiler 10.0.15's `findvcvarsall.bat` captures VS18 `vcvarsall.bat` stderr; a bare `vswhere.exe` failure (`VS Installer` dir not on `PATH`) corrupts the captured `link.exe` path. `eng/gate.ps1` prepends `${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer` when `vswhere.exe` exists; keep that when scripting publishes elsewhere.
+  - `fsion`: zero-CRT native Zig thin client (`src/fsion-client/`, ~70–115 KB; Windows imports strictly `kernel32.dll` + `ntdll.dll`; Linux static zero-libc).
+  - `fsiond`: 100% F# CoreCLR reactor (`net10.0;net11.0`, `TreatWarningsAsErrors=true`, `Deterministic=true`) hosting `FSharp.Compiler.Service` over private local IPC (Windows Named Pipe on Windows; Unix Domain Socket on macOS/Linux).
 - **Zero temporary `.dll` writes on the hot path**: Evaluate scripts in memory (`Reflection.Emit` / `FsiEvaluationSession` with `--optimize- --multiemit-`) so Windows Defender never scans per-run binaries.
 - **Process & file hygiene in tests**:
   - Never kill processes globally by name (`taskkill /IM dotnet.exe`, `pkill -f dotnet`); isolate test daemon endpoints/pipes per test run and shut down only the test's own daemon instance.

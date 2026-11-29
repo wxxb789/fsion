@@ -516,12 +516,12 @@ pub fn connectEndpointOnce(env_block: [:null]const ?[*:0]const u8, endpoint: []c
 
     if (is_macos) {
         var addr = SockAddrUnMac{
-            .len = @intCast(2 + spath.len + 1),
+            .len = @intCast(@sizeOf(SockAddrUnMac)),
             .family = @intCast(AF_UNIX),
             .path = @splat(0),
         };
         @memcpy(addr.path[0..spath.len], spath);
-        if (std.c.connect(fd, @ptrCast(&addr), addr.len) != 0) {
+        if (std.c.connect(fd, @ptrCast(&addr), @intCast(@sizeOf(SockAddrUnMac))) != 0) {
             closeFd(fd);
             return .not_found;
         }

@@ -349,7 +349,7 @@ fn ensureDaemon(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]cons
         spawnDaemon(env_block, resolveIdleTtl(env_block, options), resolveSessionTtl(env_block, options), options, prelude_path, endpoint) catch |e| {
             return .{ .err = if (e == error.DaemonNotFound) "fsiond was not found next to fsion; set FSIOND_PATH" else "failed to start fsiond" };
         };
-        return switch (connectWithTimeout(env_block, endpoint, 30000)) {
+        return switch (connectWithTimeout(env_block, endpoint, 60000)) {
             .connected => |c| .{ .connected = c },
             .security_rejected => .{ .err = securityRefusedMessage() },
             .not_found => .{ .err = "timed out waiting for fsiond to start" },

@@ -92,8 +92,8 @@ type IsolationTests(output: ITestOutputHelper) =
             let taskB = Task.Run(fun () -> run directoryB)
             let resultA = taskA.Result
             let resultB = taskB.Result
-            Assert.Equal(0, resultA.ExitCode)
-            Assert.Equal(0, resultB.ExitCode)
+            Assert.True(resultA.ExitCode = 0, "resultA failed: " + resultA.Stderr)
+            Assert.True(resultB.ExitCode = 0, "resultB failed: " + resultB.Stderr)
             Assert.Equal("cwd=" + normalize directoryA, normalize (resultA.Stdout.TrimEnd('\r', '\n')))
             Assert.Equal("cwd=" + normalize directoryB, normalize (resultB.Stdout.TrimEnd('\r', '\n')))
         finally

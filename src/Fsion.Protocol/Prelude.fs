@@ -136,7 +136,7 @@ let userPreludePathFrom
 let userPreludePath () : string option = userPreludePathFrom true None environment
 
 let userPreludePathForEnvironment (workingDirectory: string) (snapshot: (string * string)[]) : string option =
-    userPreludePathFrom false (Some workingDirectory) (mapValue snapshot)
+    userPreludePathFrom true (Some workingDirectory) (mapValue snapshot)
 let cacheDirectory () : string =
     match environment CacheDirectoryEnvironmentVariable with
     | Some directory -> directory

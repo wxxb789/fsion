@@ -118,3 +118,31 @@ let ``hot-path Zig shim executes warm eval, file, and stdin without FSION_CONFIG
         let stdinRes = context.Run([ "-e"; stdinScript ], stdin = "first\nsecond\n", timeoutMs = 60000, extraEnv = hotEnv)
         Assert.True(stdinRes.ExitCode = 0, stdinRes.Stderr)
         Assert.Equal("first:second" + Environment.NewLine, stdinRes.Stdout))
+
+[<Fact>]
+let ``default endpoint Zig hot-path connects to default daemon without FSION_PIPE or fallback`` () =
+    let workingDirectory = createTempDir "zig-default-ep"
+    let env =
+        [ "FSION_PIPE", null
+          "FSIOND_PATH", fsiondBinary
+          "FSION_PRELUDE", null
+          "FSION_CONFIG_DIR", Path.Combine(workingDirectory, ".fsion-config")
+          "FSION_CACHE_DIR", Path.Combine(workingDirectory, ".fsion-cache") ]
+    try
+        // Warm up the default endpoint (computed identically by F# and Zig: fsion-<SID|uUID>-p6-<tfm>-<mvid8>)
+        let warm = runProcess fsionBinary [ "warmup" ] workingDirectory env None 120000
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        // Copy ONLY the Zig binary (no fsion-cli fallback next to it!) to prove the Zig shim
+        // resolves the default endpoint and executes directly against the default daemon.
+        let soloDir = Path.Combine(workingDirectory, "solo-zig")
+        Directory.CreateDirectory soloDir |> ignore
+        let soloBin = Path.Combine(soloDir, Path.GetFileName fsionBinary)
+        File.Copy(fsionBinary, soloBin, true)
+
+        let run = runProcess soloBin [ "-e"; "printfn \"DEFAULT_ZIG_OK\"" ] workingDirectory env None 60000
+        Assert.True(run.ExitCode = 0, "solo Zig default-endpoint run failed: " + run.Stderr)
+        Assert.Equal("DEFAULT_ZIG_OK" + Environment.NewLine, run.Stdout)
+    finally
+        runProcess fsionBinary [ "daemon"; "stop" ] workingDirectory env None 30000 |> ignore
+        tryDeleteDirectory workingDirectory

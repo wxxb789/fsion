@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_info = @import("build_info");
 
 const is_windows = builtin.os.tag == .windows;
 const is_linux = builtin.os.tag == .linux;
@@ -7,7 +8,7 @@ const is_macos = builtin.os.tag == .macos;
 
 const PROTOCOL_VERSION: i32 = 6;
 const VERSION_STR = "0.1.0";
-
+const BUILD_FINGERPRINT = build_info.BUILD_FINGERPRINT;
 // ---------------------------------------------------------------------------
 // Minimal cross-platform byte buffer backed by OS allocator (no std.Io init)
 // ---------------------------------------------------------------------------
@@ -111,6 +112,20 @@ fn rdVarU32(p: []const u8, off: *usize) ?u32 {
     }
     return null;
 }
+fn formatU64(val: u64, buf: []u8) []const u8 {
+    if (val == 0) {
+        buf[0] = '0';
+        return buf[0..1];
+    }
+    var v = val;
+    var idx: usize = buf.len;
+    while (v > 0) {
+        idx -= 1;
+        buf[idx] = @intCast('0' + (v % 10));
+        v /= 10;
+    }
+    return buf[idx..];
+}
 
 fn sanitizeChar(c: u8) u8 {
     if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.') {
@@ -125,7 +140,6 @@ fn hasPathSep(s: []const u8) bool {
     }
     return false;
 }
-
 // ---------------------------------------------------------------------------
 // Minimal OS allocator (zero CRT on Windows, page_allocator on POSIX)
 // ---------------------------------------------------------------------------
@@ -535,6 +549,72 @@ const win = if (is_windows) struct {
         return RtlEqualSid(remote_sid, local_sid) != 0;
     }
 
+    fn formatDefaultEndpoint(out: []u8) ?[]const u8 {
+        var token_opt: ?HANDLE = null;
+        if (NtOpenProcessToken(CURRENT_PROCESS, TOKEN_QUERY, &token_opt) < 0) return null;
+        const token = token_opt orelse return null;
+        defer _ = CloseHandle(token);
+
+        var tok_stack: [256]u8 align(8) = undefined;
+        var tok_needed: u32 = 0;
+        var tok_slice: []u8 = &tok_stack;
+        var tok_heap: []u8 = &.{};
+        defer if (tok_heap.len > 0) osFree(tok_heap);
+
+        var tst = NtQueryInformationToken(token, TOKEN_INFO_OWNER, tok_slice.ptr, @intCast(tok_slice.len), &tok_needed);
+        if (tst == STATUS_BUFFER_TOO_SMALL and tok_needed > tok_slice.len and tok_needed <= 65536) {
+            tok_heap = osAlloc(tok_needed);
+            tok_slice = tok_heap;
+            tst = NtQueryInformationToken(token, TOKEN_INFO_OWNER, tok_slice.ptr, @intCast(tok_slice.len), &tok_needed);
+        }
+        if (tst < 0 or tok_needed < @sizeOf(?*const anyopaque)) return null;
+
+        const local_owner_ptr: *const ?[*]const u8 = @ptrCast(@alignCast(tok_slice.ptr));
+        const sid = local_owner_ptr.* orelse return null;
+        const rev: u64 = sid[0];
+        const sub_count: usize = sid[1];
+        if (sub_count > 15) return null;
+        var auth: u64 = 0;
+        for (0..6) |bi| {
+            auth = (auth << 8) | @as(u64, sid[2 + bi]);
+        }
+
+        var pos: usize = 0;
+        const appendSlice = struct {
+            fn run(dst: []u8, p: *usize, s: []const u8) bool {
+                if (p.* + s.len > dst.len) return false;
+                @memcpy(dst[p.* .. p.* + s.len], s);
+                p.* += s.len;
+                return true;
+            }
+        }.run;
+
+        var num_buf: [24]u8 = undefined;
+        if (!appendSlice(out, &pos, "fsion-S-")) return null;
+        if (!appendSlice(out, &pos, formatU64(rev, &num_buf))) return null;
+        if (!appendSlice(out, &pos, "-")) return null;
+        if (!appendSlice(out, &pos, formatU64(auth, &num_buf))) return null;
+        for (0..sub_count) |si| {
+            const off = 8 + si * 4;
+            const sub = std.mem.readInt(u32, sid[off..][0..4], .little);
+            if (!appendSlice(out, &pos, "-")) return null;
+            if (!appendSlice(out, &pos, formatU64(sub, &num_buf))) return null;
+        }
+        if (!appendSlice(out, &pos, "-")) return null;
+        if (!appendSlice(out, &pos, BUILD_FINGERPRINT)) return null;
+        return out[0..pos];
+    }
+
+    fn isDriveRelativePath(s: []const u8) bool {
+        // Windows drive-relative path like "Q:.fsion-rel" (has "<letter>:" not followed by '\' or '/').
+        if (s.len < 2) return false;
+        const c0 = s[0];
+        const is_alpha = (c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z');
+        if (!is_alpha or s[1] != ':') return false;
+        if (s.len == 2) return true;
+        return s[2] != '\\' and s[2] != '/';
+    }
+
     fn connectEndpoint(endpoint: []const u8) ConnectResult {
         var path_utf8: [540]u8 = undefined;
         const pfx = "\\\\.\\pipe\\";
@@ -846,6 +926,22 @@ const posix = if (!is_windows) struct {
         return buf[idx..];
     }
 
+    fn formatDefaultEndpoint(out: []u8) ?[]const u8 {
+        var uid_buf: [16]u8 = undefined;
+        const uid_s = formatU32(getEuid(), &uid_buf);
+        const total = 7 + uid_s.len + 1 + BUILD_FINGERPRINT.len;
+        if (total > out.len) return null;
+        var pos: usize = 0;
+        @memcpy(out[pos .. pos + 7], "fsion-u");
+        pos += 7;
+        @memcpy(out[pos .. pos + uid_s.len], uid_s);
+        pos += uid_s.len;
+        out[pos] = '-';
+        pos += 1;
+        @memcpy(out[pos .. pos + BUILD_FINGERPRINT.len], BUILD_FINGERPRINT);
+        pos += BUILD_FINGERPRINT.len;
+        return out[0..pos];
+    }
     const DirCheck = enum { ok, missing, unsafe };
 
     fn verifyPrivateSocketDir(dir_z: [*:0]const u8) DirCheck {
@@ -1131,13 +1227,17 @@ pub fn main(init: std.process.Init.Minimal) void {
         osExit(0);
     }
 
-    // Custom prelude / config dir env -> defer to F# fsion-cli for exact prelude resolution
-    const has_prelude_env = if (is_windows)
-        (win.hasEnv("FSION_PRELUDE") or win.hasEnv("FSION_CONFIG_DIR"))
-    else
-        (posix.hasEnv(init.environ.block.slice, "FSION_PRELUDE") or posix.hasEnv(init.environ.block.slice, "FSION_CONFIG_DIR"));
-    if (has_prelude_env) fallbackCli(init);
-
+    // Explicit FSION_PRELUDE requires fail-fast file existence check before connecting -> fallback.
+    // FSION_CONFIG_DIR is resolved on the daemon from the request environment, EXCEPT Windows
+    // drive-relative paths ("Q:.fsion-rel") which depend on per-drive cwd not present in env snapshot.
+    const must_fallback_prelude = if (is_windows) blk: {
+        if (win.hasEnv("FSION_PRELUDE")) break :blk true;
+        if (win.getEnvUtf8("FSION_CONFIG_DIR")) |cfg_dir| {
+            if (win.isDriveRelativePath(cfg_dir)) break :blk true;
+        }
+        break :blk false;
+    } else posix.hasEnv(init.environ.block.slice, "FSION_PRELUDE");
+    if (must_fallback_prelude) fallbackCli(init);
     var pipe_opt: ?[]const u8 = null;
     var session_id: ?[]const u8 = null;
     var reset_flag = false;
@@ -1195,6 +1295,7 @@ pub fn main(init: std.process.Init.Minimal) void {
         if (all_ws) fallbackCli(init);
     }
 
+    var default_ep_buf: [192]u8 = undefined;
     const endpoint_name: []const u8 = blk: {
         if (pipe_opt) |p| {
             if (p.len == 0 or hasPathSep(p)) fallbackCli(init);
@@ -1205,7 +1306,11 @@ pub fn main(init: std.process.Init.Minimal) void {
             if (ep.len == 0 or hasPathSep(ep)) fallbackCli(init);
             break :blk ep;
         }
-        fallbackCli(init);
+        const def_ep = if (is_windows)
+            win.formatDefaultEndpoint(&default_ep_buf)
+        else
+            posix.formatDefaultEndpoint(&default_ep_buf);
+        break :blk def_ep orelse fallbackCli(init);
     };
 
     const conn = switch (if (is_windows)

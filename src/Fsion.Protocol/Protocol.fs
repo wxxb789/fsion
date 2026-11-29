@@ -4,7 +4,7 @@ open System
 open System.IO
 open System.Text
 
-let [<Literal>] ProtocolVersion = 6
+let [<Literal>] ProtocolVersion = 7
 
 let [<Literal>] PipeEnvironmentVariable = "FSION_PIPE"
 
@@ -119,7 +119,7 @@ type Request =
     | GetStatus
     | GetMetrics
     | Shutdown
-    | Ping of preludePath: string option * noPrelude: bool
+    | Ping of preludePath: string option * noPrelude: bool * workingDirectory: string * environment: (string * string)[]
     | StdinChunk of data: byte[] * eof: bool
 
 type Response =
@@ -166,7 +166,7 @@ let private writeRequestPayloadWithVersion (version: int) (writer: BinaryWriter)
     | GetStatus -> writer.Write 2uy
     | GetMetrics -> writer.Write 5uy
     | Shutdown -> writer.Write 3uy
-    | Ping (preludePath, noPrelude) ->
+    | Ping (preludePath, noPrelude, workingDirectory, environment) ->
         writer.Write 4uy
         writer.Write noPrelude
         writer.Write preludePath.IsSome
@@ -174,6 +174,12 @@ let private writeRequestPayloadWithVersion (version: int) (writer: BinaryWriter)
         match preludePath with
         | Some path -> writer.Write path
         | None -> ()
+
+        writer.Write workingDirectory
+        writer.Write environment.Length
+        for key, value in environment do
+            writer.Write key
+            writer.Write value
     | StdinChunk (data, eof) ->
         writer.Write 6uy
         writer.Write eof
@@ -331,7 +337,10 @@ let parseRequestWithVersion (payload: byte[]) : int * Request =
             let noPrelude = reader.ReadBoolean()
             let hasPrelude = reader.ReadBoolean()
             let preludePath = if hasPrelude then Some(reader.ReadString()) else None
-            version, Ping(preludePath, noPrelude)
+            let workingDirectory = if stream.Position < stream.Length then reader.ReadString() else ""
+            let envCount = if stream.Position < stream.Length then reader.ReadInt32() else 0
+            let environment = Array.init envCount (fun _ -> reader.ReadString(), reader.ReadString())
+            version, Ping(preludePath, noPrelude, workingDirectory, environment)
         | 6uy ->
             let eof = reader.ReadBoolean()
             let len = reader.ReadInt32()

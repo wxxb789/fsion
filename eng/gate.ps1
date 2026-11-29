@@ -71,16 +71,6 @@ function Assert-LineEndings {
 Push-Location $repoRoot
 
 try {
-    # VS18's vcvarsall.bat calls vswhere.exe by bare name; without the Installer
-    # directory on PATH that error text pollutes ILCompiler 10's findvcvarsall
-    # console capture and corrupts the link.exe path. No effect once resolvable.
-    if ($IsWindows) {
-        $vsInstaller = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer'
-
-        if (Test-Path (Join-Path $vsInstaller 'vswhere.exe')) {
-            $env:PATH = "$vsInstaller$separator$env:PATH"
-        }
-    }
 
     $buildArgs = @('build', 'fsion.slnx', '-c', 'Release') + $frameworkArgs
     Invoke-Checked "dotnet $($buildArgs -join ' ')" {
@@ -90,22 +80,18 @@ try {
     $clientName = if ($IsWindows) { 'fsion.exe' } else { 'fsion' }
 
     foreach ($tfm in $frameworks) {
-        Invoke-Checked "dotnet publish src/fsion -c Release -f $tfm" {
-            dotnet publish src/fsion -c Release -f $tfm @frameworkArgs
-        }
-
         $publishDir = Join-Path $repoRoot "artifacts/publish/fsion/$tfm"
-        Invoke-Checked "build Zig hot-path shim ($tfm)" {
-            & (Join-Path $repoRoot 'eng/build-shim.ps1') -OutputDirectory $publishDir -Framework $tfm
+        Invoke-Checked "build unified Zig client ($tfm)" {
+            & (Join-Path $repoRoot 'eng/build-client.ps1') -OutputDirectory $publishDir -Framework $tfm
         }
 
         $native = Join-Path $publishDir $clientName
 
         if (-not (Test-Path -LiteralPath $native)) {
-            throw "native fsion publish output missing: $native"
+            throw "native fsion client output missing: $native"
         }
 
-        Write-Host "native client published: $native"
+        Write-Host "native client built: $native"
     }
 
     foreach ($tfm in $frameworks) {

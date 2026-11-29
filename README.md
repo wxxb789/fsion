@@ -6,7 +6,7 @@ scripting — especially on Windows, where `dotnet fsi` pays roughly 2.6 seconds
 startup per invocation on loading `FSharp.Compiler.Service`, scanning SDK reference
 assemblies, and importing `FSharp.Core`.
 
-A NativeAOT thin client (`fsion`) talks over a private local IPC endpoint to a warm
+A tiny zero-CRT Zig thin client (`fsion`, ~70–115 KB) talks over a private local IPC endpoint to a warm
 CoreCLR reactor daemon (`fsiond`) that keeps a pool of pre-warmed, collectible
 `FSharp.Compiler.Service` sessions. Stateless runs claim a warm session in ~0 ms,
 evaluate the script in memory, and unload the collectible session; named sessions keep
@@ -91,12 +91,11 @@ captures the Visual Studio locator's stderr), prepend
 pwsh -NoProfile -File eng/package.ps1 -Framework net10.0
 ```
 
-Publishes the NativeAOT client and the framework-dependent ReadyToRun daemon side by side into
+Builds the zero-CRT Zig client (`eng/build-client.ps1`) and publishes the framework-dependent ReadyToRun daemon side by side into
 `artifacts/package/fsion-<rid>-<tfm>/`, archives it (`.zip`/`.tar.gz`), and runs the
 bundle end to end from a fresh temporary directory (warmup, script file, `Fsion` helpers,
 exit-code passthrough, `--json` diagnostics, daemon stop). `-Runtime <win-x64|linux-x64|osx-arm64>`
-defaults to the host RID; NativeAOT cannot cross-compile to another OS, so run the script
-on each OS (the 3-OS CI matrix does exactly that). ReadyToRun applies to this host-RID bundle;
+defaults to the host RID. ReadyToRun applies to this host-RID bundle;
 ordinary builds keep the standard framework-dependent daemon.
 
 ### 3-OS CI

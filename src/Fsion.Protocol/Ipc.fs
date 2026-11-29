@@ -17,11 +17,20 @@ type Endpoint = { Name: string }
 let isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
 
 let sanitizeName (name: string) =
-    let mapped =
-        name.ToCharArray()
-        |> Array.map (fun character ->
-            if Char.IsLetterOrDigit character || character = '-' || character = '_' || character = '.' then character
-            else '_')
+    // ASCII-only byte-aligned sanitization matching the standalone Zig client (common.sanitizeChar)
+    // so non-ASCII endpoint names (e.g. `--pipe café`) map to the exact same socket filename and hash.
+    let bytes = Encoding.UTF8.GetBytes name
+    let mapped = Array.zeroCreate<char> bytes.Length
+    for i in 0 .. bytes.Length - 1 do
+        let b = bytes.[i]
+        let isAsciiSafe =
+            (b >= byte 'a' && b <= byte 'z')
+            || (b >= byte 'A' && b <= byte 'Z')
+            || (b >= byte '0' && b <= byte '9')
+            || b = byte '-'
+            || b = byte '_'
+            || b = byte '.'
+        mapped.[i] <- if isAsciiSafe then char b else '_'
     new String(mapped)
 
 module private WindowsIdentitySid =
@@ -110,11 +119,13 @@ let validateEndpointName (name: string) =
         raise (ArgumentException("pipe name must not contain path separators"))
 
 let private ensurePrivatePosixDirectory (dir: string) =
-    if not isWindows then
+    if not (OperatingSystem.IsWindows()) then
         let info = DirectoryInfo dir
         if info.Exists && not (isNull info.LinkTarget) then
             raise (UnauthorizedAccessException("refusing symlinked POSIX socket directory: " + dir))
-        Directory.CreateDirectory dir |> ignore
+        // Create with 0700 atomically so a concurrent client polling for the newly spawned daemon
+        // never observes an intermediate umask (e.g. 0755) window before chmod.
+        Directory.CreateDirectory(dir, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute) |> ignore
         if PosixSecurity.chmod(dir, 0o700u) <> 0 then
             raise (UnauthorizedAccessException("failed to set 0700 permissions on POSIX socket directory: " + dir))
         let actualMode = File.GetUnixFileMode dir

@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-Builds the cross-platform Zig hot-path shim (`fsion` / `fsion.exe`) next to the NativeAOT F# fallback (`fsion-cli` / `fsion-cli.exe`).
+Builds the unified cross-platform zero-CRT Zig thin client (`fsion` / `fsion.exe`).
 #>
 [CmdletBinding()]
 param(
@@ -14,9 +14,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$shimSource = Join-Path $repoRoot 'src/fsion-shim/main.zig'
+$shimSource = Join-Path $repoRoot 'src/fsion-client/main.zig'
 
 function Resolve-ZigBinary {
     $cmd = Get-Command zig -ErrorAction SilentlyContinue
@@ -72,9 +71,8 @@ $clientName = if ($spec.IsWin) { 'fsion.exe' } else { 'fsion' }
 $fallbackName = if ($spec.IsWin) { 'fsion-cli.exe' } else { 'fsion-cli' }
 
 $clientPath = Join-Path $OutputDirectory $clientName
-$fallbackPath = Join-Path $OutputDirectory $fallbackName
-if (-not (Test-Path -LiteralPath $clientPath -PathType Leaf)) {
-    throw "expected NativeAOT client before installing Zig shim: $clientPath"
+if (-not (Test-Path -LiteralPath $OutputDirectory -PathType Container)) {
+    New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 }
 
 # Extract the exact 8-hex MVID prefix from the matching Fsion.Protocol.dll so Zig computes the
@@ -107,13 +105,13 @@ try {
 } finally {
     $fs.Dispose()
 }
-$fingerprint = "p6-$Framework-$mvidHex"
+$fingerprint = "p7-$Framework-$mvidHex"
 $buildInfoPath = Join-Path $OutputDirectory 'build_info.zig'
 $buildInfoContent = "pub const BUILD_FINGERPRINT = `"$fingerprint`";`n"
 [System.IO.File]::WriteAllText($buildInfoPath, $buildInfoContent, [System.Text.UTF8Encoding]::new($false))
-
-Move-Item -LiteralPath $clientPath -Destination $fallbackPath -Force
-
+if (Test-Path -LiteralPath $clientPath -PathType Leaf) {
+    Remove-Item -LiteralPath $clientPath -Force
+}
 $zigArgs = @(
     'build-exe',
     '-OReleaseSmall',
@@ -137,8 +135,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if (-not (Test-Path -LiteralPath $clientPath -PathType Leaf)) {
-    throw "Zig shim output missing: $clientPath"
+    throw "Zig client output missing: $clientPath"
 }
-
 $size = (Get-Item -LiteralPath $clientPath).Length
-Write-Host "zig shim ready: $clientPath ($size bytes; fallback: $fallbackName)"
+Write-Host "zig client ready: $clientPath ($size bytes; zero fallback)"

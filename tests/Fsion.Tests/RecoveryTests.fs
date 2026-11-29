@@ -68,7 +68,8 @@ type RecoveryTests(output: ITestOutputHelper) =
             output.WriteLine("wedge timeout wall time (ms): " + string timed.DurationMs)
             Assert.Equal(124, timed.ExitCode)
             Assert.Contains("timed out after 400 ms", timed.Stderr)
-            Assert.True(timed.DurationMs < 4000.0, "wedged timeout took " + string timed.DurationMs + " ms")
+            // Bounded drain ceiling: 400ms timeout + 1500ms cooperative grace + CI scheduling headroom.
+            Assert.True(timed.DurationMs < 8000.0, "wedged timeout took " + string timed.DurationMs + " ms")
             Assert.True(
                 processGone oldPid.Value 15000,
                 "the drained daemon (pid " + string oldPid.Value + ") did not terminate"

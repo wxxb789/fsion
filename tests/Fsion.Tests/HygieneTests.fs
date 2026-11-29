@@ -146,3 +146,36 @@ let ``default endpoint Zig hot-path connects to default daemon without FSION_PIP
     finally
         runProcess fsionBinary [ "daemon"; "stop" ] workingDirectory env None 30000 |> ignore
         tryDeleteDirectory workingDirectory
+
+[<Fact>]
+let ``unicode --pipe endpoint and Windows drive-relative FSION_CONFIG_DIR preserve env parity`` () =
+    let workingDirectory = createTempDir "unicode-pipe-env"
+    let unicodePipe = "fsion-café-" + Guid.NewGuid().ToString("N").Substring(0, 8)
+    let env =
+        [ "FSION_PIPE", unicodePipe
+          "FSIOND_PATH", fsiondBinary
+          "FSION_PRELUDE", null
+          "FSION_CONFIG_DIR", Path.Combine(workingDirectory, ".fsion-config")
+          "FSION_CACHE_DIR", Path.Combine(workingDirectory, ".fsion-cache") ]
+    try
+        let run = runProcess fsionBinary [ "-e"; "printfn \"UNICODE_PIPE_OK\"" ] workingDirectory env None 120000
+        Assert.True(run.ExitCode = 0, "unicode --pipe run failed: " + run.Stderr)
+        Assert.Equal("UNICODE_PIPE_OK" + Environment.NewLine, run.Stdout)
+
+        if OperatingSystem.IsWindows() then
+            let root = Path.GetPathRoot workingDirectory
+            if not (isNull root) && root.Length >= 2 && root.[1] = ':' then
+                let driveRel = root.Substring(0, 2) + ".fsion-rel-env-check"
+                let envCheck =
+                    runProcess
+                        fsionBinary
+                        [ "--no-prelude"; "-e"; "System.Console.Write(System.Environment.GetEnvironmentVariable(\"FSION_CONFIG_DIR\"))" ]
+                        workingDirectory
+                        (env @ [ "FSION_CONFIG_DIR", driveRel ])
+                        None
+                        60000
+                Assert.True(envCheck.ExitCode = 0, envCheck.Stderr)
+                Assert.Equal(driveRel, envCheck.Stdout)
+    finally
+        runProcess fsionBinary [ "daemon"; "stop" ] workingDirectory env None 30000 |> ignore
+        tryDeleteDirectory workingDirectory

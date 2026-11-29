@@ -319,7 +319,7 @@ pub fn writeCwd(req: *Buf) void {
     common.osFree(u);
 }
 
-pub fn writeEnv(req: *Buf, expand_drive_rel_config_dir: bool) void {
+pub fn writeEnv(req: *Buf) void {
     const block = GetEnvironmentStringsW() orelse {
         req.i32Le(0);
         return;
@@ -346,16 +346,7 @@ pub fn writeEnv(req: *Buf, expand_drive_rel_config_dir: bool) void {
             const k = utf16ToUtf8(block[p .. p + eq]);
             const v = utf16ToUtf8(block[p + eq + 1 .. p + entry_len]);
             req.str(k);
-            if (expand_drive_rel_config_dir and std.ascii.eqlIgnoreCase(k, "FSION_CONFIG_DIR") and isDriveRelativePath(v)) {
-                if (getFullPath(v)) |full| {
-                    req.str(full);
-                    common.osFree(full);
-                } else {
-                    req.str(v);
-                }
-            } else {
-                req.str(v);
-            }
+            req.str(v);
             common.osFree(k);
             common.osFree(v);
         }

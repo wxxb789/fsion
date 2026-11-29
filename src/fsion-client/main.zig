@@ -110,9 +110,31 @@ fn resolveExplicitPrelude(env_block: EnvSlice, options: cli.Options) PreludeReso
         b.bytes(raw_path);
         return .{ .err = b.slice() };
     }
+    // On Windows, a drive-relative FSION_CONFIG_DIR (e.g. "Q:.fsion-rel") depends on per-drive cwd
+    // that is not present in the environment snapshot. Resolve its prelude.fsx here into PreludePath
+    // while keeping the caller's original FSION_CONFIG_DIR value untouched in the env snapshot.
+    if (is_windows) {
+        if (win.getEnvUtf8("FSION_CONFIG_DIR")) |cfg_dir| {
+            defer common.osFree(cfg_dir);
+            if (win.isDriveRelativePath(cfg_dir)) {
+                if (win.getFullPath(cfg_dir)) |abs_dir| {
+                    defer common.osFree(abs_dir);
+                    var cand = Buf{};
+                    cand.bytes(abs_dir);
+                    if (abs_dir.len == 0 or (abs_dir[abs_dir.len - 1] != '\\' and abs_dir[abs_dir.len - 1] != '/')) {
+                        cand.u8Val('\\');
+                    }
+                    cand.bytes("prelude.fsx");
+                    if (fileExists(cand.slice())) {
+                        return .{ .ok = cand.slice() };
+                    }
+                    cand.deinit();
+                }
+            }
+        }
+    }
     return .{ .ok = null };
 }
-
 fn resolveEndpoint(env_block: EnvSlice, options: cli.Options, out_buf: []u8) ![]const u8 {
     if (options.pipe_name) |p| {
         if (common.hasPathSep(p)) return error.InvalidPipeName;
@@ -553,7 +575,7 @@ fn buildPingFrame(env_block: EnvSlice, prelude_path: ?[]const u8, no_prelude: bo
         req.u8Val(0);
     }
     if (is_windows) win.writeCwd(&req) else posix.writeCwd(&req);
-    if (is_windows) win.writeEnv(&req, true) else posix.writeEnv(env_block, &req);
+    if (is_windows) win.writeEnv(&req) else posix.writeEnv(env_block, &req);
     req.patchFrameLen();
     return req;
 }
@@ -577,7 +599,7 @@ fn buildExecuteFrame(
     req.i32Le(@intCast(1 + rest_args.len));
     req.str(first_arg);
     for (rest_args) |a| req.str(a);
-    if (is_windows) win.writeEnv(&req, true) else posix.writeEnv(env_block, &req);
+    if (is_windows) win.writeEnv(&req) else posix.writeEnv(env_block, &req);
     req.u8Val(if (options.json) 1 else 0);
     if (options.session_id) |sid| {
         req.u8Val(1);

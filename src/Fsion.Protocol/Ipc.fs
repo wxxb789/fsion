@@ -17,11 +17,20 @@ type Endpoint = { Name: string }
 let isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
 
 let sanitizeName (name: string) =
-    let mapped =
-        name.ToCharArray()
-        |> Array.map (fun character ->
-            if Char.IsLetterOrDigit character || character = '-' || character = '_' || character = '.' then character
-            else '_')
+    // ASCII-only byte-aligned sanitization matching the standalone Zig client (common.sanitizeChar)
+    // so non-ASCII endpoint names (e.g. `--pipe café`) map to the exact same socket filename and hash.
+    let bytes = Encoding.UTF8.GetBytes name
+    let mapped = Array.zeroCreate<char> bytes.Length
+    for i in 0 .. bytes.Length - 1 do
+        let b = bytes.[i]
+        let isAsciiSafe =
+            (b >= byte 'a' && b <= byte 'z')
+            || (b >= byte 'A' && b <= byte 'Z')
+            || (b >= byte '0' && b <= byte '9')
+            || b = byte '-'
+            || b = byte '_'
+            || b = byte '.'
+        mapped.[i] <- if isAsciiSafe then char b else '_'
     new String(mapped)
 
 module private WindowsIdentitySid =

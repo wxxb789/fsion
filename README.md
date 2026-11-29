@@ -14,30 +14,32 @@ bindings alive across agent turns.
 
 ## Measured performance
 
-Latest Windows `win-x64` (`net10.0`) benchmark on `CPC-lhan-XF3D0M` (post-Goal 0008, Goal 0009 harness): 30 interleaved rounds
-per workload after three warmups (`--phase-samples 12`, salt `fe94fc4a`).
+Latest Windows `win-x64` (`net10.0`) benchmark on `CPC-lhan-XF3D0M` (post-PR #16 unified zero-CRT Zig client, 115 KB): 30 interleaved rounds
+per workload after three warmups (`--phase-samples 12`, salt `a37cb21f`).
 Every round generated fresh F# / TS / JS / Python / PowerShell source and verified byte-identical stdout across all
 seven runners (`fsion`, `dotnet-fsi`, `bun`, `node`, `python`, `pwsh` 7.6 `-NoProfile`, `powershell` 5.1 `-NoProfile`), followed by a 12-script zero-gap burst.
 
 | Workload | `fsion` median | `bun` median | `node` median | `python` median | `powershell` 5.1 | `pwsh` 7.6 | `dotnet fsi` | `fsion` speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `hello` (fresh script) | **67.2 ms** | 60.0 ms | 88.2 ms | 55.0 ms | 341.1 ms | 596.4 ms | 3116.0 ms | **46.4x** vs `fsi`, **5.1x** vs PS 5.1, **8.9x** vs `pwsh` |
-| `typical` (JSON filter/sort + env) | **90.2 ms** | 60.1 ms | 80.5 ms | 77.7 ms | 650.7 ms | 685.4 ms | 3294.4 ms | **36.5x** vs `fsi`, **7.2x** vs PS 5.1, **7.6x** vs `pwsh` |
-| `diverse` (4 rotating variants) | **67.9 ms** | 62.4 ms | 80.4 ms | 52.0 ms | 349.7 ms | 528.0 ms | 3317.1 ms | **48.8x** vs `fsi`, **5.1x** vs PS 5.1, **7.8x** vs `pwsh` |
-| `burst` (12 zero-gap `typical`) | **71.2 ms** (max 87.9 ms) | 55.7 ms (max 227.6 ms) | — | — | 588.7 ms (max 736.6 ms) | 647.5 ms (max 826.3 ms) | — | **8.3x** vs PS 5.1, **9.1x** vs `pwsh`; 0 cold claims, 0 leaked sessions |
+| `hello` (fresh script) | **41.5 ms** | 63.0 ms | 87.6 ms | 52.6 ms | 381.0 ms | 551.8 ms | 3289.5 ms | **79.2x** vs `fsi`, **1.52x** vs `bun`, **1.27x** vs `python` |
+| `typical` (JSON filter/sort + env) | **56.8 ms** | 63.0 ms | 88.9 ms | 82.8 ms | 705.1 ms | 700.2 ms | 3564.5 ms | **62.7x** vs `fsi`, **1.11x** vs `bun`, **1.46x** vs `python` |
+| `diverse` (4 rotating variants) | **44.3 ms** | 63.9 ms | 89.6 ms | 53.9 ms | 375.2 ms | 542.1 ms | 3429.6 ms | **77.3x** vs `fsi`, **1.44x** vs `bun`, **1.22x** vs `python` |
+| `burst` (12 zero-gap `typical`) | **82.2 ms** (max 768.0 ms) | 63.3 ms (max 80.0 ms) | — | — | 581.6 ms (max 828.1 ms) | 622.8 ms (max 678.7 ms) | — | **7.1x** vs PS 5.1, **7.6x** vs `pwsh`; 0 cold claims, 0 leaked sessions |
 
-See the [Goal 0009 benchmark report](docs/evidence/0009-benchmark-report.md) and
-[Goal 0009 evidence](docs/evidence/0009-evidence.md) for full distributions, and the
-[Goal 0006 benchmark report](docs/evidence/0006-benchmark-report.md) (`9/9 PASS`, 5-runner `hello` 57.4 ms / `typical` 82.8 ms / `diverse` 60.2 ms) for the pre-0007 baseline.
+Overall AC-07 verdict: **PASS** (`typical` 62.7x faster than `dotnet fsi`, `0.903x` `bun`'s median).
+See the [unified Zig client benchmark report](docs/evidence/0010-benchmark-report.md) for full distributions,
+[performance experiments](docs/evidence/0010-perf-experiments.md), and the
+[Goal 0009 benchmark report](docs/evidence/0009-benchmark-report.md) for the pre-Zig NativeAOT baseline (`hello` 67.2 ms / `typical` 90.2 ms / `diverse` 67.9 ms).
 
 After the build and test gate has finished, run `python bench/run-bench.py` from the repository
 root. By default, exit 0 means the run completed and output parity held across all discovered runners
 (non-Windows hosts automatically skip Windows PowerShell 5.1). Never run the benchmark concurrently with
 the test suite.
+
 ## Architecture
 
 ```
-fsion  (NativeAOT, no CLR startup)          fsiond  (CoreCLR reactor)
+fsion  (Zero-CRT Zig, ~70-115 KB)          fsiond  (CoreCLR reactor)
   arg parsing, daemon discovery               named pipe (Windows) / Unix socket
   ── ExecuteRequest ───────────────────▶      pre-warmed collectible FSI session pool
   ◀── ExecutionResult / Response ────         AsyncLocal stdout/stderr routing
@@ -64,12 +66,10 @@ black-box testing seam are in
 ## Install
 
 Requirements: building the multi-targeted solution (`net10.0;net11.0`) from source requires
-the .NET 11 SDK (plus the .NET 10 runtime when running `net10.0` tests) and, for the
-NativeAOT client, a C/C++ toolchain for the host OS (Visual Studio 2022+/Build Tools on
-Windows, `clang` + `zlib1g-dev` on Linux, Xcode Command Line Tools on macOS). Running a
-pre-packaged bundle requires only the matching .NET 10 or .NET 11 runtime for `fsiond`
-(`fsion` itself is NativeAOT).
-
+the .NET 11 SDK (plus the .NET 10 runtime when running `net10.0` tests) and Zig `0.17.1`
+(for the standalone zero-CRT `fsion` client; no C/C++ toolchain or NativeAOT ILCompiler is needed).
+Running a pre-packaged bundle requires only the matching .NET 10 or .NET 11 runtime for `fsiond`
+(`fsion` itself is a standalone native binary).
 ```powershell
 git clone <this repository>; cd fsion
 dotnet build fsion.slnx -c Release

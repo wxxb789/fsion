@@ -372,7 +372,7 @@ def _run_once(runner: Runner, script: Path, work_dir: Path, env: dict, timeout: 
 
 
 def _read_metrics(endpoint: str, env: dict, timeout: float) -> dict:
-    protocol_version = 6
+    protocol_version = 7
     request = struct.pack("<iiB", 5, protocol_version, 5)
 
     def read_response(stream) -> list[int]:

@@ -16,8 +16,7 @@ let ``warm runs write no temporary dll files into the daemon temp directory`` ()
                   "TEMP", watchDirectory ]
 
             let warmup = context.Run([ "warmup" ], timeoutMs = 120000, extraEnv = extraEnvironment)
-            Assert.Equal(0, warmup.ExitCode)
-
+            Assert.True(warmup.ExitCode = 0, "warmup failed: " + warmup.Stderr)
             for round in 1 .. 3 do
                 let name = "run" + string round + ".fsx"
                 writeFile directory name ("printfn \"round-" + string round + "\"\n")

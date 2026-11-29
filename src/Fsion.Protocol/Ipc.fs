@@ -119,11 +119,13 @@ let validateEndpointName (name: string) =
         raise (ArgumentException("pipe name must not contain path separators"))
 
 let private ensurePrivatePosixDirectory (dir: string) =
-    if not isWindows then
+    if not (OperatingSystem.IsWindows()) then
         let info = DirectoryInfo dir
         if info.Exists && not (isNull info.LinkTarget) then
             raise (UnauthorizedAccessException("refusing symlinked POSIX socket directory: " + dir))
-        Directory.CreateDirectory dir |> ignore
+        // Create with 0700 atomically so a concurrent client polling for the newly spawned daemon
+        // never observes an intermediate umask (e.g. 0755) window before chmod.
+        Directory.CreateDirectory(dir, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute) |> ignore
         if PosixSecurity.chmod(dir, 0o700u) <> 0 then
             raise (UnauthorizedAccessException("failed to set 0700 permissions on POSIX socket directory: " + dir))
         let actualMode = File.GetUnixFileMode dir

@@ -14,7 +14,7 @@ bindings alive across agent turns.
 
 ## Measured performance
 
-Latest Windows `win-x64` (`net10.0`) benchmark on `CPC-lhan-XF3D0M` (post-PR #16 unified zero-CRT Zig client, 115 KB): 30 interleaved rounds
+Latest Windows `win-x64` (`net10.0`) benchmark on `win-x64-dev` (post-PR #16 unified zero-CRT Zig client, 115 KB): 30 interleaved rounds
 per workload after three warmups (`--phase-samples 12`, salt `a37cb21f`).
 Every round generated fresh F# / TS / JS / Python / PowerShell source and verified byte-identical stdout across all
 seven runners (`fsion`, `dotnet-fsi`, `bun`, `node`, `python`, `pwsh` 7.6 `-NoProfile`, `powershell` 5.1 `-NoProfile`), followed by a 12-script zero-gap burst.

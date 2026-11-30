@@ -7,7 +7,7 @@ Implementation choices: [../plans/2026-11-22-goal-0002-implementation-choices.md
 
 | Item | Value |
 |---|---|
-| Host | `CPC-lhan-XF3D0M` (Microsoft Windows 11 Enterprise 10.0.26300.0) |
+| Host | `win-x64-dev` (Microsoft Windows 11 Enterprise 10.0.26300.0) |
 | Base commit | `de3468eaa950e261c3649758e22f992be8bcfec8` (goal 0002 tree uncommitted on top) |
 | .NET SDK | 11.0.100 |
 | `dotnet fsi` | F# Interactive 15.2.101.0 (F# 11.0) |

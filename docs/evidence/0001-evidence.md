@@ -7,7 +7,7 @@ Implementation choices: [../plans/2026-11-22-goal-0001-implementation-choices.md
 
 | Item | Value |
 |---|---|
-| Host | `CPC-lhan-XF3D0M` (Microsoft Windows NT 10.0.26300.0) |
+| Host | `win-x64-dev` (Microsoft Windows NT 10.0.26300.0) |
 | Base commit | `af0ad553ba517c99d7e75117a8655f56e710cb24` (goal 0001 tree uncommitted on top) |
 | .NET SDK | 11.0.100 |
 | Shared runtimes | `Microsoft.NETCore.App` 10.0.15 and 11.0.0 |

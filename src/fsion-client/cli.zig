@@ -6,6 +6,7 @@ pub const Input = union(enum) {
     run_script: struct { path: []const u8, args: [][]const u8 },
     run_eval: struct { code: []const u8, args: [][]const u8 },
     run_stdin: struct { args: [][]const u8 },
+    batch,
     warmup,
     daemon_start,
     daemon_stop,
@@ -41,10 +42,10 @@ pub const USAGE: []const u8 =
     "  fsion [options] <script.fsx> [args...]\n" ++
     "  fsion [options] -e <code> [args...]\n" ++
     "  fsion [options] - [args...]\n" ++
+    "  fsion [options] batch\n" ++
     "  fsion [options] warmup\n" ++
     "  fsion [options] daemon <start|stop|restart|status>\n" ++
     "\n" ++
-    "Options:\n" ++
     "  --no-daemon           run a single-shot daemon for this invocation only\n" ++
     "  --json                emit a structured JSON result instead of raw streams\n" ++
     "  --pipe <name>         daemon endpoint name (env: FSION_PIPE)\n" ++
@@ -158,6 +159,8 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
         } else if (std.mem.eql(u8, arg, "--no-prelude")) {
             options.no_prelude = true;
             index += 1;
+        } else if (std.mem.eql(u8, arg, "batch")) {
+            outcome = .{ .ok = .{ .options = options, .input = .batch } };
         } else if (std.mem.eql(u8, arg, "warmup")) {
             outcome = .{ .ok = .{ .options = options, .input = .warmup } };
         } else if (std.mem.eql(u8, arg, "daemon")) {
@@ -205,6 +208,9 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             }
             if (ok.options.session_id != null and ok.options.no_daemon) {
                 return .{ .err = "--no-daemon cannot be combined with --session <id>" };
+            }
+            if (ok.input == .batch and ok.options.no_daemon) {
+                return .{ .err = "--no-daemon cannot be combined with batch" };
             }
             if (ok.options.no_prelude and ok.options.prelude_path != null) {
                 return .{ .err = "--no-prelude cannot be combined with --prelude <path>" };

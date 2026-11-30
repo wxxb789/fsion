@@ -793,7 +793,7 @@ pub fn readFramePipe(h: HANDLE, ev: HANDLE, out_buf: *[]u8, deadline_ns: ?i64) R
     return readExactPipe(h, ev, out_buf.*[0..ulen], deadline_ns);
 }
 
-fn readStdinSome(dst: []u8) usize {
+pub fn readStdinSome(dst: []u8) usize {
     const h = GetStdHandle(STD_INPUT_HANDLE) orelse return 0;
     if (h == INVALID_HANDLE_VALUE) return 0;
     var got: u32 = 0;

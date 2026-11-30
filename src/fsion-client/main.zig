@@ -364,7 +364,7 @@ const Delivery = union(enum) {
     delivered: struct { resp: protocol.Response, raw_buf: []u8, diags: []protocol.Diagnostic },
 };
 
-fn sendAndReceive(conn: Conn, frame: []const u8, timeout_ms: ?i32) Delivery {
+fn sendAndReceiveImpl(conn: Conn, frame: []const u8, timeout_ms: ?i32, allow_stdin: bool) Delivery {
     const deadline_ns: ?i64 = if (timeout_ms) |t| blk: {
         if (t <= 0) break :blk null;
         // Last-resort client safety net matching Program.fs: timeoutMs + 30000ms.
@@ -402,6 +402,16 @@ fn sendAndReceive(conn: Conn, frame: []const u8, timeout_ms: ?i32) Delivery {
             const resp = protocol.parseResponse(resp_buf, &diags);
             switch (resp) {
                 .stdin_read_request => |raw_max| {
+                    if (!allow_stdin) {
+                        var eof_chunk = protocol.buildStdinChunkFrame(&.{}, true);
+                        const ok = win.writeAllPipe(conn, write_ev, eof_chunk.slice());
+                        eof_chunk.deinit();
+                        if (!ok) {
+                            if (resp_buf.len > 0) common.osFree(resp_buf);
+                            return .no_response;
+                        }
+                        continue;
+                    }
                     const clamped: usize = if (raw_max <= 0) 4096 else @min(@as(usize, @intCast(raw_max)), 65536);
                     if (!stdin_worker.enqueue(clamped)) {
                         if (resp_buf.len > 0) common.osFree(resp_buf);
@@ -422,7 +432,7 @@ fn sendAndReceive(conn: Conn, frame: []const u8, timeout_ms: ?i32) Delivery {
         var resp_buf: []u8 = &.{};
         var posix_stdin_pending: usize = 0;
         while (true) {
-            if (posix_stdin_pending > 0) {
+            if (allow_stdin and posix_stdin_pending > 0) {
                 const ready = posix.pollConnOrStdin(conn, true, deadline_ns);
                 if ((ready & 4) != 0) {
                     if (resp_buf.len > 0) common.osFree(resp_buf);
@@ -453,6 +463,16 @@ fn sendAndReceive(conn: Conn, frame: []const u8, timeout_ms: ?i32) Delivery {
             const resp = protocol.parseResponse(resp_buf, &diags);
             switch (resp) {
                 .stdin_read_request => |raw_max| {
+                    if (!allow_stdin) {
+                        var eof_chunk = protocol.buildStdinChunkFrame(&.{}, true);
+                        const ok = posix.writeFd(conn, eof_chunk.slice());
+                        eof_chunk.deinit();
+                        if (!ok) {
+                            if (resp_buf.len > 0) common.osFree(resp_buf);
+                            return .no_response;
+                        }
+                        continue;
+                    }
                     const clamped: usize = if (raw_max <= 0) 4096 else @min(@as(usize, @intCast(raw_max)), 65536);
                     posix_stdin_pending = clamped;
                     continue;
@@ -466,6 +486,274 @@ fn sendAndReceive(conn: Conn, frame: []const u8, timeout_ms: ?i32) Delivery {
             }
         }
     }
+}
+
+fn sendAndReceive(conn: Conn, frame: []const u8, timeout_ms: ?i32) Delivery {
+    return sendAndReceiveImpl(conn, frame, timeout_ms, true);
+}
+const StdinLineReader = struct {
+    buf: Buf = .{},
+    pos: usize = 0,
+    eof: bool = false,
+
+    fn deinit(self: *StdinLineReader) void {
+        self.buf.deinit();
+    }
+
+    fn nextLine(self: *StdinLineReader) ?[]const u8 {
+        while (true) {
+            if (self.pos < self.buf.len) {
+                const rem = self.buf.data[self.pos..self.buf.len];
+                if (std.mem.indexOfScalar(u8, rem, '\n')) |nl| {
+                    var line = rem[0..nl];
+                    self.pos += nl + 1;
+                    if (line.len > 0 and line[line.len - 1] == '\r') {
+                        line = line[0 .. line.len - 1];
+                    }
+                    return line;
+                }
+            }
+            if (self.eof) {
+                if (self.pos < self.buf.len) {
+                    var line = self.buf.data[self.pos..self.buf.len];
+                    self.pos = self.buf.len;
+                    if (line.len > 0 and line[line.len - 1] == '\r') {
+                        line = line[0 .. line.len - 1];
+                    }
+                    return line;
+                }
+                return null;
+            }
+            if (self.pos > 0) {
+                const leftover = self.buf.len - self.pos;
+                if (leftover > 0) {
+                    std.mem.copyForwards(u8, self.buf.data[0..leftover], self.buf.data[self.pos..self.buf.len]);
+                }
+                self.buf.len = leftover;
+                self.pos = 0;
+            }
+            var tmp: [8192]u8 = undefined;
+            const got: usize = if (is_windows)
+                win.readStdinSome(&tmp)
+            else blk: {
+                const rc = posix.readFdSome(0, &tmp);
+                break :blk if (rc > 0) @intCast(rc) else 0;
+            };
+            if (got == 0) {
+                self.eof = true;
+            } else {
+                self.buf.bytes(tmp[0..got]);
+            }
+        }
+    }
+};
+
+fn emitBatchLine(id: ?[]const u8, elapsed_ms: f64, res: protocol.ExecutionResult) void {
+    var jbuf = Buf{};
+    defer jbuf.deinit();
+    json.formatExecutionResultWithId(&jbuf, id, elapsed_ms, res);
+    jbuf.u8Val('\n');
+    writeStdout(jbuf.slice());
+}
+
+fn emitBatchError(id: ?[]const u8, elapsed_ms: f64, message: []const u8) void {
+    var msg_buf = Buf{};
+    defer msg_buf.deinit();
+    msg_buf.bytes("fsion: ");
+    msg_buf.bytes(message);
+    msg_buf.bytes(common.NEWLINE);
+    emitBatchLine(id, elapsed_ms, .{
+        .exit_code = 1,
+        .stdout = "",
+        .stderr = msg_buf.slice(),
+        .timed_out = false,
+        .diagnostics = &.{},
+    });
+}
+
+fn runBatch(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]const u8, endpoint: []const u8) i32 {
+    var cached_env = Buf{};
+    defer cached_env.deinit();
+    if (is_windows) win.writeEnv(&cached_env) else posix.writeEnv(env_block, &cached_env);
+
+    var default_cwd_buf: [4096]u8 = undefined;
+    const default_cwd: []const u8 = if (is_windows)
+        win.getCwdUtf8()
+    else
+        posix.getCwdSlice(&default_cwd_buf);
+    defer if (is_windows) common.osFree(@constCast(default_cwd));
+
+    var reader = StdinLineReader{};
+    defer reader.deinit();
+
+    var first_line = true;
+    while (reader.nextLine()) |raw_line| {
+        var line = raw_line;
+        if (first_line) {
+            first_line = false;
+            if (line.len >= 3 and line[0] == 0xEF and line[1] == 0xBB and line[2] == 0xBF) {
+                line = line[3..];
+            }
+        }
+        if (common.isBlank(line)) continue;
+
+        const item_start_ns = nowNs();
+        var item = switch (json.parseBatchLine(line)) {
+            .err => |msg| {
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                emitBatchError(null, elapsed_ms, msg);
+                continue;
+            },
+            .ok => |v| v,
+        };
+        defer item.deinit();
+
+        const eff_session: ?[]const u8 = item.session orelse base_options.session_id;
+        const eff_reset: bool = item.reset orelse base_options.reset;
+        if (eff_reset and eff_session == null) {
+            const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+            emitBatchError(item.id, elapsed_ms, "reset requires session");
+            continue;
+        }
+
+        const eff_no_prelude: bool = item.no_prelude orelse base_options.no_prelude;
+        if (eff_no_prelude and item.prelude != null) {
+            const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+            emitBatchError(item.id, elapsed_ms, "noPrelude cannot be combined with prelude");
+            continue;
+        }
+
+        var owned_prelude: ?[]u8 = null;
+        defer if (owned_prelude) |p| common.osFree(p);
+        const eff_prelude: ?[]const u8 = if (eff_no_prelude)
+            null
+        else if (item.prelude) |raw_p| blk: {
+            const full = getFullPath(raw_p) orelse {
+                var em = Buf{};
+                defer em.deinit();
+                em.bytes("prelude file not found: ");
+                em.bytes(raw_p);
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                emitBatchError(item.id, elapsed_ms, em.slice());
+                continue;
+            };
+            if (!fileExists(full)) {
+                common.osFree(full);
+                var em = Buf{};
+                defer em.deinit();
+                em.bytes("prelude file not found: ");
+                em.bytes(raw_p);
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                emitBatchError(item.id, elapsed_ms, em.slice());
+                continue;
+            }
+            owned_prelude = full;
+            break :blk full;
+        } else base_prelude;
+
+        const eff_timeout: ?i32 = item.timeout_ms orelse base_options.timeout_ms;
+        const eff_cwd: []const u8 = item.cwd orelse default_cwd;
+        const mode: []const u8 = if (item.code != null) "eval" else "file";
+        const source: []const u8 = item.code orelse item.file.?;
+        const first_arg: []const u8 = if (item.code != null) "eval.fsx" else item.file.?;
+
+        var frame = Buf{};
+        defer frame.deinit();
+        frame.i32Le(0);
+        frame.i32Le(common.PROTOCOL_VERSION);
+        frame.u8Val(1); // Execute
+        frame.str(mode);
+        frame.str(source);
+        frame.str(eff_cwd);
+        frame.i32Le(@intCast(1 + item.args.len));
+        frame.str(first_arg);
+        for (item.args) |a| frame.str(a);
+        frame.bytes(cached_env.slice());
+        frame.u8Val(1); // Always include diagnostics in batch NDJSON responses.
+        if (eff_session) |sid| {
+            frame.u8Val(1);
+            frame.str(sid);
+        } else {
+            frame.u8Val(0);
+        }
+        frame.u8Val(if (eff_reset) 1 else 0);
+        frame.i32Le(eff_timeout orelse 0);
+        frame.u8Val(if (eff_no_prelude) 1 else 0);
+        if (eff_prelude) |pp| {
+            frame.u8Val(1);
+            frame.str(pp);
+        } else {
+            frame.u8Val(0);
+        }
+        frame.patchFrameLen();
+
+        var attempt: usize = 0;
+        var delivered = false;
+        while (attempt < 2 and !delivered) : (attempt += 1) {
+            const conn: Conn = blk: {
+                if (attempt == 0) {
+                    switch (connectOnce(env_block, endpoint)) {
+                        .connected => |c| break :blk c,
+                        .security_rejected => {
+                            const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                            emitBatchError(item.id, elapsed_ms, securityRefusedMessage());
+                            delivered = true;
+                            break :blk undefined;
+                        },
+                        .not_found => {},
+                    }
+                }
+                switch (ensureDaemon(env_block, base_options, eff_prelude, endpoint)) {
+                    .connected => |c| break :blk c,
+                    .err => |msg| {
+                        const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                        emitBatchError(item.id, elapsed_ms, msg);
+                        delivered = true;
+                        break :blk undefined;
+                    },
+                }
+            };
+            if (delivered) break;
+
+            const delivery = sendAndReceiveImpl(conn, frame.slice(), eff_timeout, false);
+            closeConn(conn);
+            if (delivery == .not_delivered and attempt == 0) continue;
+
+            const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+            switch (delivery) {
+                .delivered => |del| {
+                    defer {
+                        protocol.freeDiagnostics(del.diags);
+                        if (del.raw_buf.len > 0) common.osFree(del.raw_buf);
+                    }
+                    switch (del.resp) {
+                        .executed => |ex| emitBatchLine(item.id, elapsed_ms, ex),
+                        .failure => |msg| emitBatchError(item.id, elapsed_ms, msg),
+                        else => emitBatchError(item.id, elapsed_ms, "unexpected daemon response"),
+                    }
+                },
+                .no_response => emitBatchError(item.id, elapsed_ms, "fsiond closed the connection without a response"),
+                .not_delivered => emitBatchError(item.id, elapsed_ms, "fsiond did not accept the request"),
+                .deadline_expired => |tms| {
+                    var msg = Buf{};
+                    defer msg.deinit();
+                    msg.bytes("fsion: script timed out after ");
+                    msg.appendI64(tms);
+                    msg.bytes(" ms");
+                    msg.bytes(common.NEWLINE);
+                    emitBatchLine(item.id, elapsed_ms, .{
+                        .exit_code = common.TIMEOUT_EXIT_CODE,
+                        .stdout = "",
+                        .stderr = msg.slice(),
+                        .timed_out = true,
+                        .diagnostics = &.{},
+                    });
+                },
+            }
+            delivered = true;
+        }
+    }
+    return 0;
 }
 
 fn sendControlWithFallback(env_block: EnvSlice, endpoint: []const u8, is_shutdown: bool) ?struct { resp: protocol.Response, raw_buf: []u8, diags: []protocol.Diagnostic } {
@@ -975,6 +1263,7 @@ pub fn main(init: std.process.Init.Minimal) void {
             defer frame.deinit();
             common.osExit(executeRequest(env_block, options, prelude_path, endpoint, frame.slice(), start_ns));
         },
+        .batch => common.osExit(runBatch(env_block, options, prelude_path, endpoint)),
         .warmup => common.osExit(runWarmup(env_block, options, prelude_path, endpoint)),
         .daemon_status => {
             if (sendControlWithFallback(env_block, endpoint, false)) |st| {

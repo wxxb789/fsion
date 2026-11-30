@@ -8,5 +8,5 @@
 
 ## Rules
 
-- **Never edit files under `archive/`**: archived goals are immutable historical completion contracts.
-- **Never silently weaken a goal's `Done when` criteria or violate `core-design.md` invariants** (such as writing per-script temporary `.dll` files to disk or dropping NativeAOT on `fsion`) to make a check pass. Surface real blockers explicitly instead.
+- **Never edit files under `archive/`**: archived goals are immutable historical completion contracts (exception: owner-authorized privacy/security redaction that preserves all completion criteria and measurements verbatim).
+- **Never silently weaken a goal's `Done when` criteria or violate `core-design.md` invariants** (such as writing per-script temporary `.dll` files to disk or adding managed runtime / CRT dependencies to `fsion`) to make a check pass. Surface real blockers explicitly instead.

@@ -111,6 +111,7 @@ the distribution bundle.
 fsion script.fsx arg1 arg2        # run a script file
 fsion -e 'printfn "hello"'        # run inline code
 'printfn "hi"' | fsion -          # run code from stdin
+fsion batch                       # NDJSON streaming batch mode over stdin/stdout
 fsion warmup                      # start the daemon and fill the warm pool
 fsion daemon start|stop|restart|status
 fsion --json script.fsx           # structured result + compiler diagnostics
@@ -126,6 +127,7 @@ fsion --timeout 2000 slow.fsx     # cooperative cancel, exit 124 on timeout
 | `<script.fsx> [args...]` | Run a script file; `args[0]` is the script path (`fsi.CommandLineArgs` parity) |
 | `-e <code> [args...]` | Run inline code; `args[0]` is `eval.fsx` |
 | `- [args...]` | Run code read from redirected stdin; `args[0]` is `stdin.fsx` |
+| `batch` | NDJSON streaming batch mode over stdin/stdout (one JSON request per line, one JSON result per line; eliminates per-call process spawn) |
 | `warmup` | Start the daemon and wait for the pool to fill (`fsiond ready ... warm=True`) |
 | `daemon <start\|stop\|restart\|status>` | Explicit daemon lifecycle management |
 | `--no-daemon` | Run a single-shot daemon with one session (cannot combine with `--session`) |

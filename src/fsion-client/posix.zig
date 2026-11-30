@@ -254,6 +254,7 @@ pub fn getFullPath(path: []const u8) []u8 {
         }
     }
     var out = Buf{};
+    defer out.deinit();
     if (part_count == 0) {
         out.u8Val('/');
     } else {
@@ -262,7 +263,7 @@ pub fn getFullPath(path: []const u8) []u8 {
             out.bytes(seg);
         }
     }
-    return out.data[0..out.len];
+    return common.dupBytes(out.slice());
 }
 
 pub fn getExeDirectory(out: []u8) ?[]const u8 {

@@ -173,11 +173,10 @@ const Parser = struct {
             const c = self.s[self.pos];
             self.pos += 1;
             if (c == '"') {
-                if (out.len == 0) {
-                    out.deinit();
-                    return &.{};
-                }
-                return out.data[0..out.len];
+                defer out.deinit();
+                if (out.len == 0) return &.{};
+                // Return an exact-sized copy so POSIX page_allocator.free unmaps the entire allocation.
+                return common.dupBytes(out.slice());
             }
             if (c < 0x20) {
                 out.deinit();
@@ -375,7 +374,10 @@ const Parser = struct {
             };
             if (next == ']') {
                 self.pos += 1;
-                const ptr: [*][]u8 = @ptrCast(@alignCast(list_buf.data.ptr));
+                defer list_buf.deinit();
+                const exact_raw = common.osAlloc(count * @sizeOf([]u8));
+                @memcpy(exact_raw, list_buf.data[0 .. count * @sizeOf([]u8)]);
+                const ptr: [*][]u8 = @ptrCast(@alignCast(exact_raw.ptr));
                 return ptr[0..count];
             }
             if (next != ',') {

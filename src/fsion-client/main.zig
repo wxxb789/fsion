@@ -652,11 +652,20 @@ fn runBatch(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]con
         } else base_prelude;
 
         const eff_timeout: ?i32 = item.timeout_ms orelse base_options.timeout_ms;
-        const eff_cwd: []const u8 = item.cwd orelse default_cwd;
+        var owned_cwd: ?[]u8 = null;
+        defer if (owned_cwd) |c| common.osFree(c);
+        const eff_cwd: []const u8 = if (item.cwd) |raw_cwd| blk: {
+            const abs_cwd = getFullPath(raw_cwd) orelse {
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                emitBatchError(item.id, elapsed_ms, "invalid working directory");
+                continue;
+            };
+            owned_cwd = abs_cwd;
+            break :blk abs_cwd;
+        } else default_cwd;
         const mode: []const u8 = if (item.code != null) "eval" else "file";
         const source: []const u8 = item.code orelse item.file.?;
         const first_arg: []const u8 = if (item.code != null) "eval.fsx" else item.file.?;
-
         var frame = Buf{};
         defer frame.deinit();
         frame.i32Le(0);

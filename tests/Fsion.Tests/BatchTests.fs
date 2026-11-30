@@ -17,12 +17,14 @@ let ``fsion batch streams NDJSON eval, file, args, cwd, session, diagnostics, ma
         let subDir = Path.Combine(directory, "sub-cwd")
         Directory.CreateDirectory subDir |> ignore
         writeFile directory "echo_args.fsx" "printfn \"args=%s\" (String.concat \"|\" fsi.CommandLineArgs)\n"
+        writeFile subDir "rel_script.fsx" "printfn \"rel-ok:%s\" (System.IO.Path.GetFileName(System.IO.Directory.GetCurrentDirectory()))\n"
 
         let scriptPath = Path.Combine(directory, "echo_args.fsx")
         let reqLines =
             [ JsonSerializer.Serialize {| id = "eval-1"; code = "printfn \"hello-%d\" (20 + 22)" |}
               JsonSerializer.Serialize {| id = "file-1"; file = scriptPath; args = [| "a"; "b" |] |}
               JsonSerializer.Serialize {| id = "cwd-1"; code = "System.Console.Write(System.IO.Directory.GetCurrentDirectory())"; cwd = subDir |}
+              JsonSerializer.Serialize {| id = "rel-cwd-file"; cwd = "sub-cwd"; file = "rel_script.fsx" |}
               JsonSerializer.Serialize {| id = "sess-1"; session = "batch-alpha"; code = "let v = 100\nprintfn \"%d\" v" |}
               JsonSerializer.Serialize {| id = "sess-2"; session = "batch-alpha"; code = "printfn \"%d\" (v + 23)" |}
               JsonSerializer.Serialize {| id = "sess-3"; session = "batch-alpha"; reset = true; code = "let v = 7\nprintfn \"%d\" v" |}
@@ -31,7 +33,6 @@ let ``fsion batch streams NDJSON eval, file, args, cwd, session, diagnostics, ma
               // Script reading Console.In must immediately observe EOF without stealing the next NDJSON line!
               JsonSerializer.Serialize {| id = "stdin-eof"; code = "let line = System.Console.ReadLine()\nprintfn \"eof=%b\" (isNull line)" |}
               JsonSerializer.Serialize {| id = "after-eof"; code = "printfn \"SURVIVED\"" |} ]
-
         let stdinPayload = String.Join("\n", reqLines) + "\n"
         let batch = context.Run([ "batch" ], stdin = stdinPayload, timeoutMs = 120000)
         Assert.True(batch.ExitCode = 0, "batch failed: " + batch.Stderr)
@@ -59,38 +60,43 @@ let ``fsion batch streams NDJSON eval, file, args, cwd, session, diagnostics, ma
         let normalize (p: string) = p.TrimEnd('\\', '/').Replace('/', '\\').ToLowerInvariant()
         Assert.Equal(normalize subDir, normalize (r2.RootElement.GetProperty("stdout").GetString()))
 
-        use r3 = parse 3
+        use rRel = parse 3
+        Assert.Equal("rel-cwd-file", rRel.RootElement.GetProperty("id").GetString())
+        Assert.Equal(0, rRel.RootElement.GetProperty("exitCode").GetInt32())
+        Assert.Equal("rel-ok:sub-cwd" + Environment.NewLine, rRel.RootElement.GetProperty("stdout").GetString())
+
+        use r3 = parse 4
         Assert.Equal("sess-1", r3.RootElement.GetProperty("id").GetString())
         Assert.Equal(0, r3.RootElement.GetProperty("exitCode").GetInt32())
         Assert.Equal("100" + Environment.NewLine, r3.RootElement.GetProperty("stdout").GetString())
 
-        use r4 = parse 4
+        use r4 = parse 5
         Assert.Equal("sess-2", r4.RootElement.GetProperty("id").GetString())
         Assert.Equal(0, r4.RootElement.GetProperty("exitCode").GetInt32())
         Assert.Equal("123" + Environment.NewLine, r4.RootElement.GetProperty("stdout").GetString())
 
-        use r5 = parse 5
+        use r5 = parse 6
         Assert.Equal("sess-3", r5.RootElement.GetProperty("id").GetString())
         Assert.Equal(0, r5.RootElement.GetProperty("exitCode").GetInt32())
         Assert.Equal("7" + Environment.NewLine, r5.RootElement.GetProperty("stdout").GetString())
 
-        use r6 = parse 6
+        use r6 = parse 7
         Assert.Equal("diag-1", r6.RootElement.GetProperty("id").GetString())
         Assert.NotEqual(0, r6.RootElement.GetProperty("exitCode").GetInt32())
         let diags = r6.RootElement.GetProperty("diagnostics")
         Assert.True(diags.GetArrayLength() > 0, "expected FS0001 diagnostics in batch output")
         Assert.Equal("FS0001", diags.[0].GetProperty("code").GetString())
 
-        use r7 = parse 7
+        use r7 = parse 8
         Assert.Equal(1, r7.RootElement.GetProperty("exitCode").GetInt32())
         Assert.Contains("fsion:", r7.RootElement.GetProperty("stderr").GetString())
 
-        use r8 = parse 8
+        use r8 = parse 9
         Assert.Equal("stdin-eof", r8.RootElement.GetProperty("id").GetString())
         Assert.Equal(0, r8.RootElement.GetProperty("exitCode").GetInt32())
         Assert.Equal("eof=true" + Environment.NewLine, r8.RootElement.GetProperty("stdout").GetString())
 
-        use r9 = parse 9
+        use r9 = parse 10
         Assert.Equal("after-eof", r9.RootElement.GetProperty("id").GetString())
         Assert.Equal(0, r9.RootElement.GetProperty("exitCode").GetInt32())
         Assert.Equal("SURVIVED" + Environment.NewLine, r9.RootElement.GetProperty("stdout").GetString()))

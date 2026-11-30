@@ -548,7 +548,7 @@ def _fmt_ms(value: float) -> str:
 
 def _host_environment(tfm: str, fsion: Path, fsiond: Path) -> dict:
     return {
-        "host": platform.node(),
+        "host": os.environ.get("FSION_BENCH_HOST", f"{platform.system().lower()}-{platform.machine().lower()}"),
         "platform": platform.platform(),
         "processor": os.environ.get("PROCESSOR_IDENTIFIER", platform.processor()),
         "python": sys.version.split()[0],

@@ -2,7 +2,7 @@
 
 ## Summary
 
-Goal 0009 extended `bench/data.json` and `bench/run-bench.py` with **PowerShell 7+** (`pwsh -NoProfile -NonInteractive -File`) and **Windows PowerShell 5.1** (`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File`), updated the benchmark metrics reader to `ProtocolVersion = 6`, and ran a full 30-round interleaved unseen-script + 12-run zero-gap burst benchmark against the post-Goal-0008 packaged `net10.0` `fsion` bundle on Windows (`CPC-lhan-XF3D0M`, salt `fe94fc4a`).
+Goal 0009 extended `bench/data.json` and `bench/run-bench.py` with **PowerShell 7+** (`pwsh -NoProfile -NonInteractive -File`) and **Windows PowerShell 5.1** (`powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File`), updated the benchmark metrics reader to `ProtocolVersion = 6`, and ran a full 30-round interleaved unseen-script + 12-run zero-gap burst benchmark against the post-Goal-0008 packaged `net10.0` `fsion` bundle on Windows (`win-x64-dev`, salt `fe94fc4a`).
 
 ## Results (30 interleaved rounds + 3 warmup, 7 runners, byte-identical stdout parity)
 

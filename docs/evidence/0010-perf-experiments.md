@@ -1,6 +1,6 @@
 # Post-PR #10 Single-Variable Performance Experiments (`main` @ `16f61ef` / `3ee0c54`)
 
-Host: `CPC-lhan-XF3D0M` (`Windows-11-10.0.26300-SP0`, `AMD64`, `.NET SDK 11.0.100`, `fsion` TFM `net10.0`, `Q:\` ReFS Dev Drive).
+Host: `win-x64-dev` (`Windows-11-10.0.26300-SP0`, `AMD64`, `.NET SDK 11.0.100`, `fsion` TFM `net10.0`, `Q:\` ReFS Dev Drive).
 Policy: One independent variable per experiment; keep only changes with clear end-to-end gain; revert and record neutral or negative experiments so they are not retried blindly.
 
 ## 0. Windows Process Startup Ladder & Corrected Budget Attribution

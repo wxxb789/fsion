@@ -20,7 +20,7 @@ The [handle-count control](#handle-count-control) records the observed counterex
 
 ## Environment and commands
 
-Host: `CPC-lhan-XF3D0M`, Windows 11 build 26300, AMD64, .NET SDK 11.0.100. Shipping candidate: Round 23 on `feat/goal-0006-hot-path-and-burst-resilience`. Commands ran serially from `Q:/repos/fsion`.
+Host: `win-x64-dev`, Windows 11 build 26300, AMD64, .NET SDK 11.0.100. Shipping candidate: Round 23 on `feat/goal-0006-hot-path-and-burst-resilience`. Commands ran serially from `Q:/repos/fsion`.
 
 | ID | Command | Exit | Evidence |
 |---|---|---:|---|
@@ -145,4 +145,4 @@ A six-round daemon publishing comparison (ordinary framework-dependent vs ReadyT
 
 ## Limits
 
-The local gate and package campaign cover Windows `win-x64`; macOS and Linux gates + packaging smoke run in 3-OS GitHub Actions CI. The benchmark thresholds describe one 30-round campaign on `CPC-lhan-XF3D0M`, not a cross-machine latency bound. The 12-script warm burst and isolated 20-script heap control verify different workloads.
+The local gate and package campaign cover Windows `win-x64`; macOS and Linux gates + packaging smoke run in 3-OS GitHub Actions CI. The benchmark thresholds describe one 30-round campaign on `win-x64-dev`, not a cross-machine latency bound. The 12-script warm burst and isolated 20-script heap control verify different workloads.

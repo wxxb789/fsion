@@ -8,7 +8,7 @@ Generated benchmark report: [0005-benchmark-report.md](0005-benchmark-report.md)
 
 | Item | Value |
 |---|---|
-| Host | `CPC-lhan-XF3D0M` (Microsoft Windows 11 Enterprise 10.0.26300.0, AMD64, 64 GB) |
+| Host | `win-x64-dev` (Microsoft Windows 11 Enterprise 10.0.26300.0, AMD64, 64 GB) |
 | Base commit | `7cf6be7992ddb95eeae7673c2093a80d2c9ebf15` (goal 0005 tree on top) |
 | .NET SDKs | 11.0.100 (build), 10.0.115 (present); runtimes `Microsoft.NETCore.App` 10.0.15 and 11.0.0 |
 | `FSharp.Compiler.Service` (fsiond) | 43.13.101 |

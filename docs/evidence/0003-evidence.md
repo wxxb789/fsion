@@ -7,7 +7,7 @@ Implementation choices: [../plans/2026-11-23-goal-0003-implementation-choices.md
 
 | Item | Value |
 |---|---|
-| Host | `CPC-lhan-XF3D0M` (Microsoft Windows 11 Enterprise 10.0.26300.0) |
+| Host | `win-x64-dev` (Microsoft Windows 11 Enterprise 10.0.26300.0) |
 | Base commit | `8b939fb791a12fe09087cbc6ebbadaf426bb32d1` (review-fix tree uncommitted on top) |
 | .NET SDK | 11.0.100 |
 | `FSharp.Compiler.Service` (fsiond) | 43.13.101 |

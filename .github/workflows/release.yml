@@ -1,0 +1,165 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        description: Existing version tag to release
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to release (e.g. v0.1.1)
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  contract:
+    name: Verify tag contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - name: Verify tag belongs to default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ -z "$DEFAULT_BRANCH" ]]; then
+            echo "error: GitHub did not provide the repository default branch" >&2
+            exit 1
+          fi
+
+          git fetch --no-tags origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          tag_commit="$(git rev-parse --verify "$RELEASE_TAG^{commit}")"
+          if ! git merge-base --is-ancestor "$tag_commit" "origin/$DEFAULT_BRANCH"; then
+            echo "error: tag $RELEASE_TAG is not contained in origin/$DEFAULT_BRANCH" >&2
+            exit 1
+          fi
+
+      - name: Verify tag matches VERSION_STR
+        run: |
+          version="$(sed -n 's/^pub const VERSION_STR = "\(.*\)";$/\1/p' src/fsion-client/common.zig | head -1)"
+          if [[ -z "$version" ]]; then
+            echo "error: could not parse VERSION_STR from src/fsion-client/common.zig" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            echo "error: tag $RELEASE_TAG does not match VERSION_STR $version" >&2
+            exit 1
+          fi
+          echo "Verified tag $RELEASE_TAG matches VERSION_STR=$version"
+
+  build:
+    name: Package (${{ matrix.os }})
+    needs: contract
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-latest
+          - ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ env.RELEASE_TAG }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+      - name: Setup Zig (native thin client)
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-release-${{ hashFiles('Directory.Build.props', '**/*.fsproj') }}
+
+      - name: Repository gate (net10.0)
+        shell: pwsh
+        run: pwsh -NoProfile -File eng/gate.ps1 -Framework net10.0 -Filter 'Category!=Perf'
+
+      - name: Package and verify host bundle (net10.0)
+        shell: pwsh
+        run: pwsh -NoProfile -File eng/package.ps1 -Framework net10.0
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: fsion-release-${{ matrix.os }}
+          path: |
+            artifacts/package/*.zip
+            artifacts/package/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fsion-release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          VERSION="${TAG#v}"
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=(--prerelease --latest=false)
+          fi
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            is_draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            gh release upload "$TAG" dist/* --clobber
+            if [[ "$is_draft" == "true" ]]; then
+              gh release edit "$TAG" --draft=false
+            fi
+          else
+            gh release create "$TAG" dist/* \
+              --title "fsion $TAG" \
+              --verify-tag \
+              --generate-notes \
+              "${prerelease[@]}"
+          fi

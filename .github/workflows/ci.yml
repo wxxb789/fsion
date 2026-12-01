@@ -47,13 +47,13 @@ jobs:
           key: nuget-${{ runner.os }}-${{ runner.arch }}-${{ matrix.tfm }}-${{ hashFiles('Directory.Build.props', '**/*.fsproj') }}
 
       - name: Repository gate (build, Zig client, black-box tests, LF hygiene)
-        shell: pwsh
-        run: pwsh -NoProfile -File eng/gate.ps1 -Framework ${{ matrix.tfm }} -Filter 'Category!=Perf'
+        shell: bash
+        run: dotnet fsi build.fsx -- gate --framework ${{ matrix.tfm }} --filter "Category!=Perf"
 
       - name: Package and verify the host bundle (net10.0)
         if: matrix.tfm == 'net10.0'
-        shell: pwsh
-        run: pwsh -NoProfile -File eng/package.ps1 -Framework net10.0
+        shell: bash
+        run: dotnet fsi build.fsx -- package --framework net10.0
 
       - name: Upload distribution archive
         if: matrix.tfm == 'net10.0'

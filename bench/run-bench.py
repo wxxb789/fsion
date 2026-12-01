@@ -6,7 +6,7 @@ index, so no runner can serve a previously compiled artifact or cached result. A
 runners execute the same round's workload interleaved, and a round's timings are
 recorded only after every present runner produced byte-identical stdout.
 
-Usage (from the repository root, after `eng/gate.ps1` has published the binaries):
+Usage (from the repository root, after `dotnet fsi build.fsx -- gate` has built the binaries):
 
     python bench/run-bench.py
     python bench/run-bench.py --rounds 30 --warmup 3 --require-ac07
@@ -119,7 +119,7 @@ def _discover_runners(data: dict, tfm: str, only: list[str] | None) -> tuple[lis
         if kind == "fsion":
             binary = _fsion_binary(tfm)
             if not binary.is_file():
-                missing.append(f"{entry['id']}: {binary} (publish fsion first: pwsh -File eng/gate.ps1)")
+                missing.append(f"{entry['id']}: {binary} (build fsion first: dotnet fsi build.fsx -- gate)")
                 continue
             runners.append(Runner(entry, [str(binary)]))
         else:

@@ -79,22 +79,16 @@ dotnet publish src/fsion -c Release -f net10.0    # NativeAOT client
 
 `fsion` looks for `fsiond` next to its own binary; set `FSIOND_PATH` to override. The
 daemon is framework-dependent and needs the matching .NET runtime installed.
-
-If the NativeAOT publish fails with `'vswhere.exe' is not recognized` (ILCompiler
-captures the Visual Studio locator's stderr), prepend
-`%ProgramFiles(x86)%\Microsoft Visual Studio\Installer` to `PATH` for that shell;
-`eng/gate.ps1` and `eng/package.ps1` do this automatically.
-
 ### Packaging a distribution bundle
 
-```powershell
-pwsh -NoProfile -File eng/package.ps1 -Framework net10.0
+```bash
+dotnet fsi build.fsx -- package --framework net10.0
 ```
 
-Builds the zero-CRT Zig client (`eng/build-client.ps1`) and publishes the framework-dependent ReadyToRun daemon side by side into
+Builds the zero-CRT Zig client (`build.fsx`) and publishes the framework-dependent ReadyToRun daemon side by side into
 `artifacts/package/fsion-<rid>-<tfm>/`, archives it (`.zip`/`.tar.gz`), and runs the
 bundle end to end from a fresh temporary directory (warmup, script file, `Fsion` helpers,
-exit-code passthrough, `--json` diagnostics, daemon stop). `-Runtime <win-x64|linux-x64|osx-arm64>`
+exit-code passthrough, `--json` diagnostics, daemon stop). `--runtime <win-x64|linux-x64|osx-arm64>`
 defaults to the host RID. ReadyToRun applies to this host-RID bundle;
 ordinary builds keep the standard framework-dependent daemon.
 
@@ -178,31 +172,28 @@ source line numbers preserved.
 | Path | Purpose |
 |---|---|
 | `src/Fsion.Protocol` | Wire framing/DTOs and local IPC (named pipe, Unix socket, detached spawn) |
-| `src/fsion` | NativeAOT thin CLI: arguments, daemon discovery/auto-start, IPC client, output passthrough |
+| `src/fsion-client` | Zero-CRT Zig thin CLI: arguments, daemon discovery/auto-start, IPC client, `--json`, `batch`, output passthrough |
 | `src/fsiond` | Reactor: session pool, `AsyncLocal` console routing, prelude, NuGet cache, drain-and-respawn |
-| `tests/Fsion.Tests` | Black-box tests driving the published `fsion` over real IPC against `dotnet fsi` |
+| `tests/Fsion.Tests` | Black-box tests driving the built `fsion` over real IPC against `dotnet fsi` |
 | `bench/` | Interleaved unseen-script benchmark (`run-bench.py`, `data.json`) |
-| `eng/gate.ps1` | The runnable repository gate |
-| `eng/package.ps1` | Distribution bundle build + fresh-temp smoke test |
+| `build.fsx` | F# build/gate/client/package runner (`dotnet fsi build.fsx -- gate\|client\|package`) |
 | `docs/` | Core design, spec, goal contracts, plans, evidence |
 
 ## Development
 
-```powershell
-cd Q:/repos/fsion
-pwsh -NoProfile -File eng/gate.ps1
+```bash
+dotnet fsi build.fsx -- gate
 ```
 
-The gate builds Release for `net10.0` and `net11.0`, publishes the NativeAOT `fsion`,
-runs the black-box test suite for both TFMs, and verifies LF line endings. Product and
-test code is 100% F# with `TreatWarningsAsErrors=true`. Keep tracked text files
-LF-terminated.
+The gate builds Release for `net10.0` and `net11.0`, builds the standalone zero-CRT Zig `fsion` client,
+runs the black-box test suite for both TFMs, and verifies LF line endings. F# projects build with
+`TreatWarningsAsErrors=true`. Keep tracked text files LF-terminated.
 
 To run the same single-TFM correctness gate as CI:
 
-```powershell
-pwsh -NoProfile -File eng/gate.ps1 -Framework net10.0 -Filter 'Category!=Perf'
+```bash
+dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"
 ```
 
-Omit `-Filter` to include the latency comparison, or use `-Filter 'Category=Perf'`
+Omit `--filter` to include the latency comparison, or use `--filter "Category=Perf"`
 to run only that comparison.

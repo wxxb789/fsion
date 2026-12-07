@@ -6,7 +6,7 @@
 
 This first goal delivers a working, end-to-end product baseline in `Q:/repos/fsion`: a clean 100% F# repository targeting `net10.0;net11.0` where invoking the NativeAOT-compiled `fsion` binary automatically starts or connects to a background `fsiond` reactor over private local IPC and evaluates F# scripts purely in memory. After this goal, a user or coding agent can already run `<file.fsx>`, `-e "<code>"`, and `stdin` scripts with faithful `dotnet fsi` output/exit-code parity and an immediate multi-fold startup speedup over `dotnet fsi`.
 
-Read [../core-design.md](../core-design.md) and [../specs/2026-11-22-fsion-core-design.md](../specs/2026-11-22-fsion-core-design.md) for the enduring architectural invariants and agreed project boundaries.
+Read [../../core-design.md](../../core-design.md) and [../../specs/2026-11-22-fsion-core-design.md](../../specs/2026-11-22-fsion-core-design.md) for the enduring architectural invariants and agreed project boundaries.
 
 ## Prerequisite
 

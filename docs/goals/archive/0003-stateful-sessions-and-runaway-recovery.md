@@ -6,7 +6,7 @@ Coding agents using F# dynamically have two conflicting needs: rock-solid contin
 
 This goal adds opt-in named stateful sessions (`--session <id>`) for sub-20 ms multi-turn notebook-style agent workflows, alongside cooperative timeout cancellation (`--timeout <ms>`) backed by automatic **drain-and-respawn** eviction when uncooperative code refuses to stop—guaranteeing that a bad AI-generated script never stalls subsequent `fsion` calls.
 
-Read [../core-design.md](../core-design.md) and [../specs/2026-11-22-fsion-core-design.md](../specs/2026-11-22-fsion-core-design.md) for the architectural invariants and fault-containment model.
+Read [../../core-design.md](../../core-design.md) and [../../specs/2026-11-22-fsion-core-design.md](../../specs/2026-11-22-fsion-core-design.md) for the architectural invariants and fault-containment model.
 
 ## Prerequisite
 

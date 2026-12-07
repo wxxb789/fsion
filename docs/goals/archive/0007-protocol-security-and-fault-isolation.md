@@ -12,11 +12,11 @@ In real multi-agent developer environments, several coding agents run concurrent
 
 This goal hardens endpoint identity, version-tolerant control commands, OS-level IPC permissions, detached Unix session leadership, cancellable FIFO epoch scheduling, non-collateral wedged draining, and explicit named-session generation loss reporting.
 
-Read [../core-design.md](../core-design.md) and [../specs/2026-11-22-fsion-core-design.md](../specs/2026-11-22-fsion-core-design.md) for the architectural invariants.
+Read [../../core-design.md](../../core-design.md) and [../../specs/2026-11-22-fsion-core-design.md](../../specs/2026-11-22-fsion-core-design.md) for the architectural invariants.
 
 ## Prerequisite
 
-Accepted completion of [0006-hot-path-and-burst-resilience.md](archive/0006-hot-path-and-burst-resilience.md).
+Accepted completion of [0006-hot-path-and-burst-resilience.md](0006-hot-path-and-burst-resilience.md).
 
 ## Material Scope, Constraints, and Assumptions
 

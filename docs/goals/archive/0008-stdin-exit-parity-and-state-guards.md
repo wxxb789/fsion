@@ -15,11 +15,11 @@ To serve as a trustworthy drop-in replacement for `dotnet fsi` in Unix/Windows p
 
 This goal delivers demand-driven (lazy pull) `stdin` forwarding across IPC so pipeline scripts match `dotnet fsi` without hanging under open-stdin harnesses, fixes `exit <n>` exit-code and stream-truncation parity even across `try ... with` handlers, and installs sub-`0.1 ms` post-run global state restoration guards so shared-daemon runs cannot poison future executions.
 
-Read [../core-design.md](../core-design.md) and [../specs/2026-11-22-fsion-core-design.md](../specs/2026-11-22-fsion-core-design.md) for the architectural invariants.
+Read [../../core-design.md](../../core-design.md) and [../../specs/2026-11-22-fsion-core-design.md](../../specs/2026-11-22-fsion-core-design.md) for the architectural invariants.
 
 ## Prerequisite
 
-Accepted completion of [0007-protocol-security-and-fault-isolation.md](archive/0007-protocol-security-and-fault-isolation.md).
+Accepted completion of [0007-protocol-security-and-fault-isolation.md](0007-protocol-security-and-fault-isolation.md).
 
 ## Material Scope, Constraints, and Assumptions
 

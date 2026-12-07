@@ -1,6 +1,6 @@
 # Goal 0003 — Implementation Choices
 
-The accepted plan is [docs/goals/0003-stateful-sessions-and-runaway-recovery.md](../goals/0003-stateful-sessions-and-runaway-recovery.md),
+The accepted plan is [docs/goals/archive/0003-stateful-sessions-and-runaway-recovery.md](../goals/archive/0003-stateful-sessions-and-runaway-recovery.md),
 constrained by [docs/core-design.md](../core-design.md) and
 [docs/specs/2026-11-22-fsion-core-design.md](../specs/2026-11-22-fsion-core-design.md).
 This note records the implementation choices those documents leave open, the measured evidence plan, and

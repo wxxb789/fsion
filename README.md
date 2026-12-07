@@ -73,7 +73,7 @@ Running a pre-packaged bundle requires only the matching .NET 10 or .NET 11 runt
 ```powershell
 git clone <this repository>; cd fsion
 dotnet build fsion.slnx -c Release
-dotnet publish src/fsion -c Release -f net10.0    # NativeAOT client
+dotnet fsi build.fsx -- client --output src/fsiond/bin/Release/net10.0   # zero-CRT Zig client
 # daemon: dotnet build already produced src/fsiond/bin/Release/net10.0/fsiond(.exe)
 ```
 
@@ -197,3 +197,7 @@ dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"
 
 Omit `--filter` to include the latency comparison, or use `--filter "Category=Perf"`
 to run only that comparison.
+
+## License
+
+Released under the [MIT License](LICENSE).

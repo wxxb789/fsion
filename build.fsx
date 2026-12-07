@@ -312,10 +312,13 @@ let private runPackage (runtimeArg: string) (framework: string) (outputDirectory
     for pdb in Directory.GetFiles(stage, "*.pdb") do
         File.Delete(pdb)
 
+    File.Copy(Path.Combine(repoRoot, "LICENSE"), Path.Combine(stage, "LICENSE"), true)
+
     let clientPath = Path.Combine(stage, clientName)
     let daemonPath = Path.Combine(stage, daemonName)
     if not (File.Exists clientPath) then failwithf "packaged client is missing: %s" clientPath
     if not (File.Exists daemonPath) then failwithf "packaged daemon is missing: %s" daemonPath
+    if not (File.Exists(Path.Combine(stage, "LICENSE"))) then failwithf "packaged LICENSE is missing"
 
     let sep = if runtime.StartsWith("win-") then "\\" else "/"
     let prefix = if runtime.StartsWith("win-") then clientName else "./" + clientName

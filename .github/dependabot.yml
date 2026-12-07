@@ -1,0 +1,33 @@
+# Weekly update proposals for the dependency surfaces Dependabot can see.
+#
+# github-actions: the workflows reference action majors (`@vN`), so proposals are
+# major bumps; one grouped pull request keeps that occasional maintenance to a
+# single review. The Zig 0.17.1 toolchain pin is bumped by hand.
+# nuget: minor and patch updates arrive grouped; FSharp.Compiler.Service is
+# excluded because it is the evaluation runtime and each bump needs its own
+# review, and a major arrives alone for the same reason. Every proposal still has
+# to pass the 3-OS gate.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      nuget-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+        exclude-patterns:
+          - FSharp.Compiler.Service

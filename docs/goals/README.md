@@ -7,7 +7,7 @@ Read [Core Design](../core-design.md) for enduring architectural invariants and 
 ## Lifecycle Convention
 
 - **Active queue**: Empty (Goals `0001`-`0009` completed and archived).
-- **Archive**: Once a goal's outcome is accepted, move the completed goal file unchanged into `docs/goals/archive/`. Never rewrite archived contracts.
+- **Archive**: Once a goal's outcome is accepted, move the completed goal file into `docs/goals/archive/` (adjusting relative links for the `archive/` directory depth only). Never rewrite archived contracts (exceptions: owner-authorized privacy/security redaction or relative-link repair, preserving all scope, completion criteria, and measurements verbatim).
 
 ## Active Series
 

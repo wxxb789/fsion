@@ -46,6 +46,6 @@ Fast, Windows-first F# script execution (`fsion` zero-CRT Zig thin CLI + `fsiond
 ## Goal Close Ritual
 
 When closing an active goal `docs/goals/NNNN-<slug>.md`:
-1. Move the goal file unchanged into `docs/goals/archive/NNNN-<slug>.md`.
+1. Move the goal file into `docs/goals/archive/NNNN-<slug>.md`, repairing relative Markdown links for its new directory depth while keeping all scope, criteria, and measurements verbatim.
 2. Update [docs/goals/README.md](docs/goals/README.md) (`Active Series` -> `Completed and Archived`).
 3. Update [docs/runtime-invariants.md](docs/runtime-invariants.md) with any newly established or superseded subsystem invariants (organized by topic, removing obsolete text). Update `AGENTS.md` only if repository layout, gate commands, or cross-cutting invariants changed—keep `AGENTS.md` <= 120 lines and <= 9 KB.

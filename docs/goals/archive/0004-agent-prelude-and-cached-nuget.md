@@ -6,7 +6,7 @@ For coding agents generating short F# workflows, startup latency has two remaini
 
 This goal equips `fsiond`'s pre-warmed session pool with a zero-dependency built-in `Fsion` agent prelude, a configurable user `prelude.fsx` hook (so favorite micro-libraries can be preloaded into the warm pool at 0 ms per-run cost), and a persistent NuGet directive resolution cache on top of the official SDK dependency manager so recurring `#r "nuget: ..."` specs resolve instantaneously after their first restore.
 
-Read [../core-design.md](../core-design.md) and [../specs/2026-11-22-fsion-core-design.md](../specs/2026-11-22-fsion-core-design.md) for the architectural invariants and non-goals.
+Read [../../core-design.md](../../core-design.md) and [../../specs/2026-11-22-fsion-core-design.md](../../specs/2026-11-22-fsion-core-design.md) for the architectural invariants and non-goals.
 
 ## Prerequisite
 

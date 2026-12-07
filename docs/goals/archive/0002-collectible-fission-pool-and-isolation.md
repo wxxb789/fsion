@@ -6,7 +6,7 @@ Goal 0001 establishes the NativeAOT `fsion` thin client and warm `fsiond` reacto
 
 This goal turns `fsiond` into a true multi-threaded fission reactor: stateless runs claim pre-warmed `collectible = true` evaluation sessions in ~0 ms from a background-replenished pool, concurrent runs execute safely in parallel with isolated I/O and context, unloaded sessions deterministically release Windows file locks and memory, and `fsion --json` delivers structured execution outcomes and line/column F# compiler diagnostics directly to coding agents.
 
-Read [../core-design.md](../core-design.md) and [../specs/2026-11-22-fsion-core-design.md](../specs/2026-11-22-fsion-core-design.md) for the architectural invariants and testing seam.
+Read [../../core-design.md](../../core-design.md) and [../../specs/2026-11-22-fsion-core-design.md](../../specs/2026-11-22-fsion-core-design.md) for the architectural invariants and testing seam.
 
 ## Prerequisite
 

@@ -6,7 +6,7 @@
 
 This goal delivers the reproducible head-to-head benchmark suite, verifies the >= 20x speedup over `dotnet fsi` and `bun`-class latency on freshly generated unseen scripts, sets up 3-OS (`windows-latest`, `macos-latest`, `ubuntu-latest`) CI and NativeAOT release packaging, and documents usage clearly.
 
-Read [../core-design.md](../core-design.md) and [../specs/2026-11-22-fsion-core-design.md](../specs/2026-11-22-fsion-core-design.md) for the acceptance criteria (`AC-01`..`AC-07`) and testing seam.
+Read [../../core-design.md](../../core-design.md) and [../../specs/2026-11-22-fsion-core-design.md](../../specs/2026-11-22-fsion-core-design.md) for the acceptance criteria (`AC-01`..`AC-07`) and testing seam.
 
 ## Prerequisite
 

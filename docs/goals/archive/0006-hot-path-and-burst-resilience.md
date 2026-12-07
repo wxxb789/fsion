@@ -13,11 +13,11 @@ Goal 0005 proved that `fsion` beats `dotnet fsi` by `42.1x` on unseen `typical` 
 
 This goal eliminates avoidable client and daemon hot-path overhead under the **strict zero-script-cache constraint** (every benchmarked script remains freshly synthesized and unseen), fixes pool claim, oneshot sizing, multi-tag prelude retention, and idle-deferred non-compacting session unload so zero-gap bursts stay smooth, and upgrades the benchmark harness so it cannot hide default-env client costs, AST shape overfitting, or back-to-back burst contention.
 
-Read [../core-design.md](../core-design.md) and [../specs/2026-11-22-fsion-core-design.md](../specs/2026-11-22-fsion-core-design.md) for the non-negotiable architectural invariants (zero temporary `.dll` writes on the hot path, zero script-result/compiled-script disk caching, NativeAOT `fsion` with zero warnings, deterministic Windows file-handle release before `fsion` returns).
+Read [../../core-design.md](../../core-design.md) and [../../specs/2026-11-22-fsion-core-design.md](../../specs/2026-11-22-fsion-core-design.md) for the non-negotiable architectural invariants (zero temporary `.dll` writes on the hot path, zero script-result/compiled-script disk caching, NativeAOT `fsion` with zero warnings, deterministic Windows file-handle release before `fsion` returns).
 
 ## Prerequisite
 
-Accepted completion of [0005-cross-platform-packaging-and-benchmark-gate.md](archive/0005-cross-platform-packaging-and-benchmark-gate.md).
+Accepted completion of [0005-cross-platform-packaging-and-benchmark-gate.md](0005-cross-platform-packaging-and-benchmark-gate.md).
 
 ## Material Scope, Constraints, and Assumptions
 

@@ -87,6 +87,7 @@ type SessionCleaner
             if isQuietNow () then
                 GC.Collect(2, GCCollectionMode.Forced, true, false)
                 GC.WaitForPendingFinalizers()
+                restoreGlobalState daemonBaselineGlobalState
                 Interlocked.Add(&pendingUnloadPhase2, phase1) |> ignore
             else
                 Interlocked.Add(&pendingUnloadPhase1, phase1) |> ignore
@@ -133,8 +134,11 @@ type SessionCleaner
             cleanupBackpressureGate.Release() |> ignore
 
     member this.ReleaseAfterRun(baseline: RunHandleBaseline, claimed: WarmSession) =
-        this.EnqueueAndDrainIfCapped claimed
-        sweepTransientFinalizers baseline
+        try
+            this.EnqueueAndDrainIfCapped claimed
+            sweepTransientFinalizers baseline
+        finally
+            restoreGlobalState daemonBaselineGlobalState
 
     member this.Release(claimed: WarmSession) =
         this.ReleaseAfterRun(emptyBaseline, claimed)
@@ -340,9 +344,7 @@ type NamedSessionStore
         | None -> None
         | Some entry ->
             match entry.Session with
-            | Some warm ->
-                cleaner.Release warm
-                restoreGlobalState daemonBaselineGlobalState
+            | Some warm -> cleaner.Release warm
             | None -> ()
 
             entry.Session <- None

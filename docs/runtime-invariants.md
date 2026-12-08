@@ -25,17 +25,17 @@ For physical constraints and explicit non-goals, see [docs/core-design.md](core-
 
 - **Console routing (`src/fsiond/Ambient.fs`)**:
   - Install `AsyncLocal`-routed `Console.Out`/`Console.Error`/`Console.In` once at daemon startup; each run binds per-run `StringWriter`s in the ambient context. Never call `Console.SetOut`/`SetError` per run on a shared session.
-- **ProcessStateGate (`src/fsiond/SessionHost.fs`)**:
+- **ProcessStateGate (`src/fsiond/ProcessStateGate.fs`)**:
   - Same-cwd, same-environment turns share a `ProcessStateGate` epoch. Different epochs serialize with fair FIFO turn ordering, honoring disconnect cancellation and `--timeout`.
   - Reconciles changed environment keys at the next epoch instead of restoring the baseline on every reply; the final turn restores daemon cwd before replying.
   - Detects nested same-daemon conflicting-epoch calls via `FSION_ACTIVE_ENDPOINT` / `FSION_ACTIVE_RUN_ID`.
-- **File-mode evaluation (`src/fsiond/SessionHost.fs`)**:
+- **File-mode evaluation (`src/fsiond/FsiEvaluator.fs`)**:
   - Reads UTF-8 source directly and evaluates through `EvalInteraction(chunk, sourcePath)` using FCS `FSharpSourceTokenizer` to split top-level `;;` interactions with exact line/column preservation and Windows `file.fsx(line,col): ` diagnostic-header normalization (avoiding `EvalScript`'s ~25–30 ms synthetic `#load` wrapper).
   - `Settings` disables `ShowDeclarationValues`, `ShowIEnumerable`, and `ShowProperties` (skipping per-binding reflection formatting).
   - `CompilerDirectory` skips redundant `#cd` interactions (invalidated on `#cd`/`#silentCd`/`#load`).
-- **Warm pool replenishment & oneshot (`src/fsiond/SessionHost.fs`)**:
+- **Warm pool replenishment & oneshot (`src/fsiond/SessionPool.fs`, `src/fsiond/SessionHost.fs`)**:
   - Default watermark is `DefaultPoolSize = 4` per retained prelude; `0` disables warm pooling.
-  - Publishes replenished sessions under `creationGate` before releasing the gate; empty-pool claimants recheck after acquiring `creationGate`.
+  - Marks `slot.Publishing = true` under `creationGate` before releasing the gate for live tag hashing and enqueueing; empty-pool claimants recheck `slot.Warm.Count > 0 || slot.Publishing` after acquiring `creationGate`.
   - Oneshot (`--no-daemon`) bypasses the replenisher and creates only its requested session.
   - Background refill requires 250 ms quiet and no waiting claimant, except explicit warmup (`WarmupWaiters > 0` bypasses the 250 ms quiet window and gets priority).
 - **Retained prelude pools**:
@@ -48,8 +48,8 @@ For physical constraints and explicit non-goals, see [docs/core-design.md](core-
 
 ## 3. Handle Release, Cleanup & Memory Hygiene
 
-- **Stateless turn cleanup (`src/fsiond/SessionHost.fs`)**:
-  - Stateless runs exit `ProcessStateGate` in an inner `finally` before `releaseSessionWith`/`releaseSession` runs in the outermost `finally` (covering `Enter` failures and completing before replying).
+- **Stateless turn cleanup (`src/fsiond/HandleTracker.fs`, `src/fsiond/RuntimeGuards.fs`, `src/fsiond/SessionLifecycle.fs`, `src/fsiond/SessionHost.fs`)**:
+  - Stateless runs exit `ProcessStateGate` in an inner `finally` before `SessionCleaner.ReleaseAfterRun`/`Release` runs in the outermost `finally` (covering `Enter` failures and completing before replying).
   - Clears script statics and waits for transient finalizers before replying: disposes direct top-level reference `IDisposable` bindings and resets all non-`initonly` static reference and value-type fields (`RuntimeHelpers.GetUninitializedObject` / `null` in `clearScriptStatics`, never invoking custom struct parameterless constructors) so `IDisposable` handles nested inside `[<Struct>]` records/tuples/arrays finalize and unlock deterministically without traversing shared BCL value-type internals.
   - Sweeps through the oldest generation the script could have reached, escalating on racing collections and escalating to Gen-2 whenever an exact newly opened regular disk file handle survives the Gen-0/Gen-1 sweep:
     - Windows: `NtQueryInformationProcess(ProcessHandleInformation)` + `(HandleValue, dwVolumeSerialNumber, FileIndex)` via `GetFileInformationByHandle`, escalating conservatively when any pre-existing regular file handle is absent from the exact runtime baseline (captured at startup, builtin warmup, and `AppDomain.CurrentDomain.AssemblyLoad`) or when multiple handles target the same `(dwVolumeSerialNumber, FileIndex)`. Never rely on net `GetProcessHandleCount` or NT `GrantedAccess`/`PointerCount` fields.
@@ -59,15 +59,15 @@ For physical constraints and explicit non-goals, see [docs/core-design.md](core-
   - `prepareCleanupWork` (`clearScriptStatics` + `IDisposable.Dispose()`) runs outside `cleanupBackpressureGate` so a slow script `Dispose()` never blocks unrelated turns.
   - Holds `cleanupBackpressureGate` across the `creationGate` drain when `pendingCleanups.Count >= 15` so `pendingCleanups.Count` never exceeds `16`, while running two-phase quiet-gated `completeUnloadSweep` (`GC.Collect(2)` + `WaitForPendingFinalizers()`, re-checking `IsQuiet 500L` before the second `GC.Collect(2)` + `releasedGate`-locked `drainReleasedSessions ()`) outside both `ProcessStateGate` and `creationGate` (unless forced by the 16-item cap or `Metrics`).
   - `GetMetrics` is the explicit collection barrier and black-box pool/unload probe.
-- **Idle memory trimming (`fsiond.fsproj`, `SessionHost.fs`)**:
-  - `fsiond.fsproj` sets `System.GC.ConserveMemory = 9`.
-  - Idle quiet unloads compact LOH (`CompactOnce`); Windows trims idle working set via `EmptyWorkingSet` after `FSION_TRIM_IDLE_MINUTES` (default `5` min, `0` disables).
+- **Idle memory trimming (`fsiond.fsproj`, `src/fsiond/SessionLifecycle.fs`)**:
+  - `fsiond.fsproj` sets `System.GC.ConserveMemory = 5` and `GarbageCollectionAdaptationMode = 1`.
+  - Windows compacts LOH (`CompactOnce`) and trims idle working set via `EmptyWorkingSet` after `FSION_TRIM_IDLE_MINUTES` (default `5` min, `0` disables), avoiding LOH compaction stalls during short 500 ms quiet windows.
 
 ## 4. Named Sessions, Timeouts & Fault Containment
 
-- **Named sessions (`--session <id>`, `SessionHost.fs`, `Server.fs`)**:
+- **Named sessions (`--session <id>`, `src/fsiond/SessionLifecycle.fs`, `src/fsiond/SessionHost.fs`, `src/fsiond/Server.fs`)**:
   - Stored in `Dictionary<string, NamedSessionEntry>` under one lock; each entry has its own `SemaphoreSlim(1,1)` gate and prelude state. Resolve/claim named-session pools after acquiring `entry.Gate` so queued `--reset` turns never use an evicted pool.
-  - Named turns skip `releaseSession` on normal return so bindings persist; `--reset` disposes synchronously via `releaseSession`; background TTL sweeper enqueues onto `enqueueCleanup`.
+  - Named turns skip `SessionCleaner.Release` on normal return so bindings persist; `--reset` disposes synchronously via `SessionCleaner.Release`; background TTL sweeper enqueues onto `SessionCleaner.EnqueueAndDrainIfCapped`.
   - Idle TTL: `--session-ttl <minutes>` / `FSION_SESSION_TTL_MINUTES` (default `15` min; sweep interval `max(250, min(5000, ttl/4))` ms). `--no-daemon` cannot be combined with `--session`.
   - Generation tombstones persist across daemon restarts so restarted daemons report explicit session-lost errors until `--reset`.
 - **Cooperative cancellation & timeout (`SessionHost.Execute`, `Server.fs`)**:
@@ -98,15 +98,15 @@ For physical constraints and explicit non-goals, see [docs/core-design.md](core-
 
 - **Pull-on-read `stdin` (`src/fsiond/Server.fs`, `src/fsion-client/`)**:
   - `PullStdinStream` on the daemon pulls chunks on demand via `StdinReadRequest`/`StdinChunk` in `file` and `-e` modes. Scripts that do not read `stdin` pay zero extra IPC round-trips and never block on unclosed pipes.
-- **Caught-`exit` parity (`src/fsiond/SessionHost.fs`)**:
+- **Caught-`exit` parity (`src/fsiond/FsiEvaluator.fs`, `src/fsiond/SessionHost.fs`)**:
   - Shadowed `exit` records the first exit code and writes an internal `exitMarker` to both `Out` and `Error`; `evaluate` truncates both streams at the marker and returns the first exit code on both normal return and `FsiCompilationException` (zero marker leakage). Note: unlike hard OS `exit`, managed `finally`/`use` blocks may still run during unwind.
-- **Post-run global state guards (`src/fsiond/Ambient.fs`, `src/fsiond/SessionHost.fs`)**:
+- **Post-run global state guards (`src/fsiond/Ambient.fs`, `src/fsiond/RuntimeGuards.fs`)**:
   - `Ambient.ensureInstalled ()` restores `Console.Out`/`Error`/`In`.
   - `captureGlobalState`/`restoreGlobalState` detach script-added delegates (`AppDomain.FirstChanceException`/`UnhandledException`/`ProcessExit`, `AssemblyLoadContext.Resolving`/`ResolvingUnmanagedDll`, `AppDomain.AssemblyResolve`, `TaskScheduler.UnobservedTaskException`), restore `CultureInfo`, and prune added `Trace.Listeners`.
 
 ## 7. Benchmark & Packaging Conventions
 
-- **Benchmark harness (`bench/run-bench.py`, `bench/data.json`)**:
+- **Benchmark harness (`bench/run-bench.py`, `bench/workloads.py`, `bench/data.json`)**:
   - Renders fresh F#/TS/JS/Python source per round from a per-invocation salt + round index, runs runners interleaved with per-round rotation, and records timings only when every runner exits 0 with byte-identical stdout.
   - Exercises default config resolution: unsets `FSION_CONFIG_DIR` and `FSION_PRELUDE`, sets empty `XDG_CONFIG_HOME` on POSIX, verifies via `SHGetKnownFolderPath(FOLDERID_RoamingAppData)` that no `Roaming\fsion\prelude.fsx` exists on Windows, and assigns a unique `FSION_PIPE`.
   - Default binaries are the gate-published client and built daemon; set `FSION_BINARY` and `FSIOND_PATH` to packaged executables to measure a bundle. Keep the repo-local `bench/.work/run-<salt>` carrier (`%TEMP%` on this host makes `bun` ~2x slower).

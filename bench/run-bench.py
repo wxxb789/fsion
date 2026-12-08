@@ -36,13 +36,20 @@ import sys
 import time
 from pathlib import Path
 
+from workloads import (
+    WORKLOAD_DIVERSE,
+    WORKLOAD_HELLO,
+    WORKLOAD_TYPICAL,
+    expected_output as _expected_output,
+    fsharp_source as _fsharp_source,
+    nonce as _nonce,
+    render_source as _render_workload_source,
+    typical_rows as _typical_rows,
+)
+
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parent
 DATA_FILE = BENCH_DIR / "data.json"
-
-WORKLOAD_HELLO = "hello"
-WORKLOAD_TYPICAL = "typical"
-WORKLOAD_DIVERSE = "diverse"
 
 def _windows_roaming_appdata() -> Path | None:
     if os.name != "nt":
@@ -132,213 +139,8 @@ def _discover_runners(data: dict, tfm: str, only: list[str] | None) -> tuple[lis
     return runners, missing
 
 
-def _nonce(salt: str, round_index: int, workload: str) -> tuple[str, int]:
-    digest = hashlib.sha256(f"{salt}:{round_index}:{workload}".encode("utf-8")).hexdigest()
-    return f"r{round_index:03d}-{digest[:8]}", (int(digest[:8], 16) % 900000) + 1000
-
-
-def _typical_rows(data: dict, nonce: str, seed: int) -> list[dict]:
-    spec = data["typical"]
-    rows = []
-    for index in range(spec["rows"]):
-        rows.append(
-            {
-                "name": f"item-{nonce}-{index}",
-                "score": (seed * (index + 3)) % spec["scoreModulus"],
-                "active": (index % spec["inactiveEvery"]) != 0,
-            }
-        )
-    return rows
-
-
-def _expected_output(workload: str, nonce: str, seed: int, domain: str, rows: list[dict]) -> str:
-    if workload == WORKLOAD_HELLO:
-        return f"hello {nonce} {seed * 2 + 7}\n"
-    if workload == WORKLOAD_DIVERSE:
-        return f"diverse {nonce} {seed * 2 + 7}\n"
-    ordered = sorted((row for row in rows if row["active"]), key=lambda row: (-row["score"], row["name"]))
-    lines = [f"domain={domain}"]
-    lines.extend(f"{row['name']}|{row['score']}" for row in ordered)
-    lines.append(f"count={len(ordered)}")
-    return "\n".join(lines) + "\n"
-
-
-def _json_literal(rows: list[dict]) -> str:
-    return json.dumps(rows, separators=(",", ":"), ensure_ascii=True)
-
-
-def _fsharp_source(workload: str, nonce: str, seed: int, rows: list[dict]) -> str:
-    if workload == WORKLOAD_HELLO:
-        return (
-            "let nonce = \"" + nonce + "\"\n"
-            "let seed = " + str(seed) + "\n"
-            "System.Console.Out.Write(\"hello \" + nonce + \" \" + string (seed * 2 + 7) + \"\\n\")\n"
-            "System.Console.Out.Flush()\n"
-        )
-    payload = _json_literal(rows)
-    return (
-        "open System\n"
-        "open System.Text.Json\n"
-        "\n"
-        "let nonce = \"" + nonce + "\"\n"
-        "let seed = " + str(seed) + "\n"
-        "let raw = \"\"\"" + payload + "\"\"\"\n"
-        "let domain =\n"
-        "    match Environment.GetEnvironmentVariable \"BENCH_DOMAIN\" with\n"
-        "    | null -> \"<missing>\"\n"
-        "    | value -> value\n"
-        "let ordered =\n"
-        "    (JsonDocument.Parse raw).RootElement.EnumerateArray()\n"
-        "    |> Seq.filter (fun element -> element.GetProperty(\"active\").GetBoolean())\n"
-        "    |> Seq.map (fun element -> element.GetProperty(\"name\").GetString(), element.GetProperty(\"score\").GetInt32())\n"
-        "    |> Seq.sortBy (fun (name, score) -> -score, name)\n"
-        "    |> Seq.toArray\n"
-        "Console.Out.Write(\"domain=\" + domain + \"\\n\")\n"
-        "for name, score in ordered do\n"
-        "    Console.Out.Write(name + \"|\" + string score + \"\\n\")\n"
-        "Console.Out.Write(\"count=\" + string ordered.Length + \"\\n\")\n"
-        "Console.Out.Flush()\n"
-    )
-
-
-def _js_source(workload: str, nonce: str, seed: int, rows: list[dict], typed: bool) -> str:
-    declare_nonce = f"const nonce: string = \"{nonce}\";" if typed else f"const nonce = \"{nonce}\";"
-    declare_seed = f"const seed: number = {seed};" if typed else f"const seed = {seed};"
-    if workload == WORKLOAD_HELLO:
-        return declare_nonce + "\n" + declare_seed + "\n" + "process.stdout.write(\"hello \" + nonce + \" \" + String(seed * 2 + 7) + \"\\n\");\n"
-    payload = _json_literal(rows)
-    typed_items = (
-        "const items: Array<[string, number, boolean]> = JSON.parse(raw).map("
-        "(row: { name: string; score: number; active: boolean }): [string, number, boolean] => "
-        "[row.name, row.score, row.active]);"
-        if typed
-        else "const items = JSON.parse(raw).map((row) => [row.name, row.score, row.active]);"
-    )
-    header = (
-        "type BenchRow = { name: string; score: number; active: boolean };\n"
-        if typed
-        else ""
-    )
-    return (
-        header
-        + declare_nonce + "\n"
-        + declare_seed + "\n"
-        + f"const raw = `{payload}`;\n"
-        + "const domain = process.env.BENCH_DOMAIN ?? \"<missing>\";\n"
-        + typed_items + "\n"
-        + "const ordered = items\n"
-        + "  .filter(([, , active]) => active)\n"
-        + "  .sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));\n"
-        + "let out = \"domain=\" + domain + \"\\n\";\n"
-        + "for (const [name, score] of ordered) out += name + \"|\" + score + \"\\n\";\n"
-        + "out += \"count=\" + ordered.length + \"\\n\";\n"
-        + "process.stdout.write(out);\n"
-    )
-
-
-def _python_source(workload: str, nonce: str, seed: int, rows: list[dict]) -> str:
-    header = "import sys\n\n"
-    if workload == WORKLOAD_HELLO:
-        return (
-            header
-            + "nonce = " + json.dumps(nonce) + "\n"
-            + "seed = " + str(seed) + "\n"
-            + "sys.stdout.buffer.write((\"hello \" + nonce + \" \" + str(seed * 2 + 7) + \"\\n\").encode(\"utf-8\"))\n"
-        )
-    payload = _json_literal(rows)
-    return (
-        header
-        + "import json\nimport os\n\n"
-        + "nonce = " + json.dumps(nonce) + "\n"
-        + "seed = " + str(seed) + "\n"
-        + "raw = " + json.dumps(payload) + "\n"
-        + "domain = os.environ.get(\"BENCH_DOMAIN\") or \"<missing>\"\n"
-        + "items = [(row[\"name\"], row[\"score\"], row[\"active\"]) for row in json.loads(raw)]\n"
-        + "ordered = sorted((row for row in items if row[2]), key=lambda row: (-row[1], row[0]))\n"
-        + "out = \"domain=\" + domain + \"\\n\"\n"
-        + "out += \"\".join(name + \"|\" + str(score) + \"\\n\" for name, score, _ in ordered)\n"
-        + "out += \"count=\" + str(len(ordered)) + \"\\n\"\n"
-        + "sys.stdout.buffer.write(out.encode(\"utf-8\"))\n"
-    )
-
-def _powershell_source(workload: str, nonce: str, seed: int, rows: list[dict]) -> str:
-    if workload == WORKLOAD_HELLO:
-        return (
-            f"$nonce = '{nonce}'\n"
-            f"$seed = {seed}\n"
-            "[Console]::Out.Write(\"hello $nonce $($seed * 2 + 7)`n\")\n"
-            "[Console]::Out.Flush()\n"
-        )
-    payload = _json_literal(rows).replace("'", "''")
-    return (
-        f"$raw = '{payload}'\n"
-        "$domain = if ([string]::IsNullOrEmpty($env:BENCH_DOMAIN)) { '<missing>' } else { $env:BENCH_DOMAIN }\n"
-        "$items = @((ConvertFrom-Json $raw) | ForEach-Object { $_ })\n"
-        "$ordered = @($items | Where-Object { $_.active } | Sort-Object @{ Expression = { -[int]$_.score } }, @{ Expression = { [string]$_.name } })\n"
-        "$sb = [System.Text.StringBuilder]::new()\n"
-        "[void]$sb.Append(\"domain=$domain`n\")\n"
-        "foreach ($row in $ordered) {\n"
-        "    [void]$sb.Append(\"$($row.name)|$($row.score)`n\")\n"
-        "}\n"
-        "[void]$sb.Append(\"count=$($ordered.Count)`n\")\n"
-        "[Console]::Out.Write($sb.ToString())\n"
-        "[Console]::Out.Flush()\n"
-    )
-
-
-
-def _diverse_source(ext: str, nonce: str, seed: int) -> str:
-    variant = (int(nonce.split("-")[0][1:]) - 1) % 4
-    if ext == "fsx":
-        setup = (
-            'type Input = { Value: int }\ntype Operation = | Twice of Input | Identity of int\n'
-            'let op = Twice { Value = seed }\n'
-            'let value = match op with Twice { Value = n } -> n * 2 + 7 | Identity n -> n',
-            'let value = [|seed; seed; 7|] |> Array.map id |> Seq.sum',
-            'let value = try if seed > 0 then failwith "positive" else seed with _ -> seed * 2 + 7',
-            'let value = System.Text.StringBuilder().Append(seed * 2).Append(" ").Append(7).ToString().Split()\n'
-            '            |> Array.sumBy int',
-        )[variant]
-        return f'let seed = {seed}\n{setup}\nSystem.Console.Out.Write(sprintf "diverse {nonce} %d\\n" value)\n'
-    if ext == "ps1":
-        setup = (
-            "$op = @{ kind = 'twice'; input = @{ value = $seed } }\n"
-            "$value = if ($op.kind -eq 'twice') { $op.input.value * 2 + 7 } else { $op.input.value }",
-            "$value = 0; foreach ($n in @($seed, $seed, 7)) { $value += $n }",
-            "try { if ($seed -gt 0) { throw 'positive' }; $value = $seed } catch { $value = $seed * 2 + 7 }",
-            "$value = 0; foreach ($p in (\"$($seed * 2) 7\").Split(' ')) { $value += [int]$p }",
-        )[variant]
-        return f"$seed = {seed}\n{setup}\n[Console]::Out.Write(\"diverse {nonce} $value`n\")\n[Console]::Out.Flush()\n"
-    if ext == "py":
-        setup = (
-            'op = ("twice", {"value": seed})\nmatch op:\n    case ("twice", {"value": n}): value = n * 2 + 7\n    case (_, n): value = n',
-            'value = sum(map(lambda n: n, [seed, seed, 7]))',
-            'try:\n    if seed > 0: raise ValueError("positive")\n    value = seed\nexcept ValueError:\n    value = seed * 2 + 7',
-            'value = sum(map(int, " ".join([str(seed * 2), str(7)]).split()))',
-        )[variant]
-        return f'import sys\nseed = {seed}\n{setup}\nsys.stdout.buffer.write(f"diverse {nonce} {{value}}\\n".encode())\n'
-    setup = (
-        'const op = { kind: "twice", input: { value: seed } };\n'
-        'const value = op.kind === "twice" ? op.input.value * 2 + 7 : op.input.value;',
-        'const value = [seed, seed, 7].map(n => n).reduce((a, b) => a + b, 0);',
-        'let value; try { if (seed > 0) throw new Error("positive"); value = seed; } catch { value = seed * 2 + 7; }',
-        'const value = [String(seed * 2), String(7)].join(" ").split(" ").reduce((a, b) => a + Number(b), 0);',
-    )[variant]
-    return f'const seed = {seed};\n{setup}\nprocess.stdout.write(`diverse {nonce} ${{value}}\\n`);\n'
-
-
 def _render_source(runner: Runner, workload: str, nonce: str, seed: int, rows: list[dict]) -> str:
-    if workload == WORKLOAD_DIVERSE:
-        return _diverse_source(runner.ext, nonce, seed)
-    if runner.ext == "fsx":
-        return _fsharp_source(workload, nonce, seed, rows)
-    if runner.kind == "node":
-        return _js_source(workload, nonce, seed, rows, typed=runner.ext == "ts")
-    if runner.ext == "py":
-        return _python_source(workload, nonce, seed, rows)
-    if runner.ext == "ps1":
-        return _powershell_source(workload, nonce, seed, rows)
-    raise ValueError(f"no source generator for runner {runner.id}")
+    return _render_workload_source(runner.id, runner.kind, runner.ext, workload, nonce, seed, rows)
 
 def _run_command(command: list[str], work_dir: Path, env: dict, timeout: float) -> dict:
     started = time.perf_counter()

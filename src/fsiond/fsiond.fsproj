@@ -13,6 +13,12 @@
     <Compile Include="Ambient.fs" />
     <Compile Include="Prelude.fs" />
     <Compile Include="NugetCache.fs" />
+    <Compile Include="HandleTracker.fs" />
+    <Compile Include="RuntimeGuards.fs" />
+    <Compile Include="ProcessStateGate.fs" />
+    <Compile Include="FsiEvaluator.fs" />
+    <Compile Include="SessionLifecycle.fs" />
+    <Compile Include="SessionPool.fs" />
     <Compile Include="SessionHost.fs" />
     <Compile Include="Server.fs" />
     <Compile Include="Program.fs" />

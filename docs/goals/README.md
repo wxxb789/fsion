@@ -6,12 +6,21 @@ Read [Core Design](../core-design.md) for enduring architectural invariants and 
 
 ## Lifecycle Convention
 
-- **Active queue**: Empty (Goals `0001`-`0009` completed and archived).
+- **Active queue**: Quint verification goals `0011`–`0015` (ready and provisional; see below).
 - **Archive**: Once a goal's outcome is accepted, move the completed goal file into `docs/goals/archive/` (adjusting relative links for the `archive/` directory depth only). Never rewrite archived contracts (exceptions: owner-authorized privacy/security redaction or relative-link repair, preserving all scope, completion criteria, and measurements verbatim).
 
 ## Active Series
 
-None.
+| Goal | Status | Prerequisite | Intended Outcome |
+|---|---|---|---|
+| [0011-quint-process-state-isolation.md](0011-quint-process-state-isolation.md) | Ready | None | Executable Quint model and real-code conformance for ProcessStateGate isolation, admission, cancellation and progress |
+| [0012-quint-daemon-generation-recovery.md](0012-quint-daemon-generation-recovery.md) | Ready | `0011` | Exclusive endpoint ownership, generation handoff, timeout classification and non-collateral recovery |
+| [0013-quint-named-session-identity.md](0013-quint-named-session-identity.md) | Provisional | `0012` | Named-session exclusivity, reset/TTL and explicit generation-loss semantics |
+| [0014-quint-warm-pool-and-prelude.md](0014-quint-warm-pool-and-prelude.md) | Provisional | `0011` | Warm-session ownership, publication, retention and prelude freshness |
+| [0015-quint-session-retirement-and-cleanup.md](0015-quint-session-retirement-and-cleanup.md) | Provisional | `0013`, `0014` | Session retirement, bounded deferred cleanup and resource accounting |
+
+The Quint series uses numeric order by default, one ready goal per execution session. Refine provisional contracts against accepted evidence before activation; independent goals may be pursued earlier in separate sessions. Goal number `0010` is reserved for the existing [unified Zig client benchmark evidence](../evidence/0010-benchmark-report.md); no missing historical goal contract is invented.
+
 ## Completed and Archived
 
 | Goal | Status | Prerequisite | Intended Outcome |

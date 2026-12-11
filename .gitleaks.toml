@@ -1,0 +1,7 @@
+# gitleaks 8.x scan configuration for fsion. Extend the default vendor rules;
+# add allowlist entries only for visibly fake placeholder values, never for live
+# credentials or real tokens.
+title = "fsion"
+
+[extend]
+useDefault = true

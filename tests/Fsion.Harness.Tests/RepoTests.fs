@@ -2,6 +2,7 @@ module Fsion.Harness.Tests.RepoTests
 
 open System
 open System.IO
+open System.Text.Json
 open Xunit
 open Fsion.Harness
 open Fsion.Harness.Tests.Support
@@ -61,11 +62,49 @@ type RootResolutionTests() =
     [<Fact>]
     member _.BuildScriptKeepsTheThinDispatcherShape() =
         let lines = File.ReadAllLines(Path.Combine(repositoryRoot, "build.fsx"))
-        Assert.True(lines.Length <= 40, sprintf "build.fsx has %d lines; the dispatcher cap is 40" lines.Length)
+        Assert.True(lines.Length <= 30, sprintf "build.fsx has %d lines; the dispatcher cap is 30" lines.Length)
         Assert.True(
             lines |> Array.exists (fun line -> line.StartsWith("#load \".harness/", StringComparison.Ordinal)),
             "build.fsx must load its modules from .harness/"
         )
+
+        let loadedModules =
+            lines
+            |> Array.choose (fun line ->
+                if line.StartsWith("#load \".harness/", StringComparison.Ordinal) && line.EndsWith("\"", StringComparison.Ordinal) then
+                    Some(line.Substring("#load \".harness/".Length, line.Length - "#load \".harness/".Length - 1))
+                else
+                    None)
+            |> Set.ofArray
+
+        let actualModules =
+            Directory.GetFiles(Path.Combine(repositoryRoot, ".harness"), "*.fs")
+            |> Array.map Path.GetFileName
+            |> Set.ofArray
+
+        Assert.Equal<Set<string>>(actualModules, loadedModules)
+
+        let fsproj = System.Xml.Linq.XDocument.Load(Path.Combine(repositoryRoot, ".harness", "Fsion.Harness.fsproj"))
+
+        let compiledModules =
+            fsproj.Descendants()
+            |> Seq.filter (fun el -> el.Name.LocalName = "Compile")
+            |> Seq.choose (fun el ->
+                match el.Attribute(System.Xml.Linq.XName.Get "Include") with
+                | null -> None
+                | attr -> Some(Path.GetFileName attr.Value))
+            |> Set.ofSeq
+
+        Assert.Equal<Set<string>>(actualModules, compiledModules)
+
+    [<Fact>]
+    member _.HarnessReadmeAndSourcesRespectSizeCaps() =
+        let readmeLines = File.ReadAllLines(Path.Combine(repositoryRoot, ".harness", "README.md"))
+        Assert.True(readmeLines.Length <= 80, sprintf ".harness/README.md has %d lines; cap is 80" readmeLines.Length)
+
+        for source in Directory.GetFiles(Path.Combine(repositoryRoot, ".harness"), "*.fs") do
+            let count = (File.ReadAllLines source).Length
+            Assert.True(count < 1000, sprintf "%s has %d LOC; cap is < 1000" (Path.GetFileName source) count)
 
     [<Fact>]
     member _.DispatcherRunsFromTheRepositoryRoot() =
@@ -79,3 +118,23 @@ type RootResolutionTests() =
     member _.DispatcherRunsFromTheTempDirectory() =
         use temp = new TempDirectory()
         assertHelpFrom temp.Path
+
+    [<Fact>]
+    member _.ListJsonAndInvalidFlagWorkFromTempDirectory() =
+        use temp = new TempDirectory()
+        let script = Path.Combine(repositoryRoot, "build.fsx")
+
+        let listRes = Support.run temp.Path "dotnet" [ "fsi"; script; "--"; "--list"; "--json" ]
+        Assert.True(listRes.ExitCode = 0, listRes.Stderr)
+        use listDoc = JsonDocument.Parse listRes.Stdout
+        Assert.Equal(1, listDoc.RootElement.GetProperty("schema_version").GetInt32())
+        Assert.True(listDoc.RootElement.GetProperty("checks").GetArrayLength() >= 6)
+
+        let hygieneRes = Support.run temp.Path "dotnet" [ "fsi"; script; "--"; "gate"; "--group"; "hygiene"; "--json" ]
+        Assert.True(hygieneRes.ExitCode = 0, Proc.combined hygieneRes)
+        use hygieneDoc = JsonDocument.Parse hygieneRes.Stdout
+        Assert.Equal(1, hygieneDoc.RootElement.GetProperty("schema_version").GetInt32())
+        Assert.True(hygieneDoc.RootElement.GetProperty("ok").GetBoolean())
+
+        let badRes = Support.run temp.Path "dotnet" [ "fsi"; script; "--"; "gate"; "--bogus-flag" ]
+        Assert.Equal(2, badRes.ExitCode)

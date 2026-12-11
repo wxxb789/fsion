@@ -6,7 +6,8 @@ module Cli =
     open System.IO
 
     type Command =
-        | GateCommand of framework: string * filter: string
+        | GateCommand of framework: string * filter: string * group: string option * asJson: bool
+        | ListCommand of asJson: bool
         | ClientCommand of output: string * framework: string * runtime: string * protocolAssembly: string option
         | PackageCommand of framework: string * runtime: string * output: string * skipSmokeTest: bool
 
@@ -17,13 +18,10 @@ module Cli =
 
     let usage (writer: TextWriter) : unit =
         writer.WriteLine "Usage:"
-        writer.WriteLine "  dotnet fsi build.fsx -- gate [--framework all|net10.0|net11.0] [--filter <xunit-filter>]"
-
-        writer.WriteLine
-            "  dotnet fsi build.fsx -- client --output <dir> [--framework net10.0|net11.0] [--runtime <rid>] [--protocol-assembly <path>]"
-
-        writer.WriteLine
-            "  dotnet fsi build.fsx -- package [--framework net10.0|net11.0] [--runtime <rid>] [--output <dir>] [--skip-smoke-test]"
+        writer.WriteLine "  dotnet fsi build.fsx -- gate [--framework all|net10.0|net11.0] [--filter <xunit-filter>] [--group <name>] [--json]"
+        writer.WriteLine "  dotnet fsi build.fsx -- --list [--json]"
+        writer.WriteLine "  dotnet fsi build.fsx -- client --output <dir> [--framework net10.0|net11.0] [--runtime <rid>] [--protocol-assembly <path>]"
+        writer.WriteLine "  dotnet fsi build.fsx -- package [--framework net10.0|net11.0] [--runtime <rid>] [--output <dir>] [--skip-smoke-test]"
 
     let private isSupportedFramework (framework: string) : bool =
         framework = "net10.0" || framework = "net11.0"
@@ -44,13 +42,23 @@ module Cli =
         if arguments.Length = 0 then
             UsageError None
         else
-            let command = arguments.[0].ToLowerInvariant()
+            let first = arguments.[0]
+            let command = first.ToLowerInvariant()
 
             if isHelpCommand command then
                 if arguments.Length = 1 then Help else UsageError(Some "help must be used alone")
+            elif command = "--list" || command = "list" then
+                match arguments |> Array.skip 1 with
+                | [||] -> Parsed(ListCommand false)
+                | [| "--json" |] -> Parsed(ListCommand true)
+                | extra -> UsageError(Some("unknown option: " + extra.[0]))
             else
-                let mutable framework = if command = "gate" then "all" else "net10.0"
+                let isGateLike = command = "gate" || command = "check"
+                let mutable framework = if isGateLike then "all" else "net10.0"
                 let mutable filter = ""
+                let mutable group: string option = None
+                let mutable asJson = false
+                let mutable listOnly = false
                 let mutable runtime = ""
                 let mutable outputDirectory = ""
                 let mutable protocolAssembly: string option = None
@@ -68,6 +76,16 @@ module Cli =
                     | "--filter" when index + 1 < arguments.Length ->
                         filter <- arguments.[index + 1]
                         index <- index + 2
+                    | "--group"
+                    | "-g" when index + 1 < arguments.Length ->
+                        group <- Some arguments.[index + 1]
+                        index <- index + 2
+                    | "--json" ->
+                        asJson <- true
+                        index <- index + 1
+                    | "--list" ->
+                        listOnly <- true
+                        index <- index + 1
                     | "--runtime"
                     | "-r" when index + 1 < arguments.Length ->
                         runtime <- arguments.[index + 1]
@@ -93,15 +111,22 @@ module Cli =
                     | Some message -> UsageError(Some message)
                     | None ->
                         match command with
-                        | "gate" ->
-                            if framework <> "all" && not (isSupportedFramework framework) then
+                        | "gate"
+                        | "check" ->
+                            if listOnly then
+                                Parsed(ListCommand asJson)
+                            elif framework <> "all" && not (isSupportedFramework framework) then
                                 UsageError(
                                     Some(sprintf "invalid --framework: %s (expected all, net10.0, or net11.0)" framework)
                                 )
                             else
-                                Parsed(GateCommand(framework, filter))
+                                match Gate.selectChecks group with
+                                | Error err -> UsageError(Some err)
+                                | Ok _ -> Parsed(GateCommand(framework, filter, group, asJson))
                         | "client" ->
-                            if String.IsNullOrEmpty outputDirectory then
+                            if asJson || listOnly || group.IsSome then
+                                UsageError(Some "client does not accept --group, --list, or --json")
+                            elif String.IsNullOrEmpty outputDirectory then
                                 UsageError(Some "client requires --output <dir>")
                             elif not (isSupportedFramework framework) then
                                 UsageError(
@@ -110,7 +135,9 @@ module Cli =
                             else
                                 Parsed(ClientCommand(outputDirectory, framework, runtime, protocolAssembly))
                         | "package" ->
-                            if not (isSupportedFramework framework) then
+                            if asJson || listOnly || group.IsSome then
+                                UsageError(Some "package does not accept --group, --list, or --json")
+                            elif not (isSupportedFramework framework) then
                                 UsageError(
                                     Some(sprintf "invalid --framework: %s (expected net10.0 or net11.0)" framework)
                                 )
@@ -129,9 +156,11 @@ module Cli =
             2
         | Parsed command ->
             match command with
-            | GateCommand(framework, filter) ->
-                Gate.run (Repo.repoRoot ()) framework filter
+            | ListCommand asJson ->
+                Gate.writeList Console.Out asJson
                 0
+            | GateCommand(framework, filter, group, asJson) ->
+                Gate.runWithOptions (Repo.repoRoot ()) framework filter group asJson
             | ClientCommand(outputDirectory, framework, runtime, protocolAssembly) ->
                 Client.buildClient (Repo.repoRoot ()) outputDirectory runtime framework protocolAssembly
                 |> ignore

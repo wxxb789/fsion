@@ -3,6 +3,7 @@ module Fsion.Tests.SeamDTests
 open System
 open System.Diagnostics
 open System.IO
+open System.Security.Cryptography
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -360,7 +361,26 @@ let ``POSIX autostart rejects symlinked lockfile immediately without stalling`` 
                 Assert.Equal(0, idRes.ExitCode)
                 idRes.Stdout.Trim()
 
-            let socketDir = Path.Combine(runtimeDir, "fsion-" + uid)
+            // Mirror Ipc.fs / posix.zig buildSocketLayout exactly (including
+            // SHA-256 shortening and /tmp fallback when runtimeDir is long).
+            let sanitized = sanitizeName endpoint
+            let primaryDir = Path.Combine(runtimeDir.TrimEnd('/'), "fsion-" + uid)
+            let directCandidate = primaryDir + "/" + sanitized + ".sock"
+            let socketDir, lockBaseName =
+                if Encoding.UTF8.GetByteCount directCandidate <= 100 then
+                    primaryDir, sanitized
+                else
+                    let hash16 =
+                        SHA256.HashData(Encoding.UTF8.GetBytes sanitized)
+                        |> Convert.ToHexString
+                        |> fun value -> value.Substring(0, 16).ToLowerInvariant()
+                    let dir =
+                        if Encoding.UTF8.GetByteCount primaryDir + 28 <= 100 then
+                            primaryDir
+                        else
+                            "/tmp/fsion-" + uid
+                    dir, "fsion-" + hash16
+
             Directory.CreateDirectory socketDir |> ignore
             File.SetUnixFileMode(
                 socketDir,
@@ -369,18 +389,51 @@ let ``POSIX autostart rejects symlinked lockfile immediately without stalling`` 
 
             let targetPath = Path.Combine(directory, "decoy-target")
             File.WriteAllText(targetPath, "decoy")
-            let lockPath = Path.Combine(socketDir, "autostart-" + endpoint + ".lock")
+            let lockPath = Path.Combine(socketDir, "autostart-" + lockBaseName + ".lock")
+            if File.Exists lockPath || File.ResolveLinkTarget(lockPath, false) <> null then
+                File.Delete lockPath
             File.CreateSymbolicLink(lockPath, targetPath) |> ignore
+            try
+                let stopwatch = Stopwatch.StartNew()
+                let result =
+                    context.Run(
+                        [ "-e"; "printfn \"should-fail\"" ],
+                        timeoutMs = 15000,
+                        extraEnv = [ "XDG_RUNTIME_DIR", runtimeDir ]
+                    )
+                stopwatch.Stop()
 
+                Assert.NotEqual(0, result.ExitCode)
+                Assert.Contains("refused to connect to unsafe POSIX socket directory", result.Stderr)
+                Assert.True(stopwatch.Elapsed.TotalSeconds < 10.0, "symlink rejection stalled for " + string stopwatch.Elapsed.TotalSeconds + " s")
+            finally
+                try File.Delete lockPath with _ -> ())
+
+[<Fact>]
+let ``client reports disconnect cleanly when server closes at frame boundary after StdinReadRequest`` () =
+    withContext "disconnect-after-stdin-req" (fun context directory ->
+        let endpoint = { Name = endpointNameOf context }
+        use listener = Ipc.createListener endpoint
+        let serverTask =
+            Task.Run(fun () ->
+                try
+                    use conn = listener.Accept().GetAwaiter().GetResult()
+                    match tryReceiveFrame conn with
+                    | Some _ ->
+                        sendResponse conn (StdinReadRequest 4096)
+                        conn.Flush()
+                    | None -> ()
+                with _ ->
+                    ())
+
+        try
             let stopwatch = Stopwatch.StartNew()
-            let result =
-                context.Run(
-                    [ "-e"; "printfn \"should-fail\"" ],
-                    timeoutMs = 15000,
-                    extraEnv = [ "XDG_RUNTIME_DIR", runtimeDir ]
-                )
+            let result = context.Run([ "-e"; "printfn \"never\"" ], stdin = "", timeoutMs = 15000)
             stopwatch.Stop()
 
-            Assert.NotEqual(0, result.ExitCode)
-            Assert.Contains("refused to connect to unsafe POSIX socket directory", result.Stderr)
-            Assert.True(stopwatch.Elapsed.TotalSeconds < 10.0, "symlink rejection stalled for " + string stopwatch.Elapsed.TotalSeconds + " s"))
+            Assert.Equal(1, result.ExitCode)
+            Assert.Contains("closed the connection without a response", result.Stderr)
+            Assert.True(stopwatch.Elapsed.TotalSeconds < 10.0, "disconnect took " + string stopwatch.Elapsed.TotalSeconds + " s")
+        finally
+            listener.Stop()
+            serverTask.Wait 5000 |> ignore)

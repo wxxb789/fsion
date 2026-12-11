@@ -330,18 +330,20 @@ pub fn ensureDaemon(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]
     }
 
     if (is_windows) {
-        var lock = win.AutoStartLock.acquire(endpoint, 5000);
+        var lock = win.AutoStartLock.acquire(endpoint, 30000);
         defer lock.release();
         return startUnderLease(env_block, options, prelude_path, endpoint, lock.acquired, false);
     } else {
-        var lock = posix.AutoStartLock.acquire(env_block, endpoint, 5000);
+        var lock = posix.AutoStartLock.acquire(env_block, endpoint, 30000);
         defer lock.release();
         return startUnderLease(env_block, options, prelude_path, endpoint, lock.acquired, lock.refused);
     }
 }
 
-// The lease owner re-probes and spawns; every waiter only connects, so a cold
-// burst starts one fsiond and a failed lease acquisition never spawns.
+// The lease owner re-probes, spawns, and holds the lease until the spawned
+// daemon is connectable (or times out). Waiters either acquire the lease after
+// the daemon is already listening (fast-connecting on the re-probe) or only
+// connect without spawning if lease acquisition timed out.
 fn startUnderLease(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]const u8, endpoint: []const u8, acquired: bool, refused: bool) EnsureResult {
     if (refused) return .{ .err = securityRefusedMessage() };
     if (acquired) {
@@ -386,7 +388,7 @@ pub fn sendAndReceiveImpl(conn: *Conn, frame: []const u8, timeout_ms: ?i32, allo
     while (true) {
         const st = conn.readFrame(deadline_ns, &stdin_feed);
         if (st == .timed_out) return .{ .deadline_expired = timeout_ms orelse 0 };
-        if (st == .eof_at_start and !saw_any_frame) return .eof_before_response;
+        if (st == .eof_at_start) return if (!saw_any_frame) .eof_before_response else .no_response;
         if (st == .eof) return .no_response;
         saw_any_frame = true;
 

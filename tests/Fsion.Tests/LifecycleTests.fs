@@ -304,10 +304,16 @@ let ``--no-daemon refuses an explicit shared --pipe endpoint without starting a 
 let ``named session tombstones stay under the isolated private runtime root and are removed on clean stop`` () =
     withContext "tombstone-runtime-dir" (fun context _ ->
         let isolatedTemp = createTempDir "tombstone-temp"
+
+        // POSIX resolution prefers XDG_RUNTIME_DIR over TMPDIR; redirect it too or the daemon
+        // writes tombstones into the runner's real runtime root.
         let environment =
             [ "TMPDIR", isolatedTemp
               "TEMP", isolatedTemp
               "TMP", isolatedTemp ]
+            @ (match Environment.GetEnvironmentVariable "XDG_RUNTIME_DIR" with
+               | null | "" -> []
+               | _ -> [ "XDG_RUNTIME_DIR", isolatedTemp ])
 
         let generationFiles () =
             let roots: string[] =

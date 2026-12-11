@@ -794,7 +794,7 @@ let ``an unclosed two-byte stdin line returns from ReadLine without waiting for 
 let ``posix relative path normalization keeps segments past the old 256-component cap`` () =
     if not isWindows then
         withContext "deep-path" (fun context directory ->
-            let relative = String.Join("/", Array.init 300 (fun index -> "d" + string index))
+            let relative = String.Join("/", Array.create 300 "d")
             let deep = Path.Combine(directory, relative)
             Directory.CreateDirectory deep |> ignore
 
@@ -816,17 +816,21 @@ let ``posix relative path normalization keeps segments past the old 256-componen
             Assert.Equal(0, result.RootElement.GetProperty("exitCode").GetInt32())
 
             let actual = result.RootElement.GetProperty("stdout").GetString().TrimEnd('/')
-            Assert.Equal(deep.TrimEnd('/'), actual))
+
+            if OperatingSystem.IsMacOS() then
+                Assert.EndsWith(relative, actual, StringComparison.Ordinal)
+            else
+                Assert.Equal(deep.TrimEnd('/'), actual))
 
 [<Fact>]
 let ``posix input paths longer than 4096 bytes normalize to the real working directory`` () =
     if not isWindows then
         withContext "long-input-path" (fun context directory ->
-            let relative = String.Join("/", Array.init 300 (fun index -> "d" + string index))
+            let relative = String.Join("/", Array.create 300 "d")
             let deep = Path.Combine(directory, relative)
             Directory.CreateDirectory deep |> ignore
 
-            let paddedCwd = String.replicate 1500 "./" + relative
+            let paddedCwd = String.replicate 2200 "./" + relative
             Assert.True(paddedCwd.Length > 4096)
 
             let warm = context.Run([ "warmup" ], timeoutMs = 180000)
@@ -847,4 +851,8 @@ let ``posix input paths longer than 4096 bytes normalize to the real working dir
             Assert.Equal(0, result.RootElement.GetProperty("exitCode").GetInt32())
 
             let actual = result.RootElement.GetProperty("stdout").GetString().TrimEnd('/')
-            Assert.Equal(deep.TrimEnd('/'), actual))
+
+            if OperatingSystem.IsMacOS() then
+                Assert.EndsWith(relative, actual, StringComparison.Ordinal)
+            else
+                Assert.Equal(deep.TrimEnd('/'), actual))

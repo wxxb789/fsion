@@ -1,0 +1,286 @@
+module Fsion.Harness.Tests.CiWorkflowParityTests
+
+// CI-parity proof: the workflow calls the harness entrypoint and never restates
+// the checks the gate owns. Every assertion parses the real YAML with YamlDotNet;
+// mutation fixtures prove the guards catch disabled jobs, disabled steps and
+// continue-on-error entries.
+
+open System
+open System.IO
+open Xunit
+open YamlDotNet.RepresentationModel
+open Fsion.Harness.Tests.Support
+
+let private workflowPath = Path.Combine(repositoryRoot, ".github", "workflows", "ci.yml")
+let private gateJobName = "build-test-package"
+
+let private parseDocument (text: string) : YamlNode =
+    let stream = YamlStream()
+    use reader = new StringReader(text)
+    stream.Load reader
+
+    if stream.Documents.Count <> 1 then
+        failwithf "expected exactly one YAML document, found %d" stream.Documents.Count
+
+    stream.Documents.[0].RootNode
+
+let private workflow () : YamlNode =
+    parseDocument (File.ReadAllText workflowPath)
+
+let private mapping (node: YamlNode) : YamlMappingNode =
+    match node with
+    | :? YamlMappingNode as map -> map
+    | _ -> failwithf "expected a YAML mapping, found %s" (node.GetType().Name)
+
+let private sequenceOf (node: YamlNode) : YamlNode list =
+    match node with
+    | :? YamlSequenceNode as sequence -> List.ofSeq sequence.Children
+    | _ -> failwithf "expected a YAML sequence, found %s" (node.GetType().Name)
+
+let private scalar (node: YamlNode) : string =
+    match node with
+    | :? YamlScalarNode as value ->
+        match value.Value with
+        | null -> ""
+        | text -> text
+    | _ -> failwithf "expected a YAML scalar, found %s" (node.GetType().Name)
+
+let private child (key: string) (map: YamlMappingNode) : YamlNode option =
+    map.Children
+    |> Seq.tryPick (fun pair ->
+        match pair.Key with
+        | :? YamlScalarNode as name when name.Value = key -> Some pair.Value
+        | _ -> None)
+
+let private requiredChild (key: string) (map: YamlMappingNode) : YamlNode =
+    match child key map with
+    | Some node -> node
+    | None -> failwithf "ci.yml is missing the YAML key '%s'" key
+
+let private jobsOf (root: YamlNode) : YamlMappingNode =
+    root |> mapping |> requiredChild "jobs" |> mapping
+
+let private jobNames (root: YamlNode) : string list =
+    jobsOf root |> fun jobs -> jobs.Children |> Seq.map (fun pair -> scalar pair.Key) |> List.ofSeq
+
+let private jobNode (root: YamlNode) (name: string) : YamlMappingNode =
+    jobsOf root |> requiredChild name |> mapping
+
+let private matrixValues (root: YamlNode) (jobName: string) (axis: string) : string list =
+    let matrix =
+        jobNode root jobName
+        |> requiredChild "strategy"
+        |> mapping
+        |> requiredChild "matrix"
+        |> mapping
+
+    matrix |> requiredChild axis |> sequenceOf |> List.map scalar
+
+let private allSteps (root: YamlNode) : (string * YamlNode) list =
+    [ for pair in (jobsOf root).Children do
+          let jobName = scalar pair.Key
+          for step in requiredChild "steps" (mapping pair.Value) |> sequenceOf do
+              yield jobName, step ]
+
+let private stepLabel (step: YamlMappingNode) : string =
+    child "name" step |> Option.map scalar |> Option.defaultValue "<unnamed step>"
+
+let private runTexts (root: YamlNode) : string list =
+    [ for _, step in allSteps root do
+          match child "run" (mapping step) with
+          | Some node -> yield scalar node
+          | None -> () ]
+
+let private harnessCalls (root: YamlNode) : string list =
+    runTexts root
+    |> List.filter (fun text -> text.Contains("dotnet fsi build.fsx", StringComparison.Ordinal))
+
+let private normalized (value: string) : string =
+    value.Trim().Trim([| '"'; '\'' |]).Replace(" ", "").Replace("\t", "").ToLowerInvariant()
+
+let private isDisabled (value: string) : bool =
+    match normalized value with
+    | "false"
+    | "${{false}}"
+    | "0" -> true
+    | _ -> false
+
+let private isContinueOnError (value: string) : bool =
+    match normalized value with
+    | "true"
+    | "${{true}}" -> true
+    | _ -> false
+
+let private stepProblems (jobName: string) (step: YamlNode) : string list =
+    let problems = ResizeArray<string>()
+    let stepMap = mapping step
+    let label = stepLabel stepMap
+
+    match child "if" stepMap with
+    | Some node when isDisabled (scalar node) ->
+        problems.Add(sprintf "job '%s' step '%s' is disabled by if: %s" jobName label (scalar node))
+    | _ -> ()
+
+    match child "continue-on-error" stepMap with
+    | Some node when isContinueOnError (scalar node) ->
+        problems.Add(sprintf "job '%s' step '%s' enables continue-on-error" jobName label)
+    | _ -> ()
+
+    List.ofSeq problems
+
+let private workflowViolations (root: YamlNode) : string list =
+    [ for pair in (jobsOf root).Children do
+          let jobName = scalar pair.Key
+          let job = mapping pair.Value
+
+          match child "if" job with
+          | Some node when isDisabled (scalar node) ->
+              yield sprintf "job '%s' is disabled by if: %s" jobName (scalar node)
+          | _ -> ()
+
+          match child "continue-on-error" job with
+          | Some node when isContinueOnError (scalar node) ->
+              yield sprintf "job '%s' enables continue-on-error" jobName
+          | _ -> ()
+
+          for step in requiredChild "steps" job |> sequenceOf do
+              yield! stepProblems jobName step ]
+
+let private restatedFragments =
+    [ "dotnet build"
+      "dotnet test"
+      "dotnet publish"
+      "git ls-files --eol"
+      "build-exe"
+      "zig build-exe" ]
+
+let private restatedChecks (root: YamlNode) : string list =
+    [ for jobName, step in allSteps root do
+          let stepMap = mapping step
+
+          match child "run" stepMap with
+          | Some node ->
+              let text = scalar node
+
+              for fragment in restatedFragments do
+                  if text.Contains(fragment, StringComparison.Ordinal) then
+                      yield sprintf "job '%s' step '%s' restates '%s'" jobName (stepLabel stepMap) fragment
+          | None -> () ]
+
+type CiWorkflowParityTests() =
+    [<Fact>]
+    member _.WorkflowDeclaresOneGateJob() =
+        Assert.Equal<string list>([ gateJobName ], jobNames (workflow ()))
+
+    [<Fact>]
+    member _.MatrixCoversThreeOperatingSystemsAndTwoFrameworks() =
+        let root = workflow ()
+
+        Assert.Equal<string list>(
+            [ "macos-latest"; "ubuntu-latest"; "windows-latest" ],
+            matrixValues root gateJobName "os" |> List.sort
+        )
+
+        Assert.Equal<string list>([ "net10.0"; "net11.0" ], matrixValues root gateJobName "tfm")
+
+    [<Fact>]
+    member _.GateStepCallsTheRepositoryGateWithTheMatrixFramework() =
+        let calls = harnessCalls (workflow ())
+        Assert.Equal(2, List.length calls)
+        let gateCalls = calls |> List.filter (fun text -> text.Contains(" -- gate ", StringComparison.Ordinal))
+        Assert.Equal(1, List.length gateCalls)
+        let gate = List.head gateCalls
+        Assert.Contains("--framework ${{ matrix.tfm }}", gate)
+        Assert.Contains("--filter \"Category!=Perf\"", gate)
+
+    [<Fact>]
+    member _.PackageStepCallsThePackageCommandOnNet10() =
+        let calls = harnessCalls (workflow ())
+        let packageCalls = calls |> List.filter (fun text -> text.Contains(" -- package ", StringComparison.Ordinal))
+        Assert.Equal(1, List.length packageCalls)
+        Assert.Contains("--framework net10.0", List.head packageCalls)
+
+    [<Fact>]
+    member _.WorkflowNeverRestatesIndividualChecks() =
+        Assert.Empty(restatedChecks (workflow ()))
+
+    [<Fact>]
+    member _.EveryJobAndStepIsEnabled() =
+        Assert.Empty(workflowViolations (workflow ()))
+
+let private mutationWorkflow (jobExtra: string) (stepExtra: string) : string =
+    String.concat
+        "\n"
+        [ "name: mutation"
+          "on:"
+          "  pull_request:"
+          "jobs:"
+          "  build-test-package:"
+          "    runs-on: ubuntu-latest"
+          jobExtra
+          "    steps:"
+          "      - run: dotnet fsi build.fsx -- gate --framework net10.0"
+          stepExtra ]
+
+type GateMutationTests() =
+    [<Theory>]
+    [<InlineData("    if: false")>]
+    [<InlineData("    if: ${{ false }}")>]
+    [<InlineData("    if: 0")>]
+    [<InlineData("    if: FALSE")>]
+    member _.DisabledJobIsRejected(extra: string) =
+        let violations = workflowViolations (parseDocument (mutationWorkflow extra ""))
+
+        Assert.True(
+            violations |> List.exists (fun violation -> violation.Contains "job 'build-test-package' is disabled"),
+            String.Join("; ", violations)
+        )
+
+    [<Theory>]
+    [<InlineData("        if: false")>]
+    [<InlineData("        if: ${{ false }}")>]
+    [<InlineData("        if: '0'")>]
+    [<InlineData("        if: False")>]
+    member _.DisabledStepIsRejected(extra: string) =
+        let violations = workflowViolations (parseDocument (mutationWorkflow "" extra))
+
+        Assert.True(
+            violations |> List.exists (fun violation -> violation.Contains "step '<unnamed step>' is disabled"),
+            String.Join("; ", violations)
+        )
+
+    [<Theory>]
+    [<InlineData("    continue-on-error: true")>]
+    [<InlineData("    continue-on-error: 'true'")>]
+    [<InlineData("    continue-on-error: ${{ true }}")>]
+    [<InlineData("    continue-on-error: TRUE")>]
+    member _.ContinueOnErrorJobIsRejected(extra: string) =
+        let violations = workflowViolations (parseDocument (mutationWorkflow extra ""))
+
+        Assert.True(
+            violations |> List.exists (fun violation -> violation.Contains "job 'build-test-package' enables continue-on-error"),
+            String.Join("; ", violations)
+        )
+
+    [<Theory>]
+    [<InlineData("        continue-on-error: true")>]
+    [<InlineData("        continue-on-error: 'true'")>]
+    [<InlineData("        continue-on-error: ${{ true }}")>]
+    member _.ContinueOnErrorStepIsRejected(extra: string) =
+        let violations = workflowViolations (parseDocument (mutationWorkflow "" extra))
+
+        Assert.True(
+            violations |> List.exists (fun violation -> violation.Contains "step '<unnamed step>' enables continue-on-error"),
+            String.Join("; ", violations)
+        )
+
+    [<Fact>]
+    member _.ARealConditionalIsNotTreatedAsDisabled() =
+        let text = mutationWorkflow "" "        if: matrix.tfm == 'net10.0'"
+        Assert.Empty(workflowViolations (parseDocument text))
+
+    [<Fact>]
+    member _.AWorkflowRestatingACheckIsRejected() =
+        let text = mutationWorkflow "" "      - run: dotnet build fsion.slnx -c Release"
+        let problems = restatedChecks (parseDocument text)
+        Assert.True(problems |> List.exists (fun problem -> problem.Contains "dotnet build"), String.Join("; ", problems))

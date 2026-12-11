@@ -3,7 +3,11 @@
     <Project Path="src/Fsion.Protocol/Fsion.Protocol.fsproj" />
     <Project Path="src/fsiond/fsiond.fsproj" />
   </Folder>
+  <Folder Name="/.harness/">
+    <Project Path=".harness/Fsion.Harness.fsproj" />
+  </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Fsion.Harness.Tests/Fsion.Harness.Tests.fsproj" />
     <Project Path="tests/Fsion.Tests/Fsion.Tests.fsproj" />
   </Folder>
 </Solution>

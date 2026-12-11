@@ -175,8 +175,10 @@ source line numbers preserved.
 | `src/fsion-client` | Zero-CRT Zig thin CLI: arguments, daemon discovery/auto-start, IPC client, `--json`, `batch`, output passthrough |
 | `src/fsiond` | Reactor: session pool, `AsyncLocal` console routing, prelude, NuGet cache, drain-and-respawn |
 | `tests/Fsion.Tests` | Black-box tests driving the built `fsion` over real IPC against `dotnet fsi` |
+| `tests/Fsion.Harness.Tests` | Unit tests for the build harness plus the real-YAML `ci.yml` parity proof |
 | `bench/` | Interleaved unseen-script benchmark (`run-bench.py`, `data.json`) |
-| `build.fsx` | F# build/gate/client/package runner (`dotnet fsi build.fsx -- gate\|client\|package`) |
+| `.harness/` | F# harness modules behind the entrypoint (see [`.harness/README.md`](.harness/README.md)) |
+| `build.fsx` | Thin dispatcher for `dotnet fsi build.fsx -- gate\|client\|package` |
 | `docs/` | Core design, spec, goal contracts, plans, evidence |
 
 ## Development
@@ -186,8 +188,8 @@ dotnet fsi build.fsx -- gate
 ```
 
 The gate builds Release for `net10.0` and `net11.0`, builds the standalone zero-CRT Zig `fsion` client,
-runs the black-box test suite for both TFMs, and verifies LF line endings. F# projects build with
-`TreatWarningsAsErrors=true`. Keep tracked text files LF-terminated.
+runs the black-box test suite and the `.harness/` self-tests for both TFMs, and verifies LF line
+endings. F# projects build with `TreatWarningsAsErrors=true`. Keep tracked text files LF-terminated.
 
 To run the same single-TFM correctness gate as CI:
 

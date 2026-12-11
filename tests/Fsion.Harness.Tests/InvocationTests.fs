@@ -97,32 +97,42 @@ type CliParseTests() =
     [<Fact>]
     member _.ClientRequiresAnOutputDirectory() =
         match Cli.parse [| "client" |] with
-        | Cli.Invalid message -> Assert.Equal("client requires --output <dir>", message)
+        | Cli.UsageError(Some message) -> Assert.Equal("client requires --output <dir>", message)
         | other -> failwithf "unexpected parse result: %A" other
 
     [<Fact>]
     member _.UnsupportedFrameworkIsRejected() =
         match Cli.parse [| "gate"; "--framework"; "net9.0" |] with
-        | Cli.Invalid message -> Assert.Contains("invalid --framework: net9.0", message)
+        | Cli.UsageError(Some message) -> Assert.Contains("invalid --framework: net9.0", message)
         | other -> failwithf "unexpected parse result: %A" other
 
     [<Fact>]
     member _.UnknownOptionIsRejected() =
         match Cli.parse [| "gate"; "--nope" |] with
-        | Cli.Invalid message -> Assert.Equal("unknown option: --nope", message)
+        | Cli.UsageError(Some message) -> Assert.Equal("unknown option: --nope", message)
         | other -> failwithf "unexpected parse result: %A" other
 
     [<Fact>]
-    member _.NoArgumentsPrintsUsageWithFailure() =
+    member _.MissingCommandIsAUsageError() =
         match Cli.parse [||] with
-        | Cli.PrintUsage 1 -> ()
+        | Cli.UsageError None -> ()
         | other -> failwithf "unexpected parse result: %A" other
 
     [<Fact>]
-    member _.HelpPrintsUsageWithoutFailure() =
+    member _.ExplicitHelpSucceeds() =
         match Cli.parse [| "build.fsx"; "--"; "--help" |] with
-        | Cli.PrintUsage 0 -> ()
+        | Cli.Help -> ()
         | other -> failwithf "unexpected parse result: %A" other
+
+    [<Fact>]
+    member _.HelpCombinedWithOtherArgumentsIsAUsageError() =
+        for argv in
+            [ [| "gate"; "--help" |]
+              [| "--help"; "--bogus" |]
+              [| "help"; "gate" |] ] do
+            match Cli.parse argv with
+            | Cli.UsageError(Some message) -> Assert.Contains("help", message)
+            | other -> failwithf "unexpected parse result for %A: %A" argv other
 
     [<Fact>]
     member _.PackageDefaultsToNet10() =

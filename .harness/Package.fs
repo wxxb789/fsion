@@ -8,7 +8,6 @@ module Package =
 
     let private utf8NoBom = Text.UTF8Encoding(false)
     let private smokeTimeout = TimeSpan.FromSeconds 300.0
-    let private timeoutSeconds = 300
 
     let publishArguments (repoRoot: string) (framework: string) (runtime: string) (stage: string) : string list =
         [ "publish"; Path.Combine(repoRoot, "src", "fsiond", "fsiond.fsproj")

@@ -35,6 +35,25 @@ type RootResolutionTests() =
         | None -> failwith "root resolution failed from the harness location"
 
     [<Fact>]
+    member _.ShortPathFormsCanonicalizeToTheSameRoot() =
+        let shortRoot = Support.shortPath repositoryRoot
+        assertSamePath repositoryRoot shortRoot
+
+        match Repo.tryFindRootFrom shortRoot with
+        | Some root -> assertSamePath repositoryRoot root
+        | None -> failwith "root resolution failed from the short path form"
+
+    [<Fact>]
+    member _.CanonicalPathCollapsesWindowsShortSegments() =
+        let shortRoot = Support.shortPath repositoryRoot
+
+        if shortRoot <> repositoryRoot then
+            Assert.True(
+                String.Equals(Repo.canonicalPath repositoryRoot, Repo.canonicalPath shortRoot, StringComparison.OrdinalIgnoreCase),
+                sprintf "canonicalPath did not expand '%s' to '%s'" shortRoot repositoryRoot
+            )
+
+    [<Fact>]
     member _.TemporaryDirectoryIsOutsideAnyRepository() =
         let temporary = Path.Combine(Path.GetTempPath(), "fsion-harness-absent-" + Guid.NewGuid().ToString("N"))
         Assert.Equal<string option>(None, Repo.tryFindRootFrom temporary)

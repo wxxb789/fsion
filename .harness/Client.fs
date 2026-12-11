@@ -29,13 +29,26 @@ module Client =
             |> Array.map (fun name -> Path.Combine(directory, name)))
         |> Array.toList
 
+    /// Exact-case lookup first, then the last case-insensitive match when the
+    /// platform treats environment variable names case-insensitively.
+    let tryFindEnvironment (caseInsensitive: bool) (environment: Map<string, string>) (name: string) : string option =
+        match environment.TryFind name with
+        | Some value -> Some value
+        | None when caseInsensitive ->
+            environment
+            |> Map.toList
+            |> List.filter (fun (key, _) -> String.Equals(key, name, StringComparison.OrdinalIgnoreCase))
+            |> List.tryLast
+            |> Option.map snd
+        | None -> None
+
     /// Roots searched for a mise-installed zig, in order: MISE_DATA_DIR, the
-    /// user profile default, LOCALAPPDATA on Windows, then the local tool drive.
-    let miseRoots (environment: Map<string, string>) (userProfile: string) : string list =
+    /// user profile default, LOCALAPPDATA, then the local tool drive on Windows.
+    let miseRootsFor (isWindows: bool) (environment: Map<string, string>) (userProfile: string) : string list =
         let roots = ResizeArray<string>()
 
         let add (key: string) (project: string -> string) =
-            match environment.TryFind key with
+            match tryFindEnvironment isWindows environment key with
             | Some directory when not (String.IsNullOrEmpty directory) -> roots.Add(project directory)
             | _ -> ()
 
@@ -43,8 +56,12 @@ module Client =
         if not (String.IsNullOrEmpty userProfile) then
             roots.Add(Path.Combine(userProfile, ".local", "share", "mise"))
         add "LOCALAPPDATA" (fun directory -> Path.Combine(directory, "mise"))
-        roots.Add "Q:/.tools/mise/data"
+        if isWindows then
+            roots.Add "Q:/.tools/mise/data"
         List.ofSeq roots
+
+    let miseRoots (environment: Map<string, string>) (userProfile: string) : string list =
+        miseRootsFor (OperatingSystem.IsWindows()) environment userProfile
 
     let zigMiseCandidates (root: string) : string list =
         [ "zig.exe"; "zig" ]

@@ -31,8 +31,9 @@ Nothing here ships: `.harness/Fsion.Harness.fsproj` is a non-packable, multi-tar
 ## Gate and exit codes
 
 `gate` prints each child command after `==>` and `GATE PASSED` on success. Exit codes: `0`
-passed, `1` a command failed (the dispatcher prints `BUILD FAILED: <reason>`), `2` usage when
-no command is given. `gate` runs the harness self-tests per TFM, so a broken harness fails CI.
+passed or `--help`, `1` a command or check failed (the dispatcher prints `BUILD FAILED:
+<reason>`), `2` a missing or invalid invocation, whose usage goes to stderr. `gate` runs the
+harness self-tests per TFM, so a broken harness fails CI.
 
 ## CI wiring
 
@@ -49,6 +50,7 @@ disabled jobs/steps and `continue-on-error` entries.
 - A timed-out child is killed with its process tree, then the pipes are drained with a 5 s bound.
 - `package` cross-packages only when the RID matches the host OS; the CI matrix covers
   `win-*`, `linux-*`, and `osx-*`.
+- Windows 8.3 short paths (`RUNNER~1`) are expanded to their long form before path comparisons.
 - Harness tests spawn `dotnet fsi <repo>/build.fsx -- --help` from the repository root, a
   subdirectory, and `$TEMP` to prove the entrypoint is CWD-independent.
 - No waivers are committed; the bundle check rejects any `.harness/` entry in the packaged stage.

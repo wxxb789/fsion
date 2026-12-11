@@ -43,14 +43,19 @@ type ZigResolutionTests() =
               Path.Combine("home", ".local", "share", "mise")
               Path.Combine("local-app-data", "mise")
               "Q:/.tools/mise/data" ],
-            Client.miseRoots environment "home"
+            Client.miseRootsFor true environment "home"
         )
 
     [<Fact>]
     member _.MiseRootsFallBackToTheProfileAndTheLocalToolDrive() =
         Assert.Equal<string list>(
             [ Path.Combine("home", ".local", "share", "mise"); "Q:/.tools/mise/data" ],
-            Client.miseRoots Map.empty "home"
+            Client.miseRootsFor true Map.empty "home"
+        )
+
+        Assert.Equal<string list>(
+            [ Path.Combine("home", ".local", "share", "mise") ],
+            Client.miseRootsFor false Map.empty "home"
         )
 
     [<Fact>]
@@ -59,8 +64,36 @@ type ZigResolutionTests() =
 
         Assert.Equal<string list>(
             [ Path.Combine("home", ".local", "share", "mise"); "Q:/.tools/mise/data" ],
-            Client.miseRoots environment "home"
+            Client.miseRootsFor true environment "home"
         )
+
+    [<Fact>]
+    member _.WindowsEnvironmentLookupIsCaseInsensitive() =
+        let environment = Map.ofList [ "mise_data_dir", "mise-data"; "LocalAppData", "local-app-data" ]
+
+        Assert.Equal<string list>(
+            [ "mise-data"
+              Path.Combine("home", ".local", "share", "mise")
+              Path.Combine("local-app-data", "mise")
+              "Q:/.tools/mise/data" ],
+            Client.miseRootsFor true environment "home"
+        )
+
+    [<Fact>]
+    member _.PosixEnvironmentLookupKeepsExactCase() =
+        let environment = Map.ofList [ "mise_data_dir", "mise-data"; "LocalAppData", "local-app-data" ]
+
+        Assert.Equal<string list>(
+            [ Path.Combine("home", ".local", "share", "mise") ],
+            Client.miseRootsFor false environment "home"
+        )
+
+    [<Fact>]
+    member _.ExactCaseWinsAndTheLastInsensitiveMatchIsUsed() =
+        let environment = Map.ofList [ "LOCALAPPDATA", "exact"; "LocalAppData", "other" ]
+        Assert.Equal<string option>(Some "exact", Client.tryFindEnvironment true environment "LOCALAPPDATA")
+        Assert.Equal<string option>(Some "other", Client.tryFindEnvironment true environment "localappdata")
+        Assert.Equal<string option>(None, Client.tryFindEnvironment false environment "localappdata")
 
     [<Fact>]
     member _.MiseZigCandidatesUseThePinnedVersion() =

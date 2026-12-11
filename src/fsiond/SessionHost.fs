@@ -266,15 +266,15 @@ type SessionHost(options: SessionHostOptions) =
         let handlerDrift = ref false
         let mutable taintTurn: HandleTracker.TaintTurnState = Unchecked.defaultof<_>
 
-        let gateDeadline =
+        let acquisitionDeadline =
             if timeoutMs > 0 then
                 Environment.TickCount64 + int64 timeoutMs
             else
                 Int64.MaxValue
 
-        let remainingGateMs () =
+        let remainingAcquisitionMs () =
             if timeoutMs > 0 then
-                max 0 (int (min (int64 Int32.MaxValue) (gateDeadline - Environment.TickCount64)))
+                max 0 (int (min (int64 Int32.MaxValue) (acquisitionDeadline - Environment.TickCount64)))
             else
                 Timeout.Infinite
 
@@ -292,6 +292,19 @@ type SessionHost(options: SessionHostOptions) =
             (startHandlers: unit -> unit)
             (finishHandlers: WarmSession -> unit)
             =
+            // Session acquisition happens before the --timeout evaluation budget is armed.
+            let gateDeadline =
+                if timeoutMs > 0 then
+                    Environment.TickCount64 + int64 timeoutMs
+                else
+                    Int64.MaxValue
+
+            let remainingGateMs () =
+                if timeoutMs > 0 then
+                    max 0 (int (min (int64 Int32.MaxValue) (gateDeadline - Environment.TickCount64)))
+                else
+                    Timeout.Infinite
+
             let started = Stopwatch.GetTimestamp()
             let mutable evaluateMs = 0.0
             let mutable handleBaseline = emptyBaseline
@@ -459,9 +472,13 @@ type SessionHost(options: SessionHostOptions) =
                             else
                                 let acquired =
                                     if request.Reset then
-                                        namedStore.AcquireReset(sessionId, remainingGateMs, disconnectToken)
+                                        namedStore.AcquireReset(
+                                            sessionId,
+                                            remainingAcquisitionMs,
+                                            disconnectToken
+                                        )
                                     else
-                                        namedStore.Acquire(sessionId, remainingGateMs, disconnectToken)
+                                        namedStore.Acquire(sessionId, remainingAcquisitionMs, disconnectToken)
 
                                 match acquired with
                                 | None -> timeoutOutcome timeoutMs

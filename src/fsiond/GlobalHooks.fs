@@ -327,19 +327,22 @@ let retireSessionHandlers (registration: int) (handlers: SessionHandlers) =
             | Some index -> registered.RemoveAt index
             | None -> ())
 
-let private registeredAssemblyKeys () =
+let private registeredAssemblyKeysExcept (excludeRegistration: int) =
     let keys = ResizeArray<string * Guid>()
 
-    for _, entry in registered do
-        try
-            for assembly in entry.Assemblies.Value () do
-                match assemblyKey assembly with
-                | Some key -> keys.Add key
-                | None -> ()
-        with _ ->
-            ()
+    for registration, entry in registered do
+        if registration <> excludeRegistration then
+            try
+                for assembly in entry.Assemblies.Value () do
+                    match assemblyKey assembly with
+                    | Some key -> keys.Add key
+                    | None -> ()
+            with _ ->
+                ()
 
     keys
+
+let private registeredAssemblyKeys () = registeredAssemblyKeysExcept -1
 
 let private ownedByRegisteredSession (keys: ResizeArray<string * Guid>) (handler: Delegate) =
     let owners, truncated = ownerAnalysis handler
@@ -351,6 +354,19 @@ let private ownedByRegisteredSession (keys: ResizeArray<string * Guid>) (handler
             && (match assemblyKey assembly with
                 | Some key -> keys |> Seq.exists (fun owned -> owned = key)
                 | None -> false)))
+
+// Session creation is not hook-isolated, so a before/after diff can include handlers attached by
+// a concurrently evaluating sibling. Drop only handlers owned by other registered sessions.
+let filterOtherSessionHandlers (registration: int) (hooks: HookSnapshot) : HookSnapshot =
+    lock registryGate (fun () ->
+        let otherKeys = registeredAssemblyKeysExcept registration
+
+        { Entries =
+            sites
+            |> Array.map (fun hookSite ->
+                hookSite.Name,
+                handlersOf hookSite.Name hooks
+                |> Array.filter (ownedByRegisteredSession otherKeys >> not)) })
 
 let private isHostOwned (handler: Delegate) =
     let owners, truncated = ownerAnalysis handler
@@ -414,44 +430,47 @@ let private hookIsolationGate = new ReaderWriterLockSlim(LockRecursionPolicy.NoR
 // Named sessions attach script handlers process-wide for their own turns; excluding all other
 // turns while that happens is the only in-process guarantee that they cannot fire elsewhere.
 let tryEnterHookIsolation (exclusive: bool) (timeoutMs: int) (disconnectToken: CancellationToken) =
-    let deadline =
-        if timeoutMs > 0 then
-            Environment.TickCount64 + int64 timeoutMs
-        else
-            Int64.MaxValue
+    if timeoutMs = 0 then
+        false
+    else
+        let deadline =
+            if timeoutMs > 0 then
+                Environment.TickCount64 + int64 timeoutMs
+            else
+                Int64.MaxValue
 
-    let mutable entered = false
-    let mutable waiting = true
+        let mutable entered = false
+        let mutable waiting = true
 
-    while waiting && not entered do
-        if disconnectToken.IsCancellationRequested then
-            waiting <- false
-        else
-            let waitMs =
-                if deadline = Int64.MaxValue then
-                    25
-                else
-                    let remaining = deadline - Environment.TickCount64
-                    if remaining <= 0L then 0 else int (min 25L remaining)
-
-            if waitMs = 0 && deadline <> Int64.MaxValue then
+        while waiting && not entered do
+            if disconnectToken.IsCancellationRequested then
                 waiting <- false
             else
-                let acquired =
-                    try
-                        if exclusive then
-                            hookIsolationGate.TryEnterWriteLock waitMs
-                        else
-                            hookIsolationGate.TryEnterReadLock waitMs
-                    with :? LockRecursionException ->
-                        false
+                let waitMs =
+                    if deadline = Int64.MaxValue then
+                        25
+                    else
+                        let remaining = deadline - Environment.TickCount64
+                        if remaining <= 0L then 0 else int (min 25L remaining)
 
-                if acquired then
-                    entered <- true
-                elif deadline <> Int64.MaxValue && Environment.TickCount64 >= deadline then
+                if waitMs = 0 && deadline <> Int64.MaxValue then
                     waiting <- false
+                else
+                    let acquired =
+                        try
+                            if exclusive then
+                                hookIsolationGate.TryEnterWriteLock waitMs
+                            else
+                                hookIsolationGate.TryEnterReadLock waitMs
+                        with :? LockRecursionException ->
+                            false
 
-    entered
+                    if acquired then
+                        entered <- true
+                    elif deadline <> Int64.MaxValue && Environment.TickCount64 >= deadline then
+                        waiting <- false
+
+        entered
 
 let exitHookIsolation (exclusive: bool) =
     try

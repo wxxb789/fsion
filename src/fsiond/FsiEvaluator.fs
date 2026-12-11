@@ -494,7 +494,12 @@ let createWarmSession
     warm.Session <- Some session
     warm.HandlerRegistration <- beginSessionOwnership ()
     setSessionAssemblies warm.HandlerRegistration (fun () -> session.DynamicAssemblies)
-    warm.Handlers <- diffSessionHandlers handlersBefore
+    warm.Handlers <-
+        { Hooks =
+            filterOtherSessionHandlers
+                warm.HandlerRegistration
+                (diffSessionHandlers handlersBefore).Hooks }
+
     setSessionHandlers warm.HandlerRegistration warm.Handlers
     let mutable succeeded = false
 
@@ -573,7 +578,12 @@ let createWarmSession
             for assembly in session.DynamicAssemblies do
                 warm.PreludeTypes.UnionWith(assembly.GetTypes())
 
-        warm.Handlers <- diffSessionHandlers handlersBefore
+        warm.Handlers <-
+            { Hooks =
+                filterOtherSessionHandlers
+                    warm.HandlerRegistration
+                    (diffSessionHandlers handlersBefore).Hooks }
+
         setSessionHandlers warm.HandlerRegistration warm.Handlers
         succeeded <- true
         warm

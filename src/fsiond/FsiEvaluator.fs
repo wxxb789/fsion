@@ -581,6 +581,11 @@ let createWarmSession
         if not succeeded then
             failedWarmOut.Value <- Some warm
 
+            try
+                retireSessionHandlers warm.HandlerRegistration warm.Handlers
+            with _ ->
+                ()
+
 let private stripLeadingBom (text: string) =
     if text.Length > 0 && text.[0] = '\uFEFF' then text.Substring 1 else text
 

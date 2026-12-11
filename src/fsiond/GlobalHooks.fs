@@ -222,34 +222,51 @@ let private assemblyKey (assembly: Assembly) =
     with _ ->
         None
 
-let rec private collectOwnerAssemblies (depth: int) (handler: Delegate) (found: ResizeArray<Assembly>) =
-    try
-        let methodInfo = handler.Method
+let private ownerAnalysis (handler: Delegate) : Assembly[] * bool =
+    let found = ResizeArray<Assembly>()
+    let visited = HashSet<obj>(HashIdentity.Reference)
+    let pending = Stack<Delegate>()
+    pending.Push handler
 
-        if not (isNull methodInfo) then
-            if not (isNull methodInfo.DeclaringType) then
-                found.Add methodInfo.DeclaringType.Assembly
-            elif not (isNull methodInfo.Module) then
-                found.Add methodInfo.Module.Assembly
+    let mutable truncated = false
+    let mutable steps = 0
 
-        let target = handler.Target
+    while pending.Count > 0 && not truncated do
+        let current = pending.Pop()
+        steps <- steps + 1
 
-        if not (isNull target) && depth < 4 then
-            found.Add(target.GetType().Assembly)
+        if steps > 64 then
+            truncated <- true
+        elif visited.Add(box current) then
+            try
+                let methodInfo = current.Method
 
-            match target with
-            | :? Delegate as inner -> collectOwnerAssemblies (depth + 1) inner found
-            | _ -> ()
-    with _ ->
-        ()
+                if not (isNull methodInfo) then
+                    if not (isNull methodInfo.DeclaringType) then
+                        found.Add methodInfo.DeclaringType.Assembly
+                    elif not (isNull methodInfo.Module) then
+                        found.Add methodInfo.Module.Assembly
+
+                let target = current.Target
+
+                if not (isNull target) then
+                    found.Add(target.GetType().Assembly)
+
+                    match target with
+                    | :? Delegate as inner -> pending.Push inner
+                    | _ -> ()
+            with _ ->
+                ()
+
+    let distinct =
+        found
+        |> Seq.distinctBy (fun assembly -> assemblyKey assembly)
+        |> Seq.toArray
+
+    distinct, truncated
 
 let ownerAssemblies (handler: Delegate) : Assembly[] =
-    let found = ResizeArray<Assembly>()
-    collectOwnerAssemblies 0 handler found
-
-    found
-    |> Seq.distinctBy (fun assembly -> assemblyKey assembly)
-    |> Seq.toArray
+    ownerAnalysis handler |> fst
 
 // FSI's DynamicAssemblies entries are AssemblyBuilder wrappers: the runtime assembly behind a
 // delegate's declaring type is a distinct object with the same name and MVID, so identity is the
@@ -258,12 +275,15 @@ let ownedSubset (assemblies: Assembly[]) (exempt: Delegate[]) (hooks: HookSnapsh
     let ownedKeys = assemblies |> Array.choose assemblyKey
 
     let isOwned (handler: Delegate) =
-        (ownerAssemblies handler
-         |> Array.exists (fun assembly ->
-             assembly.IsCollectible
-             && (match assemblyKey assembly with
-                 | Some key -> ownedKeys |> Array.exists (fun owned -> owned = key)
-                 | None -> false)))
+        let owners, truncated = ownerAnalysis handler
+
+        not truncated
+        && (owners
+            |> Array.exists (fun assembly ->
+                assembly.IsCollectible
+                && (match assemblyKey assembly with
+                    | Some key -> ownedKeys |> Array.exists (fun owned -> owned = key)
+                    | None -> false)))
         && not (contains exempt handler)
 
     { Entries =
@@ -322,17 +342,21 @@ let private registeredAssemblyKeys () =
     keys
 
 let private ownedByRegisteredSession (keys: ResizeArray<string * Guid>) (handler: Delegate) =
-    ownerAssemblies handler
-    |> Array.exists (fun assembly ->
-        assembly.IsCollectible
-        && (match assemblyKey assembly with
-            | Some key -> keys |> Seq.exists (fun owned -> owned = key)
-            | None -> false))
+    let owners, truncated = ownerAnalysis handler
+
+    not truncated
+    && (owners
+        |> Array.exists (fun assembly ->
+            assembly.IsCollectible
+            && (match assemblyKey assembly with
+                | Some key -> keys |> Seq.exists (fun owned -> owned = key)
+                | None -> false)))
 
 let private isHostOwned (handler: Delegate) =
-    let owners = ownerAssemblies handler
+    let owners, truncated = ownerAnalysis handler
 
-    owners.Length > 0
+    not truncated
+    && owners.Length > 0
     && owners
        |> Array.forall (fun assembly ->
            not assembly.IsCollectible && HandleTracker.isTrustedRuntimeAssembly assembly)
@@ -389,16 +413,45 @@ let private hookIsolationGate = new ReaderWriterLockSlim(LockRecursionPolicy.NoR
 
 // Named sessions attach script handlers process-wide for their own turns; excluding all other
 // turns while that happens is the only in-process guarantee that they cannot fire elsewhere.
-let tryEnterHookIsolation (exclusive: bool) (timeoutMs: int) =
-    let timeout = if timeoutMs > 0 then timeoutMs else Timeout.Infinite
-
-    try
-        if exclusive then
-            hookIsolationGate.TryEnterWriteLock timeout
+let tryEnterHookIsolation (exclusive: bool) (timeoutMs: int) (disconnectToken: CancellationToken) =
+    let deadline =
+        if timeoutMs > 0 then
+            Environment.TickCount64 + int64 timeoutMs
         else
-            hookIsolationGate.TryEnterReadLock timeout
-    with :? LockRecursionException ->
-        false
+            Int64.MaxValue
+
+    let mutable entered = false
+    let mutable waiting = true
+
+    while waiting && not entered do
+        if disconnectToken.IsCancellationRequested then
+            waiting <- false
+        else
+            let waitMs =
+                if deadline = Int64.MaxValue then
+                    25
+                else
+                    let remaining = deadline - Environment.TickCount64
+                    if remaining <= 0L then 0 else int (min 25L remaining)
+
+            if waitMs = 0 && deadline <> Int64.MaxValue then
+                waiting <- false
+            else
+                let acquired =
+                    try
+                        if exclusive then
+                            hookIsolationGate.TryEnterWriteLock waitMs
+                        else
+                            hookIsolationGate.TryEnterReadLock waitMs
+                    with :? LockRecursionException ->
+                        false
+
+                if acquired then
+                    entered <- true
+                elif deadline <> Int64.MaxValue && Environment.TickCount64 >= deadline then
+                    waiting <- false
+
+    entered
 
 let exitHookIsolation (exclusive: bool) =
     try

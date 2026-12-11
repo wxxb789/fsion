@@ -314,7 +314,8 @@ type SessionHost(options: SessionHostOptions) =
                         |> Array.iter (fun (kind, handler) ->
                             logDetail ("handler drift " + kind + " " + GlobalHooks.describe handler))
 
-            let acquiredHooks = tryEnterHookIsolation exclusiveHooks (remainingGateMs ())
+            let acquiredHooks =
+                tryEnterHookIsolation exclusiveHooks (remainingGateMs ()) disconnectToken
 
             try
                 let gateWaitMs = remainingGateMs ()
@@ -323,6 +324,7 @@ type SessionHost(options: SessionHostOptions) =
                     && processState.Enter(request.WorkingDirectory, request.Environment, timeoutMs > 0, gateWaitMs, disconnectToken)
 
                 if not acquiredGate then
+                    disconnectToken.ThrowIfCancellationRequested()
                     timeoutOutcome timeoutMs
                 else
                     entered <- true

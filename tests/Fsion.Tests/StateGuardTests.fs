@@ -555,3 +555,35 @@ printfn "clean %.2f|%s" 1.5 (if isNull CultureInfo.DefaultThreadCurrentCulture t
             let newPid = context.DaemonPid()
             Assert.True(newPid.IsSome)
             Assert.NotEqual(oldPid, newPid))
+
+    [<Fact>]
+    member _.``deeply wrapped delegates over script closures are detached and never fire in a later run`` () =
+        withContext "wrapped-delegate-depth5" (fun context _ ->
+            let prime = context.Run([ "--pool-size"; "2"; "warmup" ], timeoutMs = 120000)
+            Assert.True(prime.ExitCode = 0, prime.Stderr)
+            let daemonPid = context.DaemonPid()
+            Assert.True(daemonPid.IsSome)
+
+            let attach =
+                String.concat
+                    "\n"
+                    [ "let marker () = System.Console.Error.WriteLine(\"LEAK-DEPTH5\")"
+                      "let handlerType = typeof<System.EventHandler<System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs>>"
+                      "let mutable handler = System.EventHandler<System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs>(fun _ _ -> marker ())"
+                      "for _ in 1 .. 6 do"
+                      "    handler <- System.Delegate.CreateDelegate(handlerType, handler, handlerType.GetMethod(\"Invoke\")) :?> System.EventHandler<System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs>"
+                      "System.AppDomain.CurrentDomain.FirstChanceException.AddHandler handler"
+                      "System.Console.Write(\"attached\")" ]
+
+            let attached = context.Run([ "-e"; attach ], timeoutMs = 60000)
+            Assert.True(attached.ExitCode = 0, attached.Stderr)
+            Assert.Equal("attached", attached.Stdout)
+
+            let victim = context.Run([ "-e"; "try failwith \"trigger\" with _ -> ()\nSystem.Console.Write(\"victim-ok\")" ], timeoutMs = 60000)
+            Assert.True(victim.ExitCode = 0, victim.Stderr)
+            Assert.Equal("victim-ok", victim.Stdout)
+            Assert.DoesNotContain("LEAK-DEPTH5", victim.Stderr)
+            Assert.Equal(daemonPid, context.DaemonPid())
+
+            let metrics = context.MetricsOrFail()
+            Assert.Equal(0, metrics.AliveDisposedSessions))

@@ -7,12 +7,15 @@ module Fsion.Harness.Tests.CiWorkflowParityTests
 
 open System
 open System.IO
+open System.Text.RegularExpressions
 open Xunit
 open YamlDotNet.RepresentationModel
 open Fsion.Harness.Tests.Support
 
 let private workflowPath = Path.Combine(repositoryRoot, ".github", "workflows", "ci.yml")
+let private workflowsDirectory = Path.Combine(repositoryRoot, ".github", "workflows")
 let private gateJobName = "build-test-package"
+let private shaPinRegex = Regex(@"^[^@]+@[0-9a-f]{40}$", RegexOptions.Compiled)
 
 let private parseDocument (text: string) : YamlNode =
     let stream = YamlStream()
@@ -79,8 +82,12 @@ let private matrixValues (root: YamlNode) (jobName: string) (axis: string) : str
 let private allSteps (root: YamlNode) : (string * YamlNode) list =
     [ for pair in (jobsOf root).Children do
           let jobName = scalar pair.Key
-          for step in requiredChild "steps" (mapping pair.Value) |> sequenceOf do
-              yield jobName, step ]
+          let job = mapping pair.Value
+          match child "steps" job with
+          | Some stepsNode ->
+              for step in sequenceOf stepsNode do
+                  yield jobName, step
+          | None -> () ]
 
 let private stepLabel (step: YamlMappingNode) : string =
     child "name" step |> Option.map scalar |> Option.defaultValue "<unnamed step>"
@@ -128,6 +135,30 @@ let private stepProblems (jobName: string) (step: YamlNode) : string list =
 
     List.ofSeq problems
 
+let private unpinnedActionUses (root: YamlNode) : string list =
+    [ for pair in (jobsOf root).Children do
+          let jobName = scalar pair.Key
+          let job = mapping pair.Value
+
+          match child "uses" job with
+          | Some node ->
+              let target = scalar node
+              if not (target.StartsWith("./", StringComparison.Ordinal)) && not (shaPinRegex.IsMatch target) then
+                  yield sprintf "job '%s' uses unpinned action '%s'" jobName target
+          | None -> ()
+
+          match child "steps" job with
+          | Some stepsNode ->
+              for step in sequenceOf stepsNode do
+                  let stepMap = mapping step
+                  match child "uses" stepMap with
+                  | Some node ->
+                      let target = scalar node
+                      if not (target.StartsWith("./", StringComparison.Ordinal)) && not (shaPinRegex.IsMatch target) then
+                          yield sprintf "job '%s' step '%s' uses unpinned action '%s'" jobName (stepLabel stepMap) target
+                  | None -> ()
+          | None -> () ]
+
 let private workflowViolations (root: YamlNode) : string list =
     [ for pair in (jobsOf root).Children do
           let jobName = scalar pair.Key
@@ -166,6 +197,18 @@ let private restatedChecks (root: YamlNode) : string list =
                   if text.Contains(fragment, StringComparison.Ordinal) then
                       yield sprintf "job '%s' step '%s' restates '%s'" jobName (stepLabel stepMap) fragment
           | None -> () ]
+
+let private workflowFilesIn (directory: string) : string list =
+    [ yield! Directory.GetFiles(directory, "*.yml")
+      yield! Directory.GetFiles(directory, "*.yaml") ]
+    |> List.distinct
+    |> List.sort
+
+let private unpinnedViolationsInDirectory (directory: string) : string list =
+    [ for file in workflowFilesIn directory do
+          let root = parseDocument (File.ReadAllText file)
+          for issue in unpinnedActionUses root do
+              yield sprintf "%s: %s" (Path.GetFileName file) issue ]
 
 type CiWorkflowParityTests() =
     [<Fact>]
@@ -207,6 +250,74 @@ type CiWorkflowParityTests() =
     [<Fact>]
     member _.EveryJobAndStepIsEnabled() =
         Assert.Empty(workflowViolations (workflow ()))
+
+    [<Fact>]
+    member _.AllWorkflowActionsAreShaPinned() =
+        let workflowFiles = workflowFilesIn workflowsDirectory
+        Assert.NotEmpty workflowFiles
+        Assert.Empty(unpinnedViolationsInDirectory workflowsDirectory)
+
+    [<Fact>]
+    member _.WorkflowScannerCoversBothYmlAndYamlExtensions() =
+        use temp = new TempDirectory()
+
+        let unpinnedYaml =
+            String.concat
+                "\n"
+                [ "name: yaml-unpinned"
+                  "on:"
+                  "  pull_request:"
+                  "jobs:"
+                  "  check:"
+                  "    runs-on: ubuntu-latest"
+                  "    steps:"
+                  "      - uses: actions/checkout@v7" ]
+
+        let pinnedYml =
+            String.concat
+                "\n"
+                [ "name: yml-pinned"
+                  "on:"
+                  "  pull_request:"
+                  "jobs:"
+                  "  check:"
+                  "    runs-on: ubuntu-latest"
+                  "    steps:"
+                  "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" ]
+
+        Support.writeText (Path.Combine(temp.Path, "a.yml")) pinnedYml
+        Support.writeText (Path.Combine(temp.Path, "b.yaml")) unpinnedYaml
+        let violations = unpinnedViolationsInDirectory temp.Path
+        Assert.Single violations |> ignore
+        Assert.Contains("b.yaml", violations.Head)
+        Assert.Contains("actions/checkout@v7", violations.Head)
+
+    [<Fact>]
+    member _.CiWorkflowInstallsGitleaksAction() =
+        let usesList =
+            [ for _, step in allSteps (workflow ()) do
+                  match child "uses" (mapping step) with
+                  | Some node -> yield scalar node
+                  | None -> () ]
+
+        Assert.Contains("./.github/actions/install-gitleaks", usesList)
+
+    [<Fact>]
+    member _.UnpinnedActionMutationIsRejected() =
+        let unpinned =
+            String.concat
+                "\n"
+                [ "name: unpinned"
+                  "on:"
+                  "  pull_request:"
+                  "jobs:"
+                  "  test:"
+                  "    runs-on: ubuntu-latest"
+                  "    steps:"
+                  "      - uses: actions/checkout@v7" ]
+
+        let issues = unpinnedActionUses (parseDocument unpinned)
+        Assert.True(issues |> List.exists (fun s -> s.Contains "actions/checkout@v7"), String.Join("; ", issues))
 
 let private mutationWorkflow (jobExtra: string) (stepExtra: string) : string =
     String.concat

@@ -19,6 +19,8 @@
     <Compile Include="HardeningTests.fs" />
     <Compile Include="StateGuardTests.fs" />
     <Compile Include="PreludeTests.fs" />
+    <Compile Include="PreludeConcurrencyTests.fs" />
+    <Compile Include="PreludeNugetTests.fs" />
     <Compile Include="NugetCacheTests.fs" />
     <Compile Include="LatencyTests.fs" />
   </ItemGroup>

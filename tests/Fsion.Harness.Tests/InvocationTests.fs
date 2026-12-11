@@ -2,6 +2,7 @@ module Fsion.Harness.Tests.InvocationTests
 
 open System
 open System.IO
+open System.Text.Json
 open Xunit
 open Fsion.Harness
 open Fsion.Harness.Tests.Support
@@ -85,14 +86,65 @@ type CliParseTests() =
     [<Fact>]
     member _.GateDefaultsToAllFrameworks() =
         match Cli.parse [| "gate" |] with
-        | Cli.Parsed(Cli.GateCommand("all", "")) -> ()
+        | Cli.Parsed(Cli.GateCommand("all", "", None, false)) -> ()
         | other -> failwithf "unexpected parse result: %A" other
 
     [<Fact>]
     member _.GateAcceptsAFrameworkAndFilter() =
         match Cli.parse [| "gate"; "--framework"; "net10.0"; "--filter"; "Category!=Perf" |] with
-        | Cli.Parsed(Cli.GateCommand("net10.0", "Category!=Perf")) -> ()
+        | Cli.Parsed(Cli.GateCommand("net10.0", "Category!=Perf", None, false)) -> ()
         | other -> failwithf "unexpected parse result: %A" other
+
+    [<Fact>]
+    member _.GateAcceptsGroupAndJsonAndList() =
+        match Cli.parse [| "gate"; "--group"; "hygiene"; "--json" |] with
+        | Cli.Parsed(Cli.GateCommand("all", "", Some "hygiene", true)) -> ()
+        | other -> failwithf "unexpected parse result: %A" other
+
+        match Cli.parse [| "--list" |] with
+        | Cli.Parsed(Cli.ListCommand false) -> ()
+        | other -> failwithf "unexpected parse result: %A" other
+
+        match Cli.parse [| "--list"; "--json" |] with
+        | Cli.Parsed(Cli.ListCommand true) -> ()
+        | other -> failwithf "unexpected parse result: %A" other
+
+    [<Fact>]
+    member _.UnknownGroupIsRejected() =
+        match Cli.parse [| "gate"; "--group"; "nonexistent" |] with
+        | Cli.UsageError(Some message) -> Assert.Contains("unknown group", message)
+        | other -> failwithf "unexpected parse result: %A" other
+
+    [<Fact>]
+    member _.JsonReportSchemaAndRequiredRewritingWork() =
+        let requiredSpec: Gate.CheckSpec =
+            { Id = "build"; Title = "Build"; Group = "build"; Required = true }
+        let secretsSpec: Gate.CheckSpec =
+            { Id = "secrets"; Title = "Secrets"; Group = "hygiene"; Required = false }
+        let skipRequired: Gate.CheckOutcome list =
+            [ { Id = "build"; Title = "Build"; Status = Gate.Skip; Detail = "no tool"; Ms = 1L; Lines = [] } ]
+        let reqReport = Gate.buildReport false [ requiredSpec ] skipRequired
+        Assert.False reqReport.Ok
+        Assert.Equal(Gate.Fail, reqReport.Checks.Head.Status)
+
+        let skipSecrets: Gate.CheckOutcome list =
+            [ { Id = "secrets"; Title = "Secrets"; Status = Gate.Skip; Detail = "missing"; Ms = 2L; Lines = [] } ]
+        let localReport = Gate.buildReport false [ secretsSpec ] skipSecrets
+        Assert.True localReport.Ok
+        Assert.Equal<string list>([ "secrets" ], localReport.Partial)
+
+        let ciReport = Gate.buildReport true [ secretsSpec ] skipSecrets
+        Assert.False ciReport.Ok
+        Assert.Equal(Gate.Fail, ciReport.Checks.Head.Status)
+
+        let emptyReport = Gate.buildReport false [ requiredSpec ] []
+        Assert.False emptyReport.Ok
+
+        use doc = JsonDocument.Parse(Gate.formatJson localReport)
+        Assert.Equal(1, doc.RootElement.GetProperty("schema_version").GetInt32())
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean())
+        Assert.Equal("secrets", doc.RootElement.GetProperty("partial").[0].GetString())
+        Assert.Equal("SKIP", doc.RootElement.GetProperty("checks").[0].GetProperty("status").GetString())
 
     [<Fact>]
     member _.ClientRequiresAnOutputDirectory() =

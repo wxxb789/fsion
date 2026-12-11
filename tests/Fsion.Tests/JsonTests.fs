@@ -266,3 +266,49 @@ type JsonTests() =
             Assert.Equal(2, diagnostic.GetProperty("startLine").GetInt32())
             Assert.Contains("missing.fsx", diagnostic.GetProperty("message").GetString())
             Assert.Equal("load\n", File.ReadAllText counterPath))
+
+    [<Fact>]
+    member _.``a runtime failure after a successful #load keeps diagnostics empty`` () =
+        withContext "json-load-runtime" (fun context directory ->
+            let counterPath = Path.Combine(directory, "good-loads.txt")
+
+            writeFile
+                directory
+                "good.fsx"
+                ("module Good\n\nlet _ = System.IO.File.AppendAllText(@\""
+                 + counterPath.Replace("\"", "\"\"")
+                 + "\", \"load\\n\")\n\nlet x = 42\n")
+
+            writeFile
+                directory
+                "loads_runtime.fsx"
+                "#load \"good.fsx\"\nprintfn \"%d\" Good.x\ndo failwith \"boom\"\n"
+
+            let result = context.Run([ "--json"; "loads_runtime.fsx" ], timeoutMs = 120000)
+            Assert.Equal(1, result.ExitCode)
+            use document = parseSingleJson result.Stdout
+            let root = document.RootElement
+            Assert.Equal(1, root.GetProperty("exitCode").GetInt32())
+            Assert.Equal("42" + Environment.NewLine, root.GetProperty("stdout").GetString())
+            Assert.Contains("boom", root.GetProperty("stderr").GetString())
+            Assert.Equal(0, root.GetProperty("diagnostics").GetArrayLength())
+            Assert.Equal("load\n", File.ReadAllText counterPath))
+
+    [<Fact>]
+    member _.``a runtime failure after #cd and #load keeps diagnostics empty`` () =
+        withContext "json-cd-load-runtime" (fun context directory ->
+            writeFile directory "sub/good.fsx" "module Good\n\nlet x = 42\n"
+
+            writeFile
+                directory
+                "cd_runtime.fsx"
+                "#cd \"sub\"\n#load \"good.fsx\"\nopen Good\nprintfn \"%d\" x\ndo failwith \"boom\"\n"
+
+            let result = context.Run([ "--json"; "cd_runtime.fsx" ], timeoutMs = 120000)
+            Assert.Equal(1, result.ExitCode)
+            use document = parseSingleJson result.Stdout
+            let root = document.RootElement
+            Assert.Equal(1, root.GetProperty("exitCode").GetInt32())
+            Assert.Equal("42" + Environment.NewLine, root.GetProperty("stdout").GetString())
+            Assert.Contains("boom", root.GetProperty("stderr").GetString())
+            Assert.Equal(0, root.GetProperty("diagnostics").GetArrayLength()))

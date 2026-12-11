@@ -689,7 +689,6 @@ let evaluate
                     checkedSource <- true
                     attemptedCode <- "#load @\"" + escapedSource + "\""
                     attemptedScriptName <- "stdin"
-                    typesBeforeCurrentEval <- emittedTypeCount ()
 
                     try
                         try
@@ -705,14 +704,13 @@ let evaluate
                 evalCode (defaultArg prepared.LoadedText "") prepared.SourceName false
 
     // Throwing Eval* APIs print diagnostics to the error writer but construct FsiCompilationException
-    // with ErrorInfos = None; only non-throwing APIs return structured diagnostics.
-    //
-    // A runtime failure throws the same exception type as a compile error, so the classifier is CLR
-    // type emission: no types means the failing interaction never executed (re-evaluating it non-throwing
-    // is side-effect free and yields FCS's exact diagnostics, FS0078 included). Once a `#load` or other
-    // IL ran, only the checker may be consulted; a runtime failure typechecks cleanly, so its warnings
-    // are not diagnostics. The checker spells a failed `#load` FS0079 while the evaluator (and stderr)
-    // report FS0078, so that one diagnostic is renumbered.
+    // with ErrorInfos = None (runtime failures throw the same type), so only a non-throwing evaluation
+    // can classify the failure and return structured diagnostics. The failing chunk is never executed
+    // twice: the diagnostic pass compiles it with the session switched to typecheck-only mode, which
+    // processes #load/#I/#cd and resolves loaded bindings against the same committed state without
+    // emitting or running code, then restores the interaction state and directory. A chunk that
+    // typechecks cleanly therefore failed at runtime and has no compile diagnostics; FS0971 is the
+    // IL-generation "Undefined value 'it'" artifact of skipping codegen, not a script error.
     let compileDiagnostics () =
         if not checkedSource then
             [||]
@@ -726,40 +724,28 @@ let evaluate
 
             let missingTopLevelFile = request.Mode = "file" && not prepared.SourceExists
 
-            // Route "Stopped due to error" from the non-throwing pass to TextWriter.Null so
+            // Route "Stopped due to error" from the typecheck-only pass to TextWriter.Null so
             // stderr stays byte-identical to the throwing pass.
             let saved = Ambient.get ()
             Ambient.set { Out = TextWriter.Null; Error = TextWriter.Null; In = TextReader.Null }
 
             try
-                if emittedTypeCount () = typesBeforeCurrentEval then
-                    snd (session.EvalInteractionNonThrowing(attemptedCode, attemptedScriptName))
-                    |> Array.map (fun diagnostic ->
-                        let mapped = scriptDiagnostic diagnostic
+                match
+                    tryRunTypecheckOnly session (fun () ->
+                        session.EvalInteractionNonThrowing(attemptedCode, attemptedScriptName))
+                with
+                | None -> [||]
+                | Some (_, diagnostics) ->
+                    let diagnostics =
+                        diagnostics |> Array.filter (fun diagnostic -> diagnostic.ErrorNumber <> 971)
 
-                        if missingTopLevelFile && mapped.File = "stdin" && mapped.StartLine = 1 then
-                            { mapped with StartLine = 0; EndLine = 0 }
-                        else
-                            mapped)
-                else
-                    let _, _, check = session.ParseAndCheckInteraction attemptedCode
-
-                    if
-                        check.Diagnostics
-                        |> Array.exists (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
-                    then
-                        check.Diagnostics
+                    if diagnostics |> Array.exists (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error) then
+                        diagnostics
                         |> Array.map (fun diagnostic ->
                             let mapped = scriptDiagnostic diagnostic
 
-                            let mapped =
-                                if mapped.File.EndsWith("stdin.fsx", StringComparison.OrdinalIgnoreCase) then
-                                    { mapped with File = attemptedScriptName }
-                                else
-                                    mapped
-
-                            if mapped.Number = 79 then
-                                { mapped with Code = "FS0078"; Number = 78 }
+                            if missingTopLevelFile && mapped.File = "stdin" && mapped.StartLine = 1 then
+                                { mapped with StartLine = 0; EndLine = 0 }
                             else
                                 mapped)
                     else

@@ -347,7 +347,7 @@ pub fn ensureDaemon(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]
 fn startUnderLease(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]const u8, endpoint: []const u8, acquired: bool, refused: bool) EnsureResult {
     if (refused) return .{ .err = securityRefusedMessage() };
     if (acquired) {
-        switch (connectWithTimeout(env_block, endpoint, 100)) {
+        switch (connectWithTimeout(env_block, endpoint, 500)) {
             .connected => |c| return .{ .connected = c },
             .security_rejected => return .{ .err = securityRefusedMessage() },
             .not_found => {},

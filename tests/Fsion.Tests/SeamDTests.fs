@@ -390,8 +390,7 @@ let ``POSIX autostart rejects symlinked lockfile immediately without stalling`` 
             let targetPath = Path.Combine(directory, "decoy-target")
             File.WriteAllText(targetPath, "decoy")
             let lockPath = Path.Combine(socketDir, "autostart-" + lockBaseName + ".lock")
-            if File.Exists lockPath || File.ResolveLinkTarget(lockPath, false) <> null then
-                File.Delete lockPath
+            try File.Delete lockPath with :? FileNotFoundException | :? DirectoryNotFoundException -> ()
             File.CreateSymbolicLink(lockPath, targetPath) |> ignore
             try
                 let stopwatch = Stopwatch.StartNew()
@@ -414,10 +413,13 @@ let ``client reports disconnect cleanly when server closes at frame boundary aft
     withContext "disconnect-after-stdin-req" (fun context directory ->
         let endpoint = { Name = endpointNameOf context }
         use listener = Ipc.createListener endpoint
+        // Start accepting before launching the client, and pass an invalid FSIOND_PATH
+        // so the test can never accidentally autostart a real fsiond.
+        let acceptTask = listener.Accept()
         let serverTask =
             Task.Run(fun () ->
                 try
-                    use conn = listener.Accept().GetAwaiter().GetResult()
+                    use conn = acceptTask.GetAwaiter().GetResult()
                     match tryReceiveFrame conn with
                     | Some _ ->
                         sendResponse conn (StdinReadRequest 4096)
@@ -428,7 +430,13 @@ let ``client reports disconnect cleanly when server closes at frame boundary aft
 
         try
             let stopwatch = Stopwatch.StartNew()
-            let result = context.Run([ "-e"; "printfn \"never\"" ], stdin = "", timeoutMs = 15000)
+            let result =
+                context.Run(
+                    [ "-e"; "printfn \"never\"" ],
+                    stdin = "",
+                    timeoutMs = 15000,
+                    extraEnv = [ "FSIOND_PATH", Path.Combine(directory, "missing-fsiond") ]
+                )
             stopwatch.Stop()
 
             Assert.Equal(1, result.ExitCode)

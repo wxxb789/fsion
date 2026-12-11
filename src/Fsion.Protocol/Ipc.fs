@@ -352,7 +352,21 @@ type private WindowsListener(name: string) =
     let cancellation = new CancellationTokenSource()
     let stopSync = obj ()
     let mutable stopped = false
+
+    let createServer () =
+        new NamedPipeServerStream(
+            name,
+            PipeDirection.InOut,
+            64,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly
+        )
+
+    // Keep a standby listening instance ready at all times (starting at construction
+    // and replenished immediately on accept) so clients never see a zero-instance
+    // ERROR_FILE_NOT_FOUND gap between connections.
     let mutable pending: NamedPipeServerStream option = None
+    let mutable standby: NamedPipeServerStream option = Some(createServer ())
 
     member _.Accept() : Task<Stream> =
         task {
@@ -360,16 +374,22 @@ type private WindowsListener(name: string) =
                 lock stopSync (fun () ->
                     if stopped then
                         raise (OperationCanceledException cancellation.Token)
-                    let created =
-                        new NamedPipeServerStream(
-                            name,
-                            PipeDirection.InOut,
-                            64,
-                            PipeTransmissionMode.Byte,
-                            PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly
-                        )
-                    pending <- Some created
-                    created)
+                    let active =
+                        match standby with
+                        | Some existing ->
+                            standby <- None
+                            existing
+                        | None -> createServer ()
+                    // Pre-create the next standby instance BEFORE waiting on `active`
+                    // so a second concurrent client always sees a listening pipe instance
+                    // even while `active` is being accepted and handed off.
+                    if standby.IsNone then
+                        try
+                            standby <- Some(createServer ())
+                        with _ ->
+                            ()
+                    pending <- Some active
+                    active)
             try
                 do! server.WaitForConnectionAsync cancellation.Token
                 lock stopSync (fun () ->
@@ -388,19 +408,22 @@ type private WindowsListener(name: string) =
         }
 
     member _.Stop() =
-        let toDispose =
+        let toDisposePending, toDisposeStandby =
             lock stopSync (fun () ->
                 stopped <- true
                 let current = pending
+                let next = standby
                 pending <- None
-                current)
+                standby <- None
+                current, next)
         cancellation.Cancel()
-        toDispose
-        |> Option.iter (fun server ->
-            try
-                server.Dispose()
-            with _ ->
-                ())
+        for item in [ toDisposePending; toDisposeStandby ] do
+            item
+            |> Option.iter (fun server ->
+                try
+                    server.Dispose()
+                with _ ->
+                    ())
     interface IListener with
         member this.Accept() = this.Accept()
         member this.Stop() = this.Stop()

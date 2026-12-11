@@ -50,10 +50,15 @@ type internal PullStdinStream
     let mutable endAfterPending = false
     let mutable pending: byte[] = Array.empty
     let mutable pendingOffset = 0
+    let mutable detached = false
 
     let pullChunk () =
         try
-            lock sendGate (fun () -> sendResponse connection (StdinReadRequest (64 * 1024)))
+            lock sendGate (fun () ->
+                if detached then
+                    eof <- true
+                else
+                    sendResponse connection (StdinReadRequest (64 * 1024)))
         with _ ->
             eof <- true
 
@@ -67,6 +72,9 @@ type internal PullStdinStream
                     pending <- data
                     pendingOffset <- 0
                     endAfterPending <- isEof
+
+    member _.Detach() =
+        lock sendGate (fun () -> detached <- true)
 
     override _.CanRead = true
     override _.CanSeek = false
@@ -139,25 +147,34 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
     let connection = stream
     // One reader owns framing for the whole connection, so no blocked helper
     // can steal the next Execute frame, and EOF/disconnect is always observed.
-    let requests = new System.Collections.Concurrent.BlockingCollection<(int * Request) option>()
+    let requests = new System.Collections.Concurrent.BlockingCollection<(int * Request) option>(16)
     let stdinLock = obj ()
     let faultLock = obj ()
     let sendGate = obj ()
     let mutable activeDisconnect: CancellationTokenSource option = None
     let mutable stdinTarget: System.Collections.Concurrent.BlockingCollection<(byte[] * bool) option> option = None
+    let mutable activePullStream: PullStdinStream option = None
+    let mutable connectionClosed = false
     let mutable readerFault: string option = None
     let mutable served = 0
 
-    // Detach the current Execute's stdin channel and disconnect token. Late
-    // StdinChunk frames then hit a completed channel and are discarded.
+    // Detach the current Execute's stdin channel, pull stream, and disconnect token.
+    // Late StdinChunk frames hit a completed channel and are discarded; a leaked
+    // background thread cannot inject a StdinReadRequest onto a reused connection.
     let clearExecuteState () =
-        let disconnect, target =
+        let disconnect, target, pullStream =
             lock stdinLock (fun () ->
                 let currentDisconnect = activeDisconnect
                 let currentTarget = stdinTarget
+                let currentPull = activePullStream
                 activeDisconnect <- None
                 stdinTarget <- None
-                currentDisconnect, currentTarget)
+                activePullStream <- None
+                currentDisconnect, currentTarget, currentPull)
+
+        match pullStream with
+        | Some stream -> stream.Detach ()
+        | None -> ()
 
         match disconnect with
         | Some cts -> try cts.Cancel () with _ -> ()
@@ -198,31 +215,27 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
                 with ex ->
                     lock faultLock (fun () -> readerFault <- Some(ex.ToString()))
             finally
-                let disconnect, target =
-                    lock stdinLock (fun () ->
-                        let currentDisconnect = activeDisconnect
-                        let currentTarget = stdinTarget
-                        activeDisconnect <- None
-                        stdinTarget <- None
-                        currentDisconnect, currentTarget)
-
-                match disconnect with
-                | Some cts -> try cts.Cancel () with _ -> ()
-                | None -> ()
-
-                match target with
-                | Some chunks -> try chunks.CompleteAdding () with _ -> ()
-                | None -> ()
-
+                lock stdinLock (fun () -> connectionClosed <- true)
+                clearExecuteState ()
                 try requests.CompleteAdding () with _ -> ())
 
     let execute (request: ExecuteRequest) : bool =
         use disconnects = new CancellationTokenSource()
-        let stdinChunks = new System.Collections.Concurrent.BlockingCollection<(byte[] * bool) option>()
+        use stdinChunks = new System.Collections.Concurrent.BlockingCollection<(byte[] * bool) option>()
 
-        lock stdinLock (fun () ->
-            activeDisconnect <- Some disconnects
-            stdinTarget <- Some stdinChunks)
+        let alreadyClosed =
+            lock stdinLock (fun () ->
+                if connectionClosed then
+                    true
+                else
+                    activeDisconnect <- Some disconnects
+                    stdinTarget <- Some stdinChunks
+                    activePullStream <- None
+                    false)
+
+        if alreadyClosed then
+            disconnects.Cancel ()
+            stdinChunks.CompleteAdding ()
 
         let createStdinReader (runToken: CancellationToken) : TextReader =
             if request.Mode = "stdin" then
@@ -243,6 +256,17 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
                                 with _ ->
                                     None
                     )
+
+                let stillActive =
+                    lock stdinLock (fun () ->
+                        if stdinTarget.IsSome then
+                            activePullStream <- Some pullStream
+                            true
+                        else
+                            false)
+
+                if not stillActive then
+                    pullStream.Detach ()
 
                 new StreamReader(pullStream, UTF8Encoding(false), detectEncodingFromByteOrderMarks = false, bufferSize = 4096) :> TextReader
 
@@ -274,6 +298,8 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
                 hooks.Retire ()
                 hooks.Respawn ()
 
+            clearExecuteState ()
+
             lock sendGate (fun () ->
                 sendResponse
                     connection
@@ -284,7 +310,6 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
                           Diagnostics = report.Outcome.Diagnostics
                           TimedOut = report.Outcome.TimedOut }))
 
-            clearExecuteState ()
             logExecuted ()
 
             if options.Oneshot && not retiring then
@@ -311,7 +336,7 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
                 (match fault with
                  | Some message ->
                      try
-                         sendResponseWithVersion ProtocolVersion connection (Failure message)
+                         lock sendGate (fun () -> sendResponseWithVersion ProtocolVersion connection (Failure message))
                      with _ ->
                          ()
                  | None -> ())
@@ -355,7 +380,7 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
                     Log.error options.LogPath ("connection error: " + ex.ToString())
 
                     try
-                        sendResponseWithVersion requestVersion connection (Failure(ex.ToString()))
+                        lock sendGate (fun () -> sendResponseWithVersion requestVersion connection (Failure(ex.ToString())))
                     with _ ->
                         ()
 
@@ -363,7 +388,9 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
     finally
         try connection.Dispose () with _ -> ()
         try requests.CompleteAdding () with _ -> ()
-        try readerTask.Wait 2000 |> ignore with _ -> ()
+        let drained = try readerTask.Wait 2000 with _ -> false
+        if drained then
+            try requests.Dispose () with _ -> ()
 
         if served > 0 then
             Log.info options.LogPath ("connection served " + string served + " request(s)")

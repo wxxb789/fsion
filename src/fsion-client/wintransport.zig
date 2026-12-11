@@ -14,6 +14,7 @@ pub const Connection = struct {
     write_ev: HANDLE,
     read_ov: win.OVERLAPPED,
     write_ov: win.OVERLAPPED,
+    hdr: [4]u8 = undefined,
     resp_buf: []u8 = &.{},
     frame_len: usize = 0,
 
@@ -35,22 +36,31 @@ pub const Connection = struct {
 
     pub fn deinit(self: *Connection) void {
         _ = win.CancelIoEx(self.handle, null);
+        _ = win.CloseHandle(self.handle);
         _ = win.CloseHandle(self.read_ev);
         _ = win.CloseHandle(self.write_ev);
         if (self.resp_buf.len > 0) common.osFree(self.resp_buf);
         self.resp_buf = &.{};
-        _ = win.CloseHandle(self.handle);
+    }
+
+    pub fn isAlive(self: *Connection) bool {
+        var avail: u32 = 0;
+        return win.PeekNamedPipe(self.handle, null, 0, null, &avail, null) != 0;
     }
 
     pub fn writeAll(self: *Connection, data: []const u8) bool {
         var off: usize = 0;
         while (off < data.len) {
+            self.write_ov = .{ .hEvent = self.write_ev };
             var sent: u32 = 0;
             const chunk: u32 = @intCast(@min(data.len - off, 65536));
             const ok = win.WriteFile(self.handle, data.ptr + off, chunk, &sent, &self.write_ov);
             if (ok == 0) {
                 if (win.GetLastError() != win.ERROR_IO_PENDING) return false;
-                if (win.GetOverlappedResult(self.handle, &self.write_ov, &sent, 1) == 0) return false;
+                if (win.GetOverlappedResult(self.handle, &self.write_ov, &sent, 1) == 0) {
+                    self.cancelAndDrainWrite();
+                    return false;
+                }
             }
             if (sent == 0) return false;
             off += sent;
@@ -59,17 +69,16 @@ pub const Connection = struct {
     }
 
     pub fn readFrame(self: *Connection, deadline_ns: ?i64, stdin: ?*StdinPump) win.ReadStatus {
-        var hdr: [4]u8 = undefined;
-        const hst = self.readExact(&hdr, deadline_ns, stdin);
+        const hst = self.readExact(&self.hdr, deadline_ns, stdin, true);
         if (hst != .ok) return hst;
-        const plen = std.mem.readInt(i32, &hdr, .little);
+        const plen = std.mem.readInt(i32, &self.hdr, .little);
         if (plen <= 0 or plen > common.MAX_FRAME_LENGTH) return .eof;
         self.frame_len = @intCast(plen);
         if (self.resp_buf.len < self.frame_len) {
             if (self.resp_buf.len > 0) common.osFree(self.resp_buf);
             self.resp_buf = common.osAlloc(self.frame_len);
         }
-        return self.readExact(self.resp_buf[0..self.frame_len], deadline_ns, stdin);
+        return self.readExact(self.resp_buf[0..self.frame_len], deadline_ns, stdin, false);
     }
 
     pub fn frameData(self: *Connection) []u8 {
@@ -83,7 +92,19 @@ pub const Connection = struct {
         return buf;
     }
 
-    fn readExact(self: *Connection, dst: []u8, deadline_ns: ?i64, stdin: ?*StdinPump) win.ReadStatus {
+    fn cancelAndDrainRead(self: *Connection) void {
+        _ = win.CancelIoEx(self.handle, &self.read_ov);
+        var dummy: u32 = 0;
+        _ = win.GetOverlappedResult(self.handle, &self.read_ov, &dummy, 1);
+    }
+
+    fn cancelAndDrainWrite(self: *Connection) void {
+        _ = win.CancelIoEx(self.handle, &self.write_ov);
+        var dummy: u32 = 0;
+        _ = win.GetOverlappedResult(self.handle, &self.write_ov, &dummy, 1);
+    }
+
+    fn readExact(self: *Connection, dst: []u8, deadline_ns: ?i64, stdin: ?*StdinPump, allow_first_byte_eof: bool) win.ReadStatus {
         var off: usize = 0;
         while (off < dst.len) {
             self.read_ov = .{ .hEvent = self.read_ev };
@@ -91,28 +112,39 @@ pub const Connection = struct {
             const chunk: u32 = @intCast(@min(dst.len - off, 65536));
             const ok = win.ReadFile(self.handle, dst.ptr + off, chunk, &got, &self.read_ov);
             if (ok == 0) {
-                if (win.GetLastError() != win.ERROR_IO_PENDING) return .eof;
+                if (win.GetLastError() != win.ERROR_IO_PENDING) {
+                    return if (allow_first_byte_eof and off == 0) .eof_at_start else .eof;
+                }
                 while (true) {
                     switch (waitReadable(self.read_ev, deadline_ns, stdin)) {
                         .completed => break,
                         .pump_ready => {
-                            const pump = stdin orelse return .eof;
-                            if (!servicePump(self, pump)) return .eof;
+                            const pump = stdin orelse {
+                                self.cancelAndDrainRead();
+                                return .eof;
+                            };
+                            if (!servicePump(self, pump)) {
+                                self.cancelAndDrainRead();
+                                return .eof;
+                            }
                         },
                         .timed_out => {
-                            _ = win.CancelIoEx(self.handle, &self.read_ov);
-                            _ = win.GetOverlappedResult(self.handle, &self.read_ov, &got, 1);
+                            self.cancelAndDrainRead();
                             return .timed_out;
                         },
                         .failed => {
-                            _ = win.CancelIoEx(self.handle, &self.read_ov);
+                            self.cancelAndDrainRead();
                             return .eof;
                         },
                     }
                 }
-                if (win.GetOverlappedResult(self.handle, &self.read_ov, &got, 0) == 0) return .eof;
+                if (win.GetOverlappedResult(self.handle, &self.read_ov, &got, 1) == 0) {
+                    return if (allow_first_byte_eof and off == 0) .eof_at_start else .eof;
+                }
             }
-            if (got == 0) return .eof;
+            if (got == 0) {
+                return if (allow_first_byte_eof and off == 0) .eof_at_start else .eof;
+            }
             off += got;
         }
         return .ok;
@@ -205,16 +237,15 @@ pub const StdinPump = struct {
         self.pending = false;
         st.stopped.store(true, .release);
         _ = win.SetEvent(st.wake_ev);
-        const thread = st.thread orelse {
-            _ = releaseState(st);
-            return;
-        };
-        _ = win.CancelSynchronousIo(thread);
-        if (win.WaitForSingleObject(thread, 50) != win.WAIT_OBJECT_0) {
-            // A driver ignored CancelSynchronousIo: the worker keeps the last
-            // reference and frees its own state after the read finally returns.
-            _ = releaseState(st);
-            return;
+        if (st.thread) |thread| {
+            // Retry CancelSynchronousIo across a short budget so a worker that
+            // passed stopped.load() just before the first call is still cancelled
+            // once it enters ReadFile.
+            var attempt: usize = 0;
+            while (attempt < 5) : (attempt += 1) {
+                _ = win.CancelSynchronousIo(thread);
+                if (win.WaitForSingleObject(thread, 10) == win.WAIT_OBJECT_0) break;
+            }
         }
         _ = releaseState(st);
     }
@@ -243,13 +274,15 @@ fn createState() ?*PumpState {
         .len = 0,
         .eof = false,
     };
-    const thread = win.CreateThread(null, 0, pumpMain, st, 0, null) orelse {
+    // Start suspended so st.thread is published before pumpMain can run or call releaseState.
+    const thread = win.CreateThread(null, 0, pumpMain, st, win.CREATE_SUSPENDED, null) orelse {
         _ = win.CloseHandle(wake_ev);
         _ = win.CloseHandle(done_ev);
         common.osFree(mem);
         return null;
     };
     st.thread = thread;
+    _ = win.ResumeThread(thread);
     return st;
 }
 

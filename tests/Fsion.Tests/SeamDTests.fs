@@ -245,24 +245,142 @@ let ``fsion batch reconnects and keeps serving when the daemon stops mid-stream`
 
 [<Fact>]
 let ``concurrent cold start spawns exactly one daemon through the autostart lock`` () =
+    withContext "autostart-burst" (fun context directory ->
+        let logPath = Path.Combine(directory, "daemon-burst.log")
+        let logEnv = [ "FSIOND_LOG", logPath ]
+
+        let runs =
+            [ for index in 1..8 ->
+                  Task.Run(fun () ->
+                      let script = sprintf "printfn \"burst-%d\"" index
+                      context.Run([ "--pool-size"; "0"; "-e"; script ], timeoutMs = 180000, extraEnv = logEnv)) ]
+
+        let results = runs |> List.map (fun task -> task.GetAwaiter().GetResult())
+
+        for result in results do
+            Assert.True(result.ExitCode = 0, result.Stderr)
+
+        let log = waitForLog logPath "listening on"
+        Assert.Equal(1, countOf "listening on" log)
+        Assert.Equal(0, countOf "another fsiond owns this endpoint" log))
+
+[<Fact>]
+let ``unclosed stdin pipe times out cleanly and tears down StdinPump without hanging`` () =
+    withContext "stdin-pump-timeout-teardown" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 120000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        let startInfo = ProcessStartInfo(fsionBinary)
+        startInfo.WorkingDirectory <- directory
+        startInfo.UseShellExecute <- false
+        startInfo.CreateNoWindow <- true
+        startInfo.RedirectStandardInput <- true
+        startInfo.RedirectStandardOutput <- true
+        startInfo.RedirectStandardError <- true
+        startInfo.StandardInputEncoding <- UTF8Encoding(false)
+        startInfo.StandardOutputEncoding <- UTF8Encoding(false)
+        startInfo.StandardErrorEncoding <- UTF8Encoding(false)
+        startInfo.ArgumentList.Add "--timeout"
+        startInfo.ArgumentList.Add "600"
+        startInfo.ArgumentList.Add "-e"
+        startInfo.ArgumentList.Add "let line = stdin.ReadLine() in if not (isNull line) then printfn \"unexpected:%s\" line"
+
+        for key, value in context.Environment do
+            if isNull value then
+                startInfo.Environment.Remove key |> ignore
+            else
+                startInfo.Environment.[key] <- value
+
+        let stopwatch = Stopwatch.StartNew()
+        let startedChild = Process.Start startInfo
+        Assert.True(not (isNull startedChild), "failed to start fsion")
+        use child = startedChild
+
+        let stdoutTask = child.StandardOutput.ReadToEndAsync()
+        let stderrTask = child.StandardError.ReadToEndAsync()
+
+        // Keep stdin open the entire time so the client is actively blocked in
+        // stdin read (StdinPump on Windows, poll on POSIX) when --timeout fires.
+        Assert.True(child.WaitForExit 15000, "fsion hung waiting on unclosed stdin after timeout")
+        stopwatch.Stop()
+        child.StandardInput.Close()
+
+        Assert.Equal(TimeoutExitCode, child.ExitCode)
+        Assert.Equal("", stdoutTask.GetAwaiter().GetResult())
+        Assert.Contains("timed out", stderrTask.GetAwaiter().GetResult())
+        Assert.True(stopwatch.Elapsed.TotalMilliseconds < 10000.0, "timeout teardown took " + string stopwatch.Elapsed.TotalMilliseconds + " ms")
+
+        // Daemon remains healthy after timed-out stdin pull.
+        let after = context.Run([ "-e"; "printfn \"alive-after-stdin-timeout\"" ], timeoutMs = 60000)
+        Assert.Equal(0, after.ExitCode)
+        Assert.Equal("alive-after-stdin-timeout" + nl, after.Stdout))
+
+[<Fact>]
+let ``fsion batch recovers cleanly after an item triggers wedged daemon retirement`` () =
+    withContext "batch-wedge-recovery" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 120000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        let items =
+            [ JsonSerializer.Serialize
+                  {| id = "wedge-1"
+                     code = "while true do ()"
+                     timeoutMs = 500 |}
+              JsonSerializer.Serialize
+                  {| id = "after-2"
+                     code = "printfn \"recovered-ok\"" |} ]
+
+        let batch = context.Run([ "batch" ], stdin = String.Join("\n", items) + "\n", timeoutMs = 180000)
+        Assert.True(batch.ExitCode = 0, batch.Stderr)
+
+        let outLines = batch.Stdout.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+        Assert.Equal(2, outLines.Length)
+
+        use firstDoc = JsonDocument.Parse outLines.[0]
+        Assert.Equal("wedge-1", firstDoc.RootElement.GetProperty("id").GetString())
+        Assert.Equal(TimeoutExitCode, firstDoc.RootElement.GetProperty("exitCode").GetInt32())
+        Assert.True(firstDoc.RootElement.GetProperty("timedOut").GetBoolean())
+
+        use secondDoc = JsonDocument.Parse outLines.[1]
+        Assert.Equal("after-2", secondDoc.RootElement.GetProperty("id").GetString())
+        Assert.Equal(0, secondDoc.RootElement.GetProperty("exitCode").GetInt32())
+        Assert.Equal("recovered-ok" + nl, secondDoc.RootElement.GetProperty("stdout").GetString()))
+
+[<Fact>]
+let ``POSIX autostart rejects symlinked lockfile immediately without stalling`` () =
     if OperatingSystem.IsWindows() then
         ()
     else
-        withContext "autostart-burst" (fun context directory ->
-            let logPath = Path.Combine(directory, "daemon-burst.log")
-            let logEnv = [ "FSIOND_LOG", logPath ]
+        withContext "posix-symlink-autostart-lock" (fun context directory ->
+            let runtimeDir = Path.Combine(directory, "xdg-runtime")
+            Directory.CreateDirectory runtimeDir |> ignore
+            let endpoint = endpointNameOf context
+            let uid =
+                let idRes = runProcess "id" [ "-u" ] directory [] None 10000
+                Assert.Equal(0, idRes.ExitCode)
+                idRes.Stdout.Trim()
 
-            let runs =
-                [ for index in 1..8 ->
-                      Task.Run(fun () ->
-                          let script = sprintf "printfn \"burst-%d\"" index
-                          context.Run([ "--pool-size"; "0"; "-e"; script ], timeoutMs = 180000, extraEnv = logEnv)) ]
+            let socketDir = Path.Combine(runtimeDir, "fsion-" + uid)
+            Directory.CreateDirectory socketDir |> ignore
+            File.SetUnixFileMode(
+                socketDir,
+                UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+            )
 
-            let results = runs |> List.map (fun task -> task.GetAwaiter().GetResult())
+            let targetPath = Path.Combine(directory, "decoy-target")
+            File.WriteAllText(targetPath, "decoy")
+            let lockPath = Path.Combine(socketDir, "autostart-" + endpoint + ".lock")
+            File.CreateSymbolicLink(lockPath, targetPath) |> ignore
 
-            for result in results do
-                Assert.True(result.ExitCode = 0, result.Stderr)
+            let stopwatch = Stopwatch.StartNew()
+            let result =
+                context.Run(
+                    [ "-e"; "printfn \"should-fail\"" ],
+                    timeoutMs = 15000,
+                    extraEnv = [ "XDG_RUNTIME_DIR", runtimeDir ]
+                )
+            stopwatch.Stop()
 
-            let log = waitForLog logPath "listening on"
-            Assert.Equal(1, countOf "listening on" log)
-            Assert.Equal(0, countOf "another fsiond owns this endpoint" log))
+            Assert.NotEqual(0, result.ExitCode)
+            Assert.Contains("refused to connect to unsafe POSIX socket directory", result.Stderr)
+            Assert.True(stopwatch.Elapsed.TotalSeconds < 10.0, "symlink rejection stalled for " + string stopwatch.Elapsed.TotalSeconds + " s"))

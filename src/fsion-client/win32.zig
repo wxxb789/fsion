@@ -34,6 +34,7 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DETACHED_PROCESS: u32 = 0x00000008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+pub const CREATE_SUSPENDED: u32 = 0x00000004;
 const STARTF_USESTDHANDLES: u32 = 0x00000100;
 
 pub const ConnectResult = union(enum) {
@@ -99,11 +100,13 @@ pub extern "kernel32" fn ReadFile(h: HANDLE, buf: [*]u8, n: u32, got: *u32, ov: 
 pub extern "kernel32" fn WriteFile(h: HANDLE, buf: [*]const u8, n: u32, sent: *u32, ov: ?*OVERLAPPED) callconv(.winapi) i32;
 pub extern "kernel32" fn GetOverlappedResult(h: HANDLE, ov: *OVERLAPPED, transferred: *u32, bWait: i32) callconv(.winapi) i32;
 pub extern "kernel32" fn CancelIoEx(h: HANDLE, ov: ?*OVERLAPPED) callconv(.winapi) i32;
+pub extern "kernel32" fn PeekNamedPipe(h: HANDLE, buf: ?[*]u8, buf_size: u32, bytes_read: ?*u32, total_avail: ?*u32, bytes_left: ?*u32) callconv(.winapi) i32;
 extern "kernel32" fn CreateEventW(sa: ?*anyopaque, manual_reset: i32, initial_state: i32, name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
 pub extern "kernel32" fn SetEvent(h: HANDLE) callconv(.winapi) i32;
 extern "kernel32" fn CreateMutexW(sa: ?*anyopaque, initial_owner: i32, name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
 extern "kernel32" fn ReleaseMutex(h: HANDLE) callconv(.winapi) i32;
 pub extern "kernel32" fn CreateThread(sa: ?*anyopaque, stack_size: usize, start: *const fn (?*anyopaque) callconv(.winapi) u32, param: ?*anyopaque, flags: u32, tid: ?*u32) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn ResumeThread(thread: HANDLE) callconv(.winapi) u32;
 pub extern "kernel32" fn CancelSynchronousIo(thread: HANDLE) callconv(.winapi) i32;
 pub extern "kernel32" fn CloseHandle(h: HANDLE) callconv(.winapi) i32;
 pub extern "kernel32" fn GetLastError() callconv(.winapi) u32;
@@ -760,7 +763,7 @@ pub fn createAutoEvent() ?HANDLE {
     return CreateEventW(null, 0, 0, null);
 }
 
-pub const ReadStatus = enum { ok, eof, timed_out };
+pub const ReadStatus = enum { ok, eof, eof_at_start, timed_out };
 
 pub fn readStdinSome(dst: []u8) usize {
     const h = GetStdHandle(STD_INPUT_HANDLE) orelse return 0;

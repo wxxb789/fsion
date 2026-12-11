@@ -14,7 +14,7 @@ pub const ConnectResult = union(enum) {
     security_rejected,
 };
 
-pub const ReadStatus = enum { ok, eof, timed_out };
+pub const ReadStatus = enum { ok, eof, eof_at_start, timed_out };
 
 const SockAddrUnLinux = extern struct {
     family: u16,
@@ -34,6 +34,8 @@ extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, en
 extern "c" fn nanosleep(req: *const std.posix.timespec, rem: ?*std.posix.timespec) i32;
 extern "c" fn clock_gettime(clk_id: i32, tp: *std.posix.timespec) i32;
 extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) i32;
+extern "c" fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const anyopaque, optlen: u32) i32;
+extern "c" fn recv(fd: i32, buf: [*]u8, len: usize, flags: i32) isize;
 
 pub fn nowNs() i64 {
     if (is_linux) {
@@ -91,16 +93,8 @@ pub fn isStdinRedirected() bool {
     }
 }
 
-// A reused connection can be torn down between batch items; without this a
-// write to the closed peer raises SIGPIPE and kills the client before it can
-// reconnect. EPIPE from writeFd then reports .not_delivered as intended.
-pub fn ignoreSigPipe() void {
-    const act = std.posix.Sigaction{
-        .handler = .{ .handler = std.posix.SIG.IGN },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.PIPE, &act, null);
+fn isMacEintr() bool {
+    return std.c._errno().* == @intFromEnum(std.c.E.INTR);
 }
 
 pub fn writeFd(fd: i32, data: []const u8) bool {
@@ -112,11 +106,35 @@ pub fn writeFd(fd: i32, data: []const u8) bool {
             std.c.write(fd, data.ptr + off, data.len - off);
         if (rc <= 0) {
             if (is_linux and rc == -4) continue; // EINTR
+            if (!is_linux and rc < 0 and isMacEintr()) continue;
             return false;
         }
         off += @intCast(rc);
     }
     return true;
+}
+
+fn writeSocketAll(fd: i32, data: []const u8) bool {
+    if (is_linux) {
+        var off: usize = 0;
+        while (off < data.len) {
+            const rc: isize = @bitCast(std.os.linux.sendto(
+                fd,
+                data.ptr + off,
+                data.len - off,
+                std.os.linux.MSG.NOSIGNAL,
+                null,
+                0,
+            ));
+            if (rc <= 0) {
+                if (rc == -4) continue; // EINTR
+                return false;
+            }
+            off += @intCast(rc);
+        }
+        return true;
+    }
+    return writeFd(fd, data);
 }
 
 pub fn writeStdout(data: []const u8) void {
@@ -142,6 +160,7 @@ pub fn readFdSome(fd: i32, dst: []u8) isize {
         else
             std.c.read(fd, dst.ptr, dst.len);
         if (is_linux and rc == -4) continue; // EINTR
+        if (!is_linux and rc < 0 and isMacEintr()) continue;
         return rc;
     }
 }
@@ -457,7 +476,7 @@ fn verifyPrivateSocketDir(dir_z: [*:0]const u8) DirCheck {
         var st: std.c.Stat = undefined;
         if (std.c.fstatat(std.c.AT.FDCWD, dir_z, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) {
             const err = std.c._errno().*;
-            if (err == 2 or err == 20) return .missing;
+            if (err == @intFromEnum(std.c.E.NOENT) or err == @intFromEnum(std.c.E.NOTDIR)) return .missing;
             return .unsafe;
         }
         if ((st.mode & 0o170000) != 0o040000) return .unsafe;
@@ -566,7 +585,7 @@ fn ensurePrivateSocketDir(dir_z: [*:0]const u8) DirEnsure {
         const err = std.os.linux.errno(rc);
         if (err != .SUCCESS and err != .EXIST) return .failed;
     } else {
-        if (std.c.mkdir(dir_z, 0o700) != 0 and std.c._errno().* != 17) return .failed;
+        if (std.c.mkdir(dir_z, 0o700) != 0 and std.c._errno().* != @intFromEnum(std.c.E.EXIST)) return .failed;
     }
     return switch (verifyPrivateSocketDir(dir_z)) {
         .ok => .ok,
@@ -595,27 +614,33 @@ fn buildLockPath(dir: []const u8, sock_name: []const u8, out: []u8) ?[*:0]const 
     return @ptrCast(out.ptr);
 }
 
-fn openLockFile(path_z: [*:0]const u8) i32 {
+const OpenLockResult = union(enum) {
+    opened: i32,
+    unsafe,
+    failed,
+};
+
+fn openLockFile(path_z: [*:0]const u8) OpenLockResult {
     const fd = std.posix.openatZ(
         std.posix.AT.FDCWD,
         path_z,
         .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true },
         0o600,
-    ) catch return -1;
-    return @intCast(fd);
+    ) catch |err| switch (err) {
+        error.SymLinkLoop, error.IsDir, error.NotDir => return .unsafe,
+        else => return .failed,
+    };
+    return .{ .opened = @intCast(fd) };
 }
 
 const LockCheck = enum { ok, bad };
 
-fn verifyLockFd(fd: i32, path_z: [*:0]const u8) LockCheck {
+fn verifyLockFd(fd: i32) LockCheck {
     const my_uid = getEuid();
     if (is_linux) {
         const mask = std.os.linux.STATX{ .TYPE = true, .MODE = true, .UID = true };
         var stx: std.os.linux.Statx = undefined;
-        var rc: isize = @bitCast(std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, mask, &stx));
-        if (rc < 0) {
-            rc = @bitCast(std.os.linux.statx(std.os.linux.AT.FDCWD, path_z, std.os.linux.AT.SYMLINK_NOFOLLOW, mask, &stx));
-        }
+        const rc: isize = @bitCast(std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, mask, &stx));
         if (rc < 0) return .bad;
         if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID) return .bad;
         if ((stx.mode & 0o170000) != 0o100000) return .bad;
@@ -687,9 +712,12 @@ pub const AutoStartLock = struct {
 
         var lock_path_buf: [256]u8 = undefined;
         const lock_path = buildLockPath(layout.dir, layout.name, &lock_path_buf) orelse return .{};
-        const fd = openLockFile(lock_path);
-        if (fd < 0) return .{};
-        if (verifyLockFd(fd, lock_path) != .ok) {
+        const fd = switch (openLockFile(lock_path)) {
+            .opened => |opened_fd| opened_fd,
+            .unsafe => return .{ .refused = true },
+            .failed => return .{},
+        };
+        if (verifyLockFd(fd) != .ok) {
             closeFd(fd);
             return .{ .refused = true };
         }
@@ -738,6 +766,15 @@ pub fn connectEndpointOnce(env_block: [:null]const ?[*:0]const u8, endpoint: []c
     const fd: i32 = @intCast(fd_signed);
 
     if (is_macos) {
+        if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
+            closeFd(fd);
+            return .not_found;
+        }
+        var one: c_int = 1;
+        if (setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.NOSIGPIPE, &one, @sizeOf(c_int)) != 0) {
+            closeFd(fd);
+            return .not_found;
+        }
         var addr = SockAddrUnMac{
             .len = @intCast(@sizeOf(SockAddrUnMac)),
             .family = @intCast(AF_UNIX),
@@ -809,13 +846,59 @@ pub const Connection = struct {
         closeFd(self.fd);
     }
 
+    pub fn isAlive(self: *Connection) bool {
+        var pfd = [1]std.posix.pollfd{.{
+            .fd = self.fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        while (true) {
+            const rc: isize = if (is_linux)
+                @bitCast(std.os.linux.poll(&pfd, 1, 0))
+            else
+                std.c.poll(&pfd, 1, 0);
+            if (rc < 0) {
+                if (is_linux and rc == -4) continue;
+                if (!is_linux and isMacEintr()) continue;
+                return false;
+            }
+            if (rc == 0) return true;
+            if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
+                return false;
+            }
+            if ((pfd[0].revents & std.posix.POLL.IN) != 0) {
+                var peek_byte: [1]u8 = undefined;
+                while (true) {
+                    const prc: isize = if (is_linux)
+                        @bitCast(std.os.linux.recvfrom(
+                            self.fd,
+                            &peek_byte,
+                            1,
+                            std.os.linux.MSG.PEEK | std.os.linux.MSG.DONTWAIT,
+                            null,
+                            null,
+                        ))
+                    else
+                        recv(self.fd, &peek_byte, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT);
+                    if (prc < 0) {
+                        if (is_linux and prc == -4) continue;
+                        if (!is_linux and isMacEintr()) continue;
+                        return false;
+                    }
+                    return prc > 0;
+                }
+            }
+            return true;
+        }
+    }
+
     pub fn writeAll(self: *Connection, data: []const u8) bool {
-        return writeFd(self.fd, data);
+        return writeSocketAll(self.fd, data);
     }
 
     pub fn readFrame(self: *Connection, deadline_ns: ?i64, stdin: ?*StdinPending) ReadStatus {
         var hdr: [4]u8 = undefined;
-        const hst = self.readExact(&hdr, deadline_ns, stdin);
+        const hst = self.readExact(&hdr, deadline_ns, stdin, true);
         if (hst != .ok) return hst;
         const plen = std.mem.readInt(i32, &hdr, .little);
         if (plen <= 0 or plen > common.MAX_FRAME_LENGTH) return .eof;
@@ -824,7 +907,7 @@ pub const Connection = struct {
             if (self.resp_buf.len > 0) common.osFree(self.resp_buf);
             self.resp_buf = common.osAlloc(self.frame_len);
         }
-        return self.readExact(self.resp_buf[0..self.frame_len], deadline_ns, stdin);
+        return self.readExact(self.resp_buf[0..self.frame_len], deadline_ns, stdin, false);
     }
 
     pub fn frameData(self: *Connection) []u8 {
@@ -838,13 +921,14 @@ pub const Connection = struct {
         return buf;
     }
 
-    fn readExact(self: *Connection, dst: []u8, deadline_ns: ?i64, stdin: ?*StdinPending) ReadStatus {
+    fn readExact(self: *Connection, dst: []u8, deadline_ns: ?i64, stdin: ?*StdinPending, allow_first_byte_eof: bool) ReadStatus {
         var off: usize = 0;
         while (off < dst.len) {
             if (stdin) |pending| {
                 if (pending.bytes > 0) {
                     const ready = pollConnOrStdin(self.fd, true, deadline_ns);
                     if ((ready & 4) != 0) return .timed_out;
+                    if (ready == 0) return .eof;
                     if ((ready & 2) != 0 and (ready & 1) == 0) {
                         const tmp = common.osAlloc(pending.bytes);
                         defer common.osFree(tmp);
@@ -864,7 +948,7 @@ pub const Connection = struct {
                 if ((mask & 1) == 0) return .eof;
             }
             const rc = readFdSome(self.fd, dst[off..]);
-            if (rc <= 0) return .eof;
+            if (rc <= 0) return if (allow_first_byte_eof and off == 0) .eof_at_start else .eof;
             off += @intCast(rc);
         }
         return .ok;
@@ -872,25 +956,31 @@ pub const Connection = struct {
 };
 
 pub fn pollConnOrStdin(conn_fd: i32, stdin_pending: bool, deadline_ns: ?i64) u32 {
-    var fds: [2]std.posix.pollfd = .{
-        .{ .fd = conn_fd, .events = std.posix.POLL.IN, .revents = 0 },
-        .{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 },
-    };
     const nfds: usize = if (stdin_pending) 2 else 1;
-    var timeout_ms: i32 = -1;
-    if (deadline_ns) |dl| {
-        const rem_ns = dl - nowNs();
-        if (rem_ns <= 0) return 4; // timeout bit
-        timeout_ms = @intCast(@min(@divTrunc(rem_ns + 999_999, 1_000_000), 0x7FFFFFFF));
+    while (true) {
+        var fds: [2]std.posix.pollfd = .{
+            .{ .fd = conn_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        var timeout_ms: i32 = -1;
+        if (deadline_ns) |dl| {
+            const rem_ns = dl - nowNs();
+            if (rem_ns <= 0) return 4; // timeout bit
+            timeout_ms = @intCast(@min(@divTrunc(rem_ns + 999_999, 1_000_000), 0x7FFFFFFF));
+        }
+        const rc: isize = if (is_linux)
+            @bitCast(std.os.linux.poll(&fds, @intCast(nfds), timeout_ms))
+        else
+            std.c.poll(&fds, @intCast(nfds), timeout_ms);
+        if (rc == 0) return 4; // timeout
+        if (rc < 0) {
+            if (is_linux and rc == -4) continue; // EINTR
+            if (!is_linux and isMacEintr()) continue;
+            return 0;
+        }
+        var mask: u32 = 0;
+        if (fds[0].revents != 0) mask |= 1;
+        if (stdin_pending and fds[1].revents != 0) mask |= 2;
+        return mask;
     }
-    const rc: isize = if (is_linux)
-        @bitCast(std.os.linux.poll(&fds, @intCast(nfds), timeout_ms))
-    else
-        std.c.poll(&fds, @intCast(nfds), timeout_ms);
-    if (rc == 0) return 4; // timeout
-    if (rc < 0) return 0;
-    var mask: u32 = 0;
-    if (fds[0].revents != 0) mask |= 1;
-    if (stdin_pending and fds[1].revents != 0) mask |= 2;
-    return mask;
 }

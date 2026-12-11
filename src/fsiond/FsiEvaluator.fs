@@ -13,6 +13,7 @@ open FSharp.Compiler.Interactive.Shell
 open FSharp.Compiler.Tokenization
 open Fsion.Protocol
 open Fsiond.Ambient
+open Fsiond.GlobalHooks
 open Fsiond.HandleTracker
 open Fsiond.RuntimeGuards
 
@@ -123,6 +124,8 @@ type WarmSession() =
     member val SetCompilerDirectory: (string -> unit) option = None with get, set
     member val PreludeTypes = HashSet<Type>() with get, set
     member val Handlers: SessionHandlers = emptySessionHandlers with get, set
+    member val HandlerRegistration = 0 with get, set
+    member val ManagedAssemblies = HashSet<string>(HandleTracker.pathComparer) with get, set
 
     member this.BindExecutionContext(runToken: CancellationToken, onExit: int -> string -> unit) =
         match this.CancellationTokenProperty, this.State with
@@ -154,7 +157,7 @@ type WarmSession() =
         | Some property, Some state -> property.SetValue(state, null)
         | _ -> ()
 
-    member this.DetachForCleanup() : FsiEvaluationSession option * SessionHandlers =
+    member this.DetachForCleanup() : FsiEvaluationSession option * SessionHandlers * int =
         match this.Session with
         | Some session -> clearScriptStatics this.PreludeTypes session.DynamicAssemblies
         | None -> ()
@@ -164,6 +167,7 @@ type WarmSession() =
 
         let session = this.Session
         let handlers = this.Handlers
+        let registration = this.HandlerRegistration
         this.Session <- None
         this.State <- None
         this.CommandLineArgsProperty <- None
@@ -173,7 +177,22 @@ type WarmSession() =
         this.ExitCallbackProperty <- None
         this.SetCompilerDirectory <- None
         this.Handlers <- emptySessionHandlers
-        session, handlers
+        this.HandlerRegistration <- 0
+        session, handlers, registration
+
+let removeOwnedHandlers (claimed: WarmSession) : HookSnapshot =
+    match claimed.Session with
+    | None -> emptySnapshot
+    | Some session ->
+        let assemblies =
+            try
+                session.DynamicAssemblies
+            with _ ->
+                [||]
+
+        let owned = ownedSubset assemblies (flatten claimed.Handlers.Hooks) (snapshot ())
+        remove owned
+        owned
 
 type PreparedSource =
     { SourceName: string
@@ -181,7 +200,8 @@ type PreparedSource =
       SourceExists: bool
       ScriptDirectory: string
       LoadedText: string option
-      Rewritten: (string * string) option }
+      Rewritten: (string * string) option
+      ManagedAssemblies: string list }
 
 exception PreludeEvaluationFailure of attemptedTag: Prelude.Tag * inner: exn
 
@@ -410,7 +430,11 @@ module Fsion =
     let json (text: string) : System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse text
 """
 
-let private evaluateUserPrelude (session: FsiEvaluationSession) (logPath: string option) (path: string) : Prelude.Tag * string =
+let private evaluateUserPrelude
+    (session: FsiEvaluationSession)
+    (logPath: string option)
+    (path: string)
+    : Prelude.Tag * string * string list =
     match Prelude.readAndHashFile path with
     | None ->
         let missingTag = Prelude.Tag.File(Path.GetFullPath path, "unreadable")
@@ -426,16 +450,20 @@ let private evaluateUserPrelude (session: FsiEvaluationSession) (logPath: string
 
             session.EvalInteraction("#cd @\"" + Prelude.escapeVerbatim directory + "\"")
 
-            match NugetCache.prepare session.InteractiveChecker logPath text directory path with
-            | Some plan ->
-                session.EvalInteraction(NugetCache.referenceBlock plan, "fsion-prelude-refs.fsx")
-                session.EvalInteraction(plan.RewrittenSource, path)
-            | None -> session.EvalInteraction(text, path)
+            let managedAssemblies =
+                match NugetCache.prepare session.InteractiveChecker logPath text directory path with
+                | Some plan ->
+                    session.EvalInteraction(NugetCache.referenceBlock plan, "fsion-prelude-refs.fsx")
+                    session.EvalInteraction(plan.RewrittenSource, path)
+                    plan.ReferencedAssemblies
+                | None ->
+                    session.EvalInteraction(text, path)
+                    []
 
             let trackedDirectory =
                 if mayMutateCompilerDirectory text then "" else directory
 
-            exactTag, trackedDirectory
+            exactTag, trackedDirectory, managedAssemblies
         with ex ->
             raise (PreludeEvaluationFailure(exactTag, ex))
 
@@ -464,7 +492,15 @@ let createWarmSession
     onSessionCreated ()
     let warm = WarmSession()
     warm.Session <- Some session
-    warm.Handlers <- diffSessionHandlers handlersBefore
+    warm.HandlerRegistration <- beginSessionOwnership ()
+    setSessionAssemblies warm.HandlerRegistration (fun () -> session.DynamicAssemblies)
+    warm.Handlers <-
+        { Hooks =
+            filterOtherSessionHandlers
+                warm.HandlerRegistration
+                (diffSessionHandlers handlersBefore).Hooks }
+
+    setSessionHandlers warm.HandlerRegistration warm.Handlers
     let mutable succeeded = false
 
     try
@@ -473,18 +509,18 @@ let createWarmSession
         let creationErr = new StringWriter()
         Ambient.set { Out = creationOut; Error = creationErr; In = TextReader.Null }
 
-        let preludeTag, compilerDirectory =
+        let preludeTag, compilerDirectory, managedAssemblies =
             try
                 try
                     match spec with
                     | Prelude.Spec.Bare ->
                         session.EvalInteraction infrastructurePrelude
                         recordBuiltinWarmBaseline ()
-                        Prelude.Tag.Bare, ""
+                        Prelude.Tag.Bare, "", []
                     | Prelude.Spec.Builtin ->
                         session.EvalInteraction(infrastructurePrelude + builtinPrelude)
                         recordBuiltinWarmBaseline ()
-                        Prelude.Tag.Builtin, ""
+                        Prelude.Tag.Builtin, "", []
                     | Prelude.Spec.File path ->
                         session.EvalInteraction(infrastructurePrelude + builtinPrelude)
                         recordBuiltinWarmBaseline ()
@@ -527,6 +563,9 @@ let createWarmSession
         warm.Prelude <- preludeTag
         warm.CompilerDirectory <- compilerDirectory
 
+        for reference in managedAssemblies do
+            warm.ManagedAssemblies.Add reference |> ignore
+
         match tryGetCompilerDirectoryAccessor session with
         | Some (current, setter) ->
             warm.CompilerDirectory <- current
@@ -539,11 +578,23 @@ let createWarmSession
             for assembly in session.DynamicAssemblies do
                 warm.PreludeTypes.UnionWith(assembly.GetTypes())
 
+        warm.Handlers <-
+            { Hooks =
+                filterOtherSessionHandlers
+                    warm.HandlerRegistration
+                    (diffSessionHandlers handlersBefore).Hooks }
+
+        setSessionHandlers warm.HandlerRegistration warm.Handlers
         succeeded <- true
         warm
     finally
         if not succeeded then
             failedWarmOut.Value <- Some warm
+
+            try
+                retireSessionHandlers warm.HandlerRegistration warm.Handlers
+            with _ ->
+                ()
 
 let private stripLeadingBom (text: string) =
     if text.Length > 0 && text.[0] = '\uFEFF' then text.Substring 1 else text
@@ -585,7 +636,7 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
                 if request.Mode = "file" && sourceExists then sourcePath else sourceName
 
             NugetCache.prepare checker logPath text scriptDirectory directiveSource
-            |> Option.map (fun plan -> NugetCache.referenceBlock plan, plan.RewrittenSource)
+            |> Option.map (fun plan -> NugetCache.referenceBlock plan, plan.RewrittenSource, plan.ReferencedAssemblies)
         | _ -> None
 
     { SourceName = sourceName
@@ -593,7 +644,8 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
       SourceExists = sourceExists
       ScriptDirectory = scriptDirectory
       LoadedText = loadedText
-      Rewritten = rewritten }
+      Rewritten = rewritten |> Option.map (fun (block, source, _) -> block, source)
+      ManagedAssemblies = rewritten |> Option.map (fun (_, _, paths) -> paths) |> Option.defaultValue [] }
 
 let evaluate
     (claimed: WarmSession)

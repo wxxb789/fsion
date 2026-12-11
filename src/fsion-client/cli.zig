@@ -212,6 +212,9 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             if (ok.input == .batch and ok.options.no_daemon) {
                 return .{ .err = "--no-daemon cannot be combined with batch" };
             }
+            if (ok.options.no_daemon and ok.options.pipe_name != null) {
+                return .{ .err = "--no-daemon cannot be combined with --pipe <name>; a one-shot run never joins a shared daemon" };
+            }
             if (ok.options.no_prelude and ok.options.prelude_path != null) {
                 return .{ .err = "--no-prelude cannot be combined with --prelude <path>" };
             }

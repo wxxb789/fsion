@@ -6,41 +6,12 @@ open System.Diagnostics
 open System.Globalization
 open System.Reflection
 open System.Runtime.CompilerServices
-open System.Runtime.Loader
-open System.Threading.Tasks
 open FSharp.Compiler.Interactive.Shell
 open Fsiond.Ambient
+open Fsiond.GlobalHooks
 
-// FSI never removes its process-wide subscriptions when a collectible session is disposed:
-// FsiDynamicCompiler adds an AppDomain.ProcessExit handler and the session's DependencyProvider
-// adds an AssemblyLoadContext.Default.ResolvingUnmanagedDll handler, both capturing the session.
-// The diagnostics AsyncLocal values are also left set on the creating/evaluating thread.
-// All three roots must be undone or each one-shot session leaks ~27 MB and its file handles.
-let private processExitField =
-    typeof<AppDomain>.GetField("ProcessExit", BindingFlags.Instance ||| BindingFlags.NonPublic)
-
-let private defaultLoadContext = AssemblyLoadContext.Default
-
-let private unmanagedDllField =
-    typeof<AssemblyLoadContext>.GetField("_resolvingUnmanagedDll", BindingFlags.Instance ||| BindingFlags.NonPublic)
-
-let private unmanagedDllEvent = typeof<AssemblyLoadContext>.GetEvent "ResolvingUnmanagedDll"
-
-let private assemblyResolveField =
-    typeof<AssemblyLoadContext>.GetField("AssemblyResolve", BindingFlags.Static ||| BindingFlags.NonPublic)
-
-let private firstChanceField =
-    typeof<AppContext>.GetField("FirstChanceException", BindingFlags.Static ||| BindingFlags.NonPublic)
-
-let private unhandledExceptionField =
-    typeof<AppContext>.GetField("UnhandledException", BindingFlags.Static ||| BindingFlags.NonPublic)
-
-let private resolvingField =
-    typeof<AssemblyLoadContext>.GetField("_resolving", BindingFlags.Instance ||| BindingFlags.NonPublic)
-
-let private unobservedTaskField =
-    typeof<TaskScheduler>.GetField("UnobservedTaskException", BindingFlags.Static ||| BindingFlags.NonPublic)
-
+// FSI leaves process-wide subscriptions and compiler AsyncLocal values set after a collectible
+// session is disposed; WarmSession handlers record them for removal at session retirement.
 let private checkerField =
     typeof<FsiEvaluationSession>.GetField("checker", BindingFlags.Instance ||| BindingFlags.NonPublic)
 
@@ -69,98 +40,9 @@ let private fxClearStaticCaches =
 let private globalStateGate = obj ()
 let private traceListenersGate = obj ()
 
-let private invocationList (handler: Delegate) =
-    if isNull handler then [||] else handler.GetInvocationList()
-
-let private snapshotFieldDelegate (field: FieldInfo) (target: obj) : Delegate[] =
-    if isNull field then
-        [||]
-    else
-        try
-            match field.GetValue target with
-            | :? Delegate as d -> invocationList d
-            | _ -> [||]
-        with _ ->
-            [||]
-
-let private removeFieldDelegates (field: FieldInfo) (target: obj) (added: Delegate[]) =
-    if not (isNull field) && added.Length > 0 then
-        try
-            let mutable current = field.GetValue target :?> Delegate
-
-            for h in added do
-                current <- Delegate.Remove(current, h)
-
-            field.SetValue(target, current)
-        with _ ->
-            ()
-
-let private addedHandlers (before: Delegate[]) (after: Delegate[]) =
-    after
-    |> Array.filter (fun candidate ->
-        not (before |> Array.exists (fun existing -> Object.ReferenceEquals(existing, candidate))))
-
-let private processExitSnapshot () : Delegate[] =
-    invocationList (processExitField.GetValue AppDomain.CurrentDomain :?> EventHandler)
-
-let private unmanagedDllSnapshot () : Delegate[] =
-    invocationList (unmanagedDllField.GetValue defaultLoadContext :?> Func<Assembly, string, nativeint>)
-
-let private assemblyResolveSnapshot () : Delegate[] =
-    match assemblyResolveField.GetValue null with
-    | null -> [||]
-    | handler -> invocationList (handler :?> Delegate)
-
-[<NoComparison; NoEquality>]
-type SessionHandlers =
-    { ProcessExit: Delegate[]
-      UnmanagedDll: Delegate[]
-      AssemblyResolve: Delegate[] }
-
-let emptySessionHandlers: SessionHandlers =
-    { ProcessExit = [||]
-      UnmanagedDll = [||]
-      AssemblyResolve = [||] }
-
-let snapshotSessionHandlers () : SessionHandlers =
-    { ProcessExit = processExitSnapshot ()
-      UnmanagedDll = unmanagedDllSnapshot ()
-      AssemblyResolve = assemblyResolveSnapshot () }
-
-let diffSessionHandlers (before: SessionHandlers) : SessionHandlers =
-    { ProcessExit = addedHandlers before.ProcessExit (processExitSnapshot ())
-      UnmanagedDll = addedHandlers before.UnmanagedDll (unmanagedDllSnapshot ())
-      AssemblyResolve = addedHandlers before.AssemblyResolve (assemblyResolveSnapshot ()) }
-
-let removeSessionHandlers (handlers: SessionHandlers) =
-    if handlers.ProcessExit.Length > 0 then
-        let mutable current = processExitField.GetValue AppDomain.CurrentDomain :?> EventHandler
-
-        for handler in handlers.ProcessExit do
-            current <- Delegate.Remove(current, handler) :?> EventHandler
-
-        processExitField.SetValue(AppDomain.CurrentDomain, current)
-
-    for handler in handlers.UnmanagedDll do
-        unmanagedDllEvent.RemoveEventHandler(defaultLoadContext, handler)
-
-    if handlers.AssemblyResolve.Length > 0 then
-        let mutable current = assemblyResolveField.GetValue null :?> Delegate
-
-        for handler in handlers.AssemblyResolve do
-            current <- Delegate.Remove(current, handler)
-
-        assemblyResolveField.SetValue(null, current)
-
 [<NoComparison; NoEquality>]
 type GlobalStateSnapshot =
-    { FirstChance: Delegate[]
-      UnhandledException: Delegate[]
-      ProcessExit: Delegate[]
-      AssemblyResolve: Delegate[]
-      Resolving: Delegate[]
-      ResolvingUnmanagedDll: Delegate[]
-      UnobservedTask: Delegate[]
+    { Hooks: HookSnapshot
       DefaultCulture: CultureInfo
       DefaultUICulture: CultureInfo
       CurrentCulture: CultureInfo
@@ -178,38 +60,19 @@ let captureGlobalState () : GlobalStateSnapshot =
                 [||])
 
     lock globalStateGate (fun () ->
-        { FirstChance = snapshotFieldDelegate firstChanceField null
-          UnhandledException = snapshotFieldDelegate unhandledExceptionField null
-          ProcessExit = processExitSnapshot ()
-          AssemblyResolve = assemblyResolveSnapshot ()
-          Resolving = snapshotFieldDelegate resolvingField defaultLoadContext
-          ResolvingUnmanagedDll = unmanagedDllSnapshot ()
-          UnobservedTask = snapshotFieldDelegate unobservedTaskField null
+        { Hooks = GlobalHooks.snapshot ()
           DefaultCulture = CultureInfo.DefaultThreadCurrentCulture
           DefaultUICulture = CultureInfo.DefaultThreadCurrentUICulture
           CurrentCulture = CultureInfo.CurrentCulture
           CurrentUICulture = CultureInfo.CurrentUICulture
           TraceListeners = listeners })
 
+// Process-wide delegates are owned per session in GlobalHooks; this restores only the
+// thread/process formatting and trace state that scripts can mutate but never own.
 let restoreGlobalState (snap: GlobalStateSnapshot) =
     Ambient.ensureInstalled ()
 
     lock globalStateGate (fun () ->
-        removeFieldDelegates
-            firstChanceField
-            null
-            (addedHandlers snap.FirstChance (snapshotFieldDelegate firstChanceField null))
-
-        removeFieldDelegates
-            unhandledExceptionField
-            null
-            (addedHandlers snap.UnhandledException (snapshotFieldDelegate unhandledExceptionField null))
-
-        removeFieldDelegates
-            unobservedTaskField
-            null
-            (addedHandlers snap.UnobservedTask (snapshotFieldDelegate unobservedTaskField null))
-
         if not (Object.ReferenceEquals(CultureInfo.DefaultThreadCurrentCulture, snap.DefaultCulture)) then
             CultureInfo.DefaultThreadCurrentCulture <- snap.DefaultCulture
 
@@ -226,7 +89,7 @@ let restoreGlobalState (snap: GlobalStateSnapshot) =
         CultureInfo.CurrentUICulture <- snap.CurrentUICulture
 
     // Keep Trace.Listeners serialized on its own lock so TraceInternal.WriteLine cannot deadlock
-    // against session creation or global-event restoration.
+    // against session creation or trace restoration.
     lock traceListenersGate (fun () ->
         try
             let mutable changed = Trace.Listeners.Count <> snap.TraceListeners.Length

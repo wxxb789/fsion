@@ -290,3 +290,109 @@ let ``defaultEndpointName ignores USERNAME and USER environment overrides`` () =
         Assert.DoesNotContain("spoofed-beta", ep2)
     finally
         tryDeleteDirectory workingDirectory
+
+[<Fact>]
+let ``--no-daemon refuses an explicit shared --pipe endpoint without starting a daemon`` () =
+    withContext "oneshot-pipe-conflict" (fun context _ ->
+        let result = context.Run([ "--no-daemon"; "--pipe"; "shared-endpoint"; "-e"; "()" ], timeoutMs = 30000)
+        Assert.NotEqual(0, result.ExitCode)
+        Assert.Contains("--no-daemon", result.Stderr)
+        Assert.Contains("--pipe", result.Stderr)
+        Assert.True((context.DaemonPid()).IsNone, "a rejected one-shot started a daemon"))
+
+[<Fact>]
+let ``named session tombstones stay under the isolated private runtime root and are removed on clean stop`` () =
+    withContext "tombstone-runtime-dir" (fun context _ ->
+        let isolatedTemp = createTempDir "tombstone-temp"
+
+        // POSIX resolution prefers XDG_RUNTIME_DIR over TMPDIR; redirect it too or the daemon
+        // writes tombstones into the runner's real runtime root.
+        let environment =
+            [ "TMPDIR", isolatedTemp
+              "TEMP", isolatedTemp
+              "TMP", isolatedTemp ]
+            @ (match Environment.GetEnvironmentVariable "XDG_RUNTIME_DIR" with
+               | null | "" -> []
+               | _ -> [ "XDG_RUNTIME_DIR", isolatedTemp ])
+
+        let generationFiles () =
+            let roots: string[] =
+                if OperatingSystem.IsWindows() then
+                    [| Ipc.runtimeStateDirectory () |]
+                else
+                    Directory.GetDirectories(isolatedTemp, "fsion-*")
+                    |> Array.map (fun owner -> Path.Combine(owner, "sessions"))
+
+            roots
+            |> Array.collect (fun root ->
+                if Directory.Exists root then
+                    Directory.GetFiles(root, "*.gen", SearchOption.AllDirectories)
+                else
+                    [||])
+
+        let before = generationFiles () |> Set.ofArray
+
+        let run =
+            context.Run(
+                [ "--session"; "tombstone-probe"; "-e"; "printfn \"named\"" ],
+                timeoutMs = 120000,
+                extraEnv = environment
+            )
+
+        Assert.Equal(0, run.ExitCode)
+        Assert.Equal("named" + Environment.NewLine, run.Stdout)
+
+        Assert.True(
+            SpinWait.SpinUntil(
+                Func<bool>(fun () -> generationFiles () |> Array.exists (fun file -> not (before.Contains file))),
+                TimeSpan.FromSeconds 15.0
+            ),
+            "the named session tombstone was not written under the isolated private runtime root"
+        )
+
+        Assert.Empty(Directory.GetDirectories(isolatedTemp, "fsion-sessions-*"))
+
+        let stop = context.Run([ "daemon"; "stop" ], timeoutMs = 30000, extraEnv = environment)
+        Assert.Equal(0, stop.ExitCode)
+
+        Assert.True(
+            SpinWait.SpinUntil(
+                Func<bool>(fun () -> generationFiles () |> Array.forall (fun file -> before.Contains file)),
+                TimeSpan.FromSeconds 15.0
+            ),
+            "the endpoint tombstones survived an explicit daemon stop"
+        ))
+
+
+[<Fact>]
+let ``--no-daemon never joins a live shared daemon`` () =
+    withContext "oneshot-live-shared" (fun context _ ->
+        let shared = context.Run([ "-e"; "printfn \"shared\"" ], timeoutMs = 60000)
+        Assert.Equal(0, shared.ExitCode)
+        let sharedPid = context.DaemonPid()
+        Assert.True(sharedPid.IsSome)
+        let executedBefore = context.MetricsOrFail().Executed
+
+        let endpoint =
+            context.Environment
+            |> List.find (fun (name, _) -> name = "FSION_PIPE")
+            |> snd
+
+        let refused =
+            context.Run(
+                [ "--no-daemon"; "-e"; "printfn \"oneshot\"" ],
+                timeoutMs = 60000,
+                extraEnv = [ "FSION_ONESHOT_PIPE", endpoint ]
+            )
+
+        Assert.NotEqual(0, refused.ExitCode)
+        Assert.Contains("already served", refused.Stderr)
+        Assert.Equal(sharedPid, context.DaemonPid())
+        Assert.Equal(executedBefore, context.MetricsOrFail().Executed)
+
+        let isolated = context.Run([ "--no-daemon"; "-e"; "printfn \"oneshot-ok\"" ], timeoutMs = 60000)
+        Assert.Equal(0, isolated.ExitCode)
+        Assert.Equal("oneshot-ok" + Environment.NewLine, isolated.Stdout)
+        Assert.Equal(sharedPid, context.DaemonPid())
+        Assert.Equal(executedBefore, context.MetricsOrFail().Executed)
+    )

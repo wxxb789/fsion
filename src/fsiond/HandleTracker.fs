@@ -181,13 +181,13 @@ let private resolveCanonicalPath (path: string) =
     with _ ->
         full
 
-let private pathComparer =
+let pathComparer =
     if OperatingSystem.IsWindows() then
         StringComparer.OrdinalIgnoreCase
     else
         StringComparer.Ordinal
 
-let private pathComparison =
+let pathComparison =
     if OperatingSystem.IsWindows() then
         StringComparison.OrdinalIgnoreCase
     else
@@ -240,6 +240,16 @@ let private isTrustedRuntimeAssemblyPath (fullPath: string) =
     (runtimeTrustedRoots |> Array.exists (fun root -> fullPath.StartsWith(root, pathComparison)))
     || bundledTrustedAssemblies.Contains fullPath
 
+let isTrustedRuntimeAssembly (assembly: Assembly) =
+    try
+        if assembly.IsDynamic then
+            false
+        else
+            let location = assembly.Location
+            not (String.IsNullOrEmpty location) && isTrustedRuntimeAssemblyPath (Path.GetFullPath location)
+    with _ ->
+        false
+
 let private tryDefaultAssemblyLocation (asm: Assembly) =
     if not asm.IsDynamic && Object.ReferenceEquals(AssemblyLoadContext.GetLoadContext asm, AssemblyLoadContext.Default) then
         let loc =
@@ -255,6 +265,128 @@ let private tryDefaultAssemblyLocation (asm: Assembly) =
             if isTrustedRuntimeAssemblyPath fullLoc then ValueSome fullLoc else ValueNone
     else
         ValueNone
+
+[<AllowNullLiteral>]
+type TaintTurnState() =
+    let managedPaths = HashSet<string>(pathComparer)
+    let allowedRoots = ResizeArray<string>()
+
+    member val LoadedUntrusted = false with get, set
+    member val UntrustedAssembly = "" with get, set
+
+    member _.AllowPath(path: string) =
+        if not (String.IsNullOrWhiteSpace path) then
+            try
+                managedPaths.Add(Path.GetFullPath path) |> ignore
+            with _ ->
+                ()
+
+    member _.AllowRoot(root: string) =
+        if not (String.IsNullOrWhiteSpace root) then
+            try
+                let full =
+                    Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                    + string Path.DirectorySeparatorChar
+
+                allowedRoots.Add full
+            with _ ->
+                ()
+
+    member _.IsAllowed(fullPath: string) =
+        managedPaths.Contains fullPath
+        || allowedRoots |> Seq.exists (fun root -> fullPath.StartsWith(root, pathComparison))
+
+let private taintState = AsyncLocal<TaintTurnState>()
+
+let beginTaintTurn (managedPaths: string seq) (allowedRoots: string seq) : TaintTurnState =
+    let state = TaintTurnState()
+
+    for path in managedPaths do
+        state.AllowPath path
+
+    for root in allowedRoots do
+        state.AllowRoot root
+
+    taintState.Value <- state
+    state
+
+let endTaintTurn () =
+    taintState.Value <- null
+
+let addManagedPaths (paths: string seq) =
+    match taintState.Value with
+    | null -> ()
+    | state ->
+        for path in paths do
+            state.AllowPath path
+
+let nugetAssemblyRoots (environment: (string * string)[]) : string list =
+    let get key =
+        environment
+        |> Array.tryFind (fun (name, _) -> String.Equals(name, key, StringComparison.OrdinalIgnoreCase))
+        |> Option.bind (fun (_, value) -> if String.IsNullOrWhiteSpace value then None else Some value)
+
+    let home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+
+    let packages =
+        match get "NUGET_PACKAGES" with
+        | Some value -> value
+        | None ->
+            match Environment.GetEnvironmentVariable "NUGET_PACKAGES" with
+            | value when not (String.IsNullOrWhiteSpace value) -> value
+            | _ -> Path.Combine(home, ".nuget", "packages")
+
+    let fsionCache =
+        match get "FSION_CACHE_DIR" with
+        | Some value -> Some value
+        | None ->
+            let local = Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData
+
+            match Environment.GetEnvironmentVariable "XDG_CACHE_HOME" with
+            | value when not (String.IsNullOrWhiteSpace value) -> Some(Path.Combine(value, "fsion", "nuget-cache"))
+            | _ when OperatingSystem.IsWindows() && not (String.IsNullOrEmpty local) ->
+                Some(Path.Combine(local, "fsion", "nuget-cache"))
+            | _ when not (String.IsNullOrEmpty home) -> Some(Path.Combine(home, ".cache", "fsion", "nuget-cache"))
+            | _ -> None
+
+    [ packages ]
+    @ (fsionCache |> Option.toList)
+    |> List.filter (fun value -> not (String.IsNullOrWhiteSpace value))
+
+// An assembly loaded into a non-collectible context outlives every script that can reference it,
+// so the only safe reactor response is retiring this generation after the run.
+let private noteAssemblyLoaded (assembly: Assembly) =
+    match taintState.Value with
+    | null -> ()
+    | state ->
+        try
+            if not assembly.IsCollectible then
+                let location =
+                    try
+                        assembly.Location
+                    with _ ->
+                        ""
+
+                let allowed =
+                    if String.IsNullOrEmpty location then
+                        false
+                    else
+                        let fullLocation = Path.GetFullPath location
+                        isTrustedRuntimeAssembly assembly || state.IsAllowed fullLocation
+
+                if not allowed then
+                    let name =
+                        try
+                            assembly.GetName().Name
+                        with _ ->
+                            "<unknown>"
+
+                    state.UntrustedAssembly <-
+                        name + " @ " + (if String.IsNullOrEmpty location then "<loaded-from-bytes>" else location)
+
+                    state.LoadedUntrusted <- true
+        with _ ->
+            ()
 
 // Track exact `(HandleValue, dwVolumeSerialNumber, FileIndex)` triples opened by CoreCLR when
 // loading trusted runtime/bundled assemblies so user handles on renamed/replaced files are never
@@ -409,6 +541,18 @@ let private recordPosixHandleForAssembly (asm: Assembly) =
             ()
 
 let initializeBaseline () =
+    lock baselineSync (fun () ->
+        if not assemblyLoadHooked then
+            assemblyLoadHooked <- true
+
+            AppDomain.CurrentDomain.AssemblyLoad.Add(fun args ->
+                noteAssemblyLoaded args.LoadedAssembly
+
+                if OperatingSystem.IsWindows() then
+                    recordHandleBaselineForAssembly args.LoadedAssembly
+                elif OperatingSystem.IsLinux() then
+                    recordPosixHandleForAssembly args.LoadedAssembly))
+
     if OperatingSystem.IsWindows() then
         lock baselineSync (fun () ->
             match listRegularDiskFiles () with
@@ -422,16 +566,7 @@ let initializeBaseline () =
                         hs.Add id |> ignore
 
                 baselineHandlesOpt <- ValueSome hs
-            | ValueNone -> ()
-
-            if not assemblyLoadHooked then
-                assemblyLoadHooked <- true
-                AppDomain.CurrentDomain.AssemblyLoad.Add(fun args -> recordHandleBaselineForAssembly args.LoadedAssembly))
-    elif OperatingSystem.IsLinux() then
-        lock baselineSync (fun () ->
-            if not assemblyLoadHooked then
-                assemblyLoadHooked <- true
-                AppDomain.CurrentDomain.AssemblyLoad.Add(fun args -> recordPosixHandleForAssembly args.LoadedAssembly))
+            | ValueNone -> ())
 
 let recordBuiltinWarmBaseline () =
     if OperatingSystem.IsWindows() then

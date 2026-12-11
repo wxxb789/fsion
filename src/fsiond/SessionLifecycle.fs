@@ -9,6 +9,7 @@ open System.Text
 open System.Threading
 open FSharp.Compiler.Interactive.Shell
 open Fsiond.FsiEvaluator
+open Fsiond.GlobalHooks
 open Fsiond.HandleTracker
 open Fsiond.ProcessStateGate
 open Fsiond.RuntimeGuards
@@ -16,11 +17,12 @@ open Fsiond.RuntimeGuards
 [<NoComparison; NoEquality>]
 type private CleanupWork =
     { Session: FsiEvaluationSession option
-      Handlers: SessionHandlers }
+      Handlers: SessionHandlers
+      Registration: int }
 
 let private prepareCleanupWork (claimed: WarmSession) : CleanupWork =
-    let session, handlers = claimed.DetachForCleanup()
-    { Session = session; Handlers = handlers }
+    let session, handlers, registration = claimed.DetachForCleanup()
+    { Session = session; Handlers = handlers; Registration = registration }
 
 type SessionCleaner
     (
@@ -64,8 +66,20 @@ type SessionCleaner
 
             match work.Session with
             | Some session ->
+                let collectibleAssemblies =
+                    try
+                        session.DynamicAssemblies |> Array.filter (fun assembly -> assembly.IsCollectible)
+                    with _ ->
+                        [||]
+
                 detachSession session
-                lock releasedGate (fun () -> releasedSessions.Enqueue(WeakReference(session)))
+                retireSessionHandlers work.Registration work.Handlers
+
+                lock releasedGate (fun () ->
+                    releasedSessions.Enqueue(WeakReference(session))
+
+                    for assembly in collectibleAssemblies do
+                        releasedSessions.Enqueue(WeakReference(assembly)))
 
                 try
                     (session :> IDisposable).Dispose()
@@ -73,9 +87,7 @@ type SessionCleaner
                     ()
 
                 restoreGlobalState daemonBaselineGlobalState
-            | None -> ()
-
-            removeSessionHandlers work.Handlers
+            | None -> retireSessionHandlers work.Registration work.Handlers
 
         drained
 
@@ -213,6 +225,7 @@ type SessionCleaner
 type NamedSessionEntry() =
     let gate = new SemaphoreSlim(1, 1)
     member val Session: WarmSession option = None with get, set
+    member val SavedHandlers: HookSnapshot option = None with get, set
     member val LastUsedMs = Environment.TickCount64 with get, set
     member val Evicted = false with get, set
     member _.Gate = gate
@@ -224,32 +237,49 @@ type NamedSessionStore
         sessionTtlMinutes: float,
         cleaner: SessionCleaner,
         daemonBaselineGlobalState: GlobalStateSnapshot,
-        onEvicted: unit -> unit
+        onEvicted: unit -> unit,
+        logError: string -> unit
     ) =
     let sessionTtlMs = int64 (max 0.0 sessionTtlMinutes * 60000.0)
     let namedGate = obj ()
     let namedSessions = Dictionary<string, NamedSessionEntry>()
 
+    let endpointHash =
+        let identity = Fsion.Ipc.endpointDisplay { Name = endpointName }
+
+        (if Fsion.Ipc.isWindows then identity.ToLowerInvariant() else identity)
+        |> Encoding.UTF8.GetBytes
+        |> SHA256.HashData
+        |> Convert.ToHexString
+        |> fun value -> value.Substring(0, 16).ToLowerInvariant()
+
     let tombstoneDirectory =
-        let endpointIdentity = Fsion.Ipc.endpointDisplay { Name = endpointName }
+        Path.Combine(Fsion.Ipc.runtimeStateDirectory (), endpointHash)
 
-        let endpointHash =
-            SHA256.HashData(Encoding.UTF8.GetBytes endpointIdentity)
-            |> Convert.ToHexString
-            |> fun s -> s.Substring(0, 16).ToLowerInvariant()
+    let reportTombstoneError (context: string) (ex: exn) =
+        logError ("named-session tombstone " + context + ": " + ex.Message)
 
-        let root =
-            Path.Combine(
-                Path.GetTempPath(),
-                "fsion-sessions-" + Fsion.Ipc.sanitizeName Environment.UserName + "-" + endpointHash
-            )
+    let ensureTombstoneDirectory () =
+        try
+            Directory.CreateDirectory tombstoneDirectory |> ignore
+        with ex ->
+            reportTombstoneError "directory create failed" ex
+
+    do
+        let threshold = max sessionTtlMs 86400000L
 
         try
-            Directory.CreateDirectory root |> ignore
-        with _ ->
-            ()
+            if Directory.Exists tombstoneDirectory then
+                let now = DateTime.UtcNow
 
-        root
+                for file in Directory.EnumerateFiles(tombstoneDirectory, "*.gen") do
+                    try
+                        if (now - File.GetLastWriteTimeUtc file).TotalMilliseconds > float threshold then
+                            File.Delete file
+                    with ex ->
+                        reportTombstoneError ("stale prune failed for " + file) ex
+        with ex ->
+            reportTombstoneError "startup prune failed" ex
 
     let tombstonePath (sessionId: string) =
         let hash =
@@ -263,7 +293,8 @@ type NamedSessionStore
         try
             let p = tombstonePath sessionId
             if File.Exists p then Some(File.ReadAllText(p).Trim()) else None
-        with _ ->
+        with ex ->
+            reportTombstoneError ("read failed for session " + sessionId) ex
             None
 
     let deleteTombstoneIfCurrentGen (sessionId: string) =
@@ -271,8 +302,8 @@ type NamedSessionStore
             let p = tombstonePath sessionId
             if File.Exists p && File.ReadAllText(p).Trim() = generationId then
                 File.Delete p
-        with _ ->
-            ()
+        with ex ->
+            reportTombstoneError ("delete failed for session " + sessionId) ex
 
     let getOrCreate (sessionId: string) =
         lock namedGate (fun () ->
@@ -317,16 +348,31 @@ type NamedSessionStore
 
     member _.WriteTombstone(sessionId: string) =
         try
+            ensureTombstoneDirectory ()
             File.WriteAllText(tombstonePath sessionId, generationId)
-        with _ ->
-            ()
+        with ex ->
+            reportTombstoneError ("write failed for session " + sessionId) ex
 
     member _.DeleteTombstone(sessionId: string) =
         try
             let p = tombstonePath sessionId
             if File.Exists p then File.Delete p
-        with _ ->
-            ()
+        with ex ->
+            reportTombstoneError ("delete failed for session " + sessionId) ex
+
+    member _.ClearEndpointTombstones() =
+        try
+            if Directory.Exists tombstoneDirectory then
+                for file in Directory.EnumerateFiles(tombstoneDirectory, "*.gen") do
+                    try
+                        File.Delete file
+                    with ex ->
+                        reportTombstoneError ("shutdown delete failed for " + file) ex
+
+                if Directory.EnumerateFileSystemEntries tombstoneDirectory |> Seq.isEmpty then
+                    Directory.Delete tombstoneDirectory
+        with ex ->
+            reportTombstoneError "shutdown cleanup failed" ex
 
     member this.Acquire(sessionId: string, remainingGateMs: unit -> int, disconnectToken: CancellationToken) : NamedSessionEntry option =
         let entry = getOrCreate sessionId
@@ -344,10 +390,17 @@ type NamedSessionStore
         | None -> None
         | Some entry ->
             match entry.Session with
-            | Some warm -> cleaner.Release warm
+            | Some warm ->
+                try
+                    removeOwnedHandlers warm |> ignore
+                with _ ->
+                    ()
+
+                cleaner.Release warm
             | None -> ()
 
             entry.Session <- None
+            entry.SavedHandlers <- None
             Some entry
 
     member _.SweepExpired() =
@@ -375,10 +428,17 @@ type NamedSessionStore
                                 | _ -> ())
 
                             match entry.Session with
-                            | Some warm -> cleaner.EnqueueAndDrainIfCapped warm
+                            | Some warm ->
+                                try
+                                    removeOwnedHandlers warm |> ignore
+                                with _ ->
+                                    ()
+
+                                cleaner.EnqueueAndDrainIfCapped warm
                             | None -> ()
 
                             entry.Session <- None
+                            entry.SavedHandlers <- None
                     finally
                         entry.Gate.Release() |> ignore
 

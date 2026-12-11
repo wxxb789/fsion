@@ -347,17 +347,9 @@ fn appendUtf16AsStr(req: *Buf, src: []const u16, scratch: []u8) void {
         req.varU32(@intCast(got));
         req.bytes(scratch[0..@intCast(got)]);
     } else {
-        req.ensure(ulen + 5);
-        const varint_start = req.len;
-        req.varU32(ulen);
-        const payload_start = req.len;
-        const got = WideCharToMultiByte(CP_UTF8, 0, src.ptr, @intCast(src.len), req.data.ptr + payload_start, need, null, null);
-        if (got <= 0) {
-            req.len = varint_start;
-            req.varU32(0);
-        } else {
-            req.len = payload_start + @as(usize, @intCast(got));
-        }
+        const encoded = utf16ToUtf8(src);
+        defer common.osFree(encoded);
+        req.str(encoded);
     }
 }
 
@@ -375,7 +367,7 @@ pub fn writeEnv(req: *Buf) void {
         const entry_len = wlen(block + p);
         var eq: usize = 0;
         while (eq < entry_len and block[p + eq] != '=') eq += 1;
-        if (eq > 0 and eq < entry_len) count += 1;
+        if (eq > 0) count += 1;
         p += entry_len + 1;
     }
 
@@ -385,9 +377,13 @@ pub fn writeEnv(req: *Buf) void {
         const entry_len = wlen(block + p);
         var eq: usize = 0;
         while (eq < entry_len and block[p + eq] != '=') eq += 1;
-        if (eq > 0 and eq < entry_len) {
+        if (eq > 0) {
             appendUtf16AsStr(req, block[p .. p + eq], &scratch);
-            appendUtf16AsStr(req, block[p + eq + 1 .. p + entry_len], &scratch);
+            if (eq < entry_len) {
+                appendUtf16AsStr(req, block[p + eq + 1 .. p + entry_len], &scratch);
+            } else {
+                appendUtf16AsStr(req, &.{}, &scratch);
+            }
         }
         p += entry_len + 1;
     }
@@ -400,6 +396,19 @@ pub fn isDriveRelativePath(s: []const u8) bool {
     if (!is_alpha or s[1] != ':') return false;
     if (s.len == 2) return true;
     return s[2] != '\\' and s[2] != '/';
+}
+
+pub fn isAbsolutePath(s: []const u8) bool {
+    if (s.len >= 2) {
+        const c0 = s[0];
+        if ((c0 == '\\' or c0 == '/') and s[1] == c0) return true;
+    }
+    if (s.len >= 3) {
+        const c0 = s[0];
+        const is_alpha = (c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z');
+        if (is_alpha and s[1] == ':' and (s[2] == '\\' or s[2] == '/')) return true;
+    }
+    return false;
 }
 
 pub fn parseArgs() [][]const u8 {

@@ -42,7 +42,8 @@ type SessionCleaner
     let mutable pendingUnloadPhase1 = 0
     let mutable pendingUnloadPhase2 = 0
     let mutable lastTrimmedExitTick = -1L
-    let trimIdleMs = if trimIdleMinutes > 0.0 then int64 (trimIdleMinutes * 60000.0) else 0L
+    let trimIdleMs =
+        if trimIdleMinutes > 0.0 then ttlMilliseconds trimIdleMinutes else 0L
 
     let drainReleasedSessions () =
         lock releasedGate (fun () ->

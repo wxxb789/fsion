@@ -1,6 +1,7 @@
 module Fsion.Tests.SeamCTests
 
 open System
+open System.Collections.Generic
 open System.Diagnostics
 open System.IO
 open System.Text
@@ -12,6 +13,7 @@ open Fsion
 open Fsion.Ipc
 open Fsion.Protocol
 open Fsion.Tests.TestInfra
+open Fsiond.Server
 
 let private nl = Environment.NewLine
 
@@ -24,6 +26,59 @@ let private requestPayload (build: BinaryWriter -> unit) : byte[] =
 
 let private responsePayload (build: BinaryWriter -> unit) : byte[] =
     requestPayload build
+
+let private writeRawFrame (stream: Stream) (payload: byte[]) =
+    let header = BitConverter.GetBytes(int32 payload.Length)
+    stream.Write(header, 0, 4)
+    stream.Write(payload, 0, payload.Length)
+    stream.Flush()
+
+let private readPullStream (chunks: (byte[] * bool) list) : byte[] =
+    let queue = Queue<byte[] * bool>(chunks)
+    use connection = new MemoryStream()
+
+    let readChunk () =
+        if queue.Count = 0 then None else Some(queue.Dequeue())
+
+    use stream = new PullStdinStream(connection, obj (), readChunk)
+    let buffer = Array.zeroCreate<byte> 64
+    let collected = List<byte>()
+    let mutable read = stream.Read(buffer, 0, buffer.Length)
+
+    while read > 0 do
+        for index in 0 .. read - 1 do
+            collected.Add buffer.[index]
+
+        read <- stream.Read(buffer, 0, buffer.Length)
+
+    collected.ToArray()
+
+let private assertBytes (expected: byte[]) (actual: byte[]) =
+    Assert.Equal(Convert.ToHexString expected, Convert.ToHexString actual)
+
+let private withSingleFrameServer (endpoint: Endpoint) (payload: byte[]) (body: unit -> unit) =
+    use listener = createListener endpoint
+
+    let server =
+        Task.Run(fun () ->
+            try
+                use stream = listener.Accept().GetAwaiter().GetResult()
+
+                match tryReceiveFrame stream with
+                | Some _ -> writeRawFrame stream payload
+                | None -> ()
+            with _ ->
+                ())
+
+    try
+        body ()
+    finally
+        try
+            listener.Stop()
+        with _ ->
+            ()
+
+        server.Wait 3000 |> ignore
 
 let private assertFailsWith (expected: string) (action: unit -> unit) =
     let error =
@@ -248,6 +303,93 @@ let ``response parsing rejects invalid booleans, negative diagnostic counts, and
     assertFailsWith "unexpected trailing bytes" (fun () -> parseResponse trailingPong |> ignore)
 
 [<Fact>]
+let ``Ping rejects half-present optional trailing fields`` () =
+    let legacy =
+        requestPayload (fun writer ->
+            writer.Write ProtocolVersion
+            writer.Write 4uy
+            writer.Write 0uy
+            writer.Write 0uy)
+
+    match parseRequest legacy with
+    | Ping (None, false, "", environment) -> Assert.Empty environment
+    | other -> failwithf "unexpected legacy Ping %A" other
+
+    let withCwdOnly =
+        requestPayload (fun writer ->
+            writer.Write ProtocolVersion
+            writer.Write 4uy
+            writer.Write 0uy
+            writer.Write 0uy
+            writer.Write "cwd")
+
+    Assert.Throws<EndOfStreamException>(fun () -> parseRequest withCwdOnly |> ignore) |> ignore
+
+    let withEmptyEnvironment =
+        requestPayload (fun writer ->
+            writer.Write ProtocolVersion
+            writer.Write 4uy
+            writer.Write 0uy
+            writer.Write 0uy
+            writer.Write "cwd"
+            writer.Write 0)
+
+    match parseRequest withEmptyEnvironment with
+    | Ping (None, false, "cwd", environment) -> Assert.Empty environment
+    | other -> failwithf "unexpected Ping %A" other
+
+    let withHalfPair =
+        requestPayload (fun writer ->
+            writer.Write ProtocolVersion
+            writer.Write 4uy
+            writer.Write 0uy
+            writer.Write 0uy
+            writer.Write "cwd"
+            writer.Write 1
+            writer.Write "KEY")
+
+    Assert.Throws<EndOfStreamException>(fun () -> parseRequest withHalfPair |> ignore) |> ignore
+
+    let legacyWithTrailingByte =
+        requestPayload (fun writer ->
+            writer.Write ProtocolVersion
+            writer.Write 4uy
+            writer.Write 0uy
+            writer.Write 0uy
+            writer.Write "cwd"
+            writer.Write 0
+            writer.Write 0uy)
+
+    assertFailsWith "unexpected trailing bytes" (fun () -> parseRequest legacyWithTrailingByte |> ignore)
+
+[<Fact>]
+let ``PullStdinStream strips one UTF-8 BOM across arbitrary chunk splits`` () =
+    let payload = Encoding.UTF8.GetBytes "hello\n"
+    let bom = [| 0xEFuy; 0xBBuy; 0xBFuy |]
+    let empty = Array.empty<byte>
+
+    assertBytes payload (readPullStream [ Array.append bom payload, false; empty, true ])
+
+    assertBytes
+        payload
+        (readPullStream [ [| 0xEFuy |], false; Array.append [| 0xBBuy; 0xBFuy |] payload, false; empty, true ])
+
+    assertBytes
+        payload
+        (readPullStream [ [| 0xEFuy; 0xBBuy |], false; Array.append [| 0xBFuy |] payload, false; empty, true ])
+
+    assertBytes payload (readPullStream [ bom, false; payload, false; empty, true ])
+
+    let interiorBom = Array.append bom (Array.append bom payload)
+    assertBytes (Array.append bom payload) (readPullStream [ interiorBom, false; empty, true ])
+
+    let nonBom = Array.append [| 0xEFuy; 0xBBuy; 0x00uy |] payload
+    assertBytes nonBom (readPullStream [ nonBom, false; empty, true ])
+
+    assertBytes [| 0xEFuy |] (readPullStream [ [| 0xEFuy |], true ])
+    assertBytes [| 0xEFuy; 0xBBuy |] (readPullStream [ [| 0xEFuy; 0xBBuy |], true ])
+
+[<Fact>]
 let ``invalid TTL flags fail before starting a daemon and excessive values clamp across the wire`` () =
     withContext "ttl-config" (fun context _ ->
         let invalidVectors =
@@ -348,6 +490,93 @@ let ``batch item prelude overrides CLI --no-prelude and invalid cwd breaks only 
         Assert.Equal("ALIVE" + nl, after.RootElement.GetProperty("stdout").GetString()))
 
 [<Fact>]
+let ``batch noPrelude true and false select the right scope over CLI and env preludes`` () =
+    withContext "batch-no-prelude" (fun context directory ->
+        writeFile directory "scope_prelude.fsx" "let scopeValue = 41\n"
+        let preludePath = Path.Combine(directory, "scope_prelude.fsx")
+        let environment = [ "FSION_PRELUDE", preludePath ]
+        let lines =
+            [ JsonSerializer.Serialize {| id = "bare"; noPrelude = true; code = "printfn \"%d\" scopeValue" |}
+              JsonSerializer.Serialize {| id = "auto"; noPrelude = false; code = "printfn \"%d\" scopeValue" |} ]
+
+        let runBatch (arguments: string list) =
+            let batch =
+                context.Run(
+                    arguments @ [ "batch" ],
+                    stdin = String.Join("\n", lines) + "\n",
+                    timeoutMs = 180000,
+                    extraEnv = environment
+                )
+
+            Assert.True(batch.ExitCode = 0, batch.Stderr)
+            batch.Stdout.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+
+        let assertScopes (outLines: string[]) =
+            Assert.Equal(2, outLines.Length)
+
+            use bare = JsonDocument.Parse(outLines.[0])
+            Assert.Equal("bare", bare.RootElement.GetProperty("id").GetString())
+            Assert.NotEqual(0, bare.RootElement.GetProperty("exitCode").GetInt32())
+            Assert.Equal("FS0039", bare.RootElement.GetProperty("diagnostics").[0].GetProperty("code").GetString())
+
+            use auto = JsonDocument.Parse(outLines.[1])
+            Assert.Equal("auto", auto.RootElement.GetProperty("id").GetString())
+            Assert.Equal(0, auto.RootElement.GetProperty("exitCode").GetInt32())
+            Assert.Equal("41" + nl, auto.RootElement.GetProperty("stdout").GetString())
+
+        assertScopes (runBatch [])
+        assertScopes (runBatch [ "--no-prelude" ]))
+
+[<Fact>]
+let ``batch item noPrelude false keeps default config prelude discovery under CLI --no-prelude`` () =
+    withContext "batch-default-prelude" (fun context directory ->
+        writeFile directory ".fsion-config/prelude.fsx" "let configValue = 7\n"
+        let line =
+            JsonSerializer.Serialize
+                {| id = "auto"
+                   noPrelude = false
+                   code = "printfn \"%d\" configValue" |}
+
+        let batch = context.Run([ "--no-prelude"; "batch" ], stdin = line + "\n", timeoutMs = 180000)
+        Assert.True(batch.ExitCode = 0, batch.Stderr)
+        let outLines = batch.Stdout.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+        Assert.Equal(1, outLines.Length)
+
+        use result = JsonDocument.Parse(outLines.[0])
+        Assert.Equal(0, result.RootElement.GetProperty("exitCode").GetInt32())
+        Assert.Equal("7" + nl, result.RootElement.GetProperty("stdout").GetString()))
+
+[<Fact>]
+let ``batch item prelude resolves relative to the item working directory`` () =
+    withContext "batch-relative-prelude" (fun context directory ->
+        writeFile directory "subdir/prelude.fsx" "let relativeValue = 5\n"
+        let line =
+            JsonSerializer.Serialize
+                {| id = "relative"
+                   cwd = "subdir"
+                   prelude = "prelude.fsx"
+                   code = "printfn \"%d\" relativeValue" |}
+
+        let batch = context.Run([ "batch" ], stdin = line + "\n", timeoutMs = 180000)
+        Assert.True(batch.ExitCode = 0, batch.Stderr)
+        let outLines = batch.Stdout.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+        Assert.Equal(1, outLines.Length)
+
+        use result = JsonDocument.Parse(outLines.[0])
+        Assert.Equal(0, result.RootElement.GetProperty("exitCode").GetInt32())
+        Assert.Equal("5" + nl, result.RootElement.GetProperty("stdout").GetString()))
+
+[<Fact>]
+let ``empty environment values survive client serialization`` () =
+    withContext "env-empty" (fun context _ ->
+        let code =
+            "printfn \"EMPTY=%b\" (System.Environment.GetEnvironmentVariable(\"FSION_EMPTY_PROBE\") = \"\")"
+
+        let result = context.Run([ "-e"; code ], timeoutMs = 60000, extraEnv = [ "FSION_EMPTY_PROBE", "" ])
+        Assert.True(result.ExitCode = 0, result.Stderr)
+        Assert.Equal("EMPTY=true" + nl, result.Stdout))
+
+[<Fact>]
 let ``daemon rejects a missing working directory before claiming a session`` () =
     withContext "cwd-gate" (fun context directory ->
         let warm = context.Run([ "warmup" ], timeoutMs = 180000)
@@ -385,6 +614,70 @@ let ``daemon rejects a missing working directory before claiming a session`` () 
         let healthy = context.Run([ "-e"; "printfn \"ok\"" ], timeoutMs = 60000)
         Assert.True(healthy.ExitCode = 0, healthy.Stderr)
         Assert.Equal("ok" + nl, healthy.Stdout))
+
+[<Fact>]
+let ``client rejects a truncated StdinReadRequest response`` () =
+    withContext "proto-truncated-17" (fun _ directory ->
+        let endpoint = { Name = "fsion-proto17-" + Guid.NewGuid().ToString("N") }
+
+        let payload =
+            requestPayload (fun writer ->
+                writer.Write ProtocolVersion
+                writer.Write 17uy)
+
+        withSingleFrameServer endpoint payload (fun () ->
+            let result =
+                runProcess fsionBinary [ "-e"; "printfn \"x\"" ] directory [ "FSION_PIPE", endpoint.Name ] None 30000
+
+            Assert.Equal(1, result.ExitCode)
+            Assert.Contains("closed the connection without a response", result.Stderr)))
+
+[<Fact>]
+let ``client rejects an Executed response with invalid UTF-8`` () =
+    withContext "proto-invalid-utf8" (fun _ directory ->
+        let endpoint = { Name = "fsion-proto-utf8-" + Guid.NewGuid().ToString("N") }
+
+        let payload =
+            requestPayload (fun writer ->
+                writer.Write ProtocolVersion
+                writer.Write 11uy
+                writer.Write 0
+                writer.Write 1uy
+                writer.Write 0xFFuy
+                writer.Write 0uy
+                writer.Write 0uy
+                writer.Write 0)
+
+        withSingleFrameServer endpoint payload (fun () ->
+            let result =
+                runProcess fsionBinary [ "-e"; "printfn \"x\"" ] directory [ "FSION_PIPE", endpoint.Name ] None 30000
+
+            Assert.Equal(1, result.ExitCode)
+            Assert.Contains("closed the connection without a response", result.Stderr)))
+
+[<Fact>]
+let ``client rejects a Status response with trailing bytes`` () =
+    withContext "proto-status-trailing" (fun _ directory ->
+        let endpoint = { Name = "fsion-proto-status-" + Guid.NewGuid().ToString("N") }
+
+        let payload =
+            requestPayload (fun writer ->
+                writer.Write ProtocolVersion
+                writer.Write 12uy
+                writer.Write 42
+                writer.Write "endpoint"
+                writer.Write 1L
+                writer.Write 2L
+                writer.Write 3
+                writer.Write 0uy
+                writer.Write 0uy)
+
+        withSingleFrameServer endpoint payload (fun () ->
+            let result =
+                runProcess fsionBinary [ "daemon"; "status" ] directory [ "FSION_PIPE", endpoint.Name ] None 30000
+
+            Assert.Equal(0, result.ExitCode)
+            Assert.Contains("fsiond not running", result.Stdout)))
 
 [<Fact>]
 let ``piped stdin strips one UTF-8 BOM in file and eval modes`` () =
@@ -497,6 +790,37 @@ let ``posix relative path normalization keeps segments past the old 256-componen
                 JsonSerializer.Serialize
                     {| id = "deep"
                        cwd = relative
+                       code = "System.Console.Write(System.IO.Directory.GetCurrentDirectory())" |}
+
+            let batch = context.Run([ "batch" ], stdin = line + "\n", timeoutMs = 180000)
+            Assert.True(batch.ExitCode = 0, batch.Stderr)
+            let outLines = batch.Stdout.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+            Assert.Equal(1, outLines.Length)
+
+            use result = JsonDocument.Parse(outLines.[0])
+            Assert.Equal(0, result.RootElement.GetProperty("exitCode").GetInt32())
+
+            let actual = result.RootElement.GetProperty("stdout").GetString().TrimEnd('/')
+            Assert.Equal(deep.TrimEnd('/'), actual))
+
+[<Fact>]
+let ``posix input paths longer than 4096 bytes normalize to the real working directory`` () =
+    if not isWindows then
+        withContext "long-input-path" (fun context directory ->
+            let relative = String.Join("/", Array.init 300 (fun index -> "d" + string index))
+            let deep = Path.Combine(directory, relative)
+            Directory.CreateDirectory deep |> ignore
+
+            let paddedCwd = String.replicate 1500 "./" + relative
+            Assert.True(paddedCwd.Length > 4096)
+
+            let warm = context.Run([ "warmup" ], timeoutMs = 180000)
+            Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+            let line =
+                JsonSerializer.Serialize
+                    {| id = "long-input"
+                       cwd = paddedCwd
                        code = "System.Console.Write(System.IO.Directory.GetCurrentDirectory())" |}
 
             let batch = context.Run([ "batch" ], stdin = line + "\n", timeoutMs = 180000)

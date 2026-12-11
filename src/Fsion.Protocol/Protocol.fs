@@ -398,8 +398,9 @@ let parseRequestWithVersion (payload: byte[]) : int * Request =
             let noPrelude = readStrictBoolean reader
             let hasPrelude = readStrictBoolean reader
             let preludePath = if hasPrelude then Some(reader.ReadString()) else None
-            let workingDirectory = if stream.Position < stream.Length then reader.ReadString() else ""
-            let envCount = if stream.Position < stream.Length then readCount reader "environment" else 0
+            let hasWorkingDirectory = stream.Position < stream.Length
+            let workingDirectory = if hasWorkingDirectory then reader.ReadString() else ""
+            let envCount = if hasWorkingDirectory then readCount reader "environment" else 0
             let environment = Array.init envCount (fun _ -> reader.ReadString(), reader.ReadString())
             ensureConsumed stream
             version, Ping(preludePath, noPrelude, workingDirectory, environment)

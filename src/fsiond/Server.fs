@@ -34,7 +34,7 @@ type [<NoEquality; NoComparison>] private Hooks =
 
 // Pull-on-read Stream backed by IPC StdinReadRequest / StdinChunk frames.
 // Reads zero bytes from the connection until a script actually calls Console.In / stdin.
-type private PullStdinStream
+type internal PullStdinStream
     (
         connection: Stream,
         sendGate: obj,
@@ -42,11 +42,32 @@ type private PullStdinStream
     ) =
     inherit Stream()
 
+    let bomPrefix = [| 0xEFuy; 0xBBuy; 0xBFuy |]
     let mutable eof = false
-    let mutable firstChunk = true
+    let mutable bomChecked = false
+    let mutable prefixCount = 0
+    let mutable prefixOffset = 0
     let mutable endAfterPending = false
     let mutable pending: byte[] = Array.empty
     let mutable pendingOffset = 0
+
+    let pullChunk () =
+        try
+            lock sendGate (fun () -> sendResponse connection (StdinReadRequest (64 * 1024)))
+        with _ ->
+            eof <- true
+
+        if not eof then
+            match readChunk () with
+            | None -> eof <- true
+            | Some (data, isEof) ->
+                if data.Length = 0 then
+                    eof <- true
+                else
+                    pending <- data
+                    pendingOffset <- 0
+                    endAfterPending <- isEof
+
     override _.CanRead = true
     override _.CanSeek = false
     override _.CanWrite = false
@@ -65,42 +86,52 @@ type private PullStdinStream
         else
             let mutable written = 0
 
-            while written = 0 && not eof do
-                if pendingOffset >= pending.Length then
-                    if endAfterPending then
-                        eof <- true
-                    else
-                        let requested = min (64 * 1024) count
+            while written = 0 && (not eof || prefixOffset < prefixCount) do
+                if not bomChecked then
+                    while not bomChecked && prefixCount < 3 do
+                        if pendingOffset >= pending.Length then
+                            if endAfterPending || eof then
+                                bomChecked <- true
+                            else
+                                pullChunk ()
 
-                        try
-                            lock sendGate (fun () -> sendResponse connection (StdinReadRequest requested))
-                        with _ ->
-                            eof <- true
+                                if eof then
+                                    bomChecked <- true
 
-                        if not eof then
-                            match readChunk () with
-                            | None -> eof <- true
-                            | Some (data, isEof) ->
-                                let mutable start = 0
+                        if not bomChecked && pendingOffset < pending.Length then
+                            let current = pending.[pendingOffset]
 
-                                if firstChunk then
-                                    firstChunk <- false
+                            if current = bomPrefix.[prefixCount] then
+                                prefixCount <- prefixCount + 1
+                                pendingOffset <- pendingOffset + 1
 
-                                    if data.Length >= 3 && data.[0] = 0xEFuy && data.[1] = 0xBBuy && data.[2] = 0xBFuy then
-                                        start <- 3
+                                if prefixCount = 3 then
+                                    bomChecked <- true
+                                    prefixCount <- 0
+                            else
+                                bomChecked <- true
 
-                                if data.Length = 0 then
-                                    eof <- true
-                                else
-                                    pending <- data
-                                    pendingOffset <- start
-                                    endAfterPending <- isEof
+                if written = 0 && prefixOffset < prefixCount then
+                    let toCopy = min count (prefixCount - prefixOffset)
+                    Buffer.BlockCopy(bomPrefix, prefixOffset, buffer, offset, toCopy)
+                    prefixOffset <- prefixOffset + toCopy
+                    written <- toCopy
 
-                if pendingOffset < pending.Length then
+                    if prefixOffset >= prefixCount then
+                        prefixCount <- 0
+                        prefixOffset <- 0
+
+                if written = 0 && bomChecked && pendingOffset < pending.Length then
                     let toCopy = min count (pending.Length - pendingOffset)
                     Buffer.BlockCopy(pending, pendingOffset, buffer, offset, toCopy)
                     pendingOffset <- pendingOffset + toCopy
                     written <- toCopy
+
+                if written = 0 then
+                    if (endAfterPending || eof) && pendingOffset >= pending.Length then
+                        eof <- true
+                    elif pendingOffset >= pending.Length then
+                        pullChunk ()
 
             written
 

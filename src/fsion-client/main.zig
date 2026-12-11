@@ -54,8 +54,25 @@ fn dirExists(path: []const u8) bool {
     return if (is_windows) win.dirExists(path) else posix.dirExists(path);
 }
 
+fn isAbsolutePath(path: []const u8) bool {
+    return if (is_windows) win.isAbsolutePath(path) else posix.isAbsolutePath(path);
+}
+
 fn getFullPath(path: []const u8) ?[]u8 {
     return if (is_windows) win.getFullPath(path) else posix.getFullPath(path);
+}
+
+fn resolvePathFrom(base_dir: []const u8, raw: []const u8) ?[]u8 {
+    if (base_dir.len == 0 or isAbsolutePath(raw) or (is_windows and win.isDriveRelativePath(raw))) {
+        return getFullPath(raw);
+    }
+    var joined = Buf{};
+    defer joined.deinit();
+    joined.bytes(base_dir);
+    const last = base_dir[base_dir.len - 1];
+    if (last != '/' and last != '\\') joined.u8Val(if (is_windows) '\\' else '/');
+    joined.bytes(raw);
+    return getFullPath(joined.slice());
 }
 
 fn resolveIdleTtl(env_block: EnvSlice, options: cli.Options) f64 {
@@ -96,8 +113,8 @@ const PreludeResolve = union(enum) {
     err: []const u8,
 };
 
-fn resolveExplicitPrelude(env_block: EnvSlice, options: cli.Options) PreludeResolve {
-    if (options.no_prelude) return .{ .ok = null };
+fn resolvePreludeSelection(env_block: EnvSlice, options: cli.Options, honor_no_prelude: bool) PreludeResolve {
+    if (honor_no_prelude and options.no_prelude) return .{ .ok = null };
     const explicit: ?[]const u8 = options.prelude_path orelse blk: {
         if (getEnvVal(env_block, "FSION_PRELUDE")) |v| break :blk v;
         break :blk null;
@@ -142,6 +159,10 @@ fn resolveExplicitPrelude(env_block: EnvSlice, options: cli.Options) PreludeReso
         }
     }
     return .{ .ok = null };
+}
+
+fn resolveExplicitPrelude(env_block: EnvSlice, options: cli.Options) PreludeResolve {
+    return resolvePreludeSelection(env_block, options, true);
 }
 fn resolveEndpoint(env_block: EnvSlice, options: cli.Options, out_buf: []u8) ![]const u8 {
     if (options.pipe_name) |p| {
@@ -594,6 +615,11 @@ fn runBatch(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]con
     var reader = StdinLineReader{};
     defer reader.deinit();
 
+    var reenabled_resolved = false;
+    var reenabled_prelude: ?[]const u8 = null;
+    var reenabled_error: ?[]const u8 = null;
+    defer if (reenabled_prelude) |p| common.osFree(@constCast(p));
+
     var first_line = true;
     while (reader.nextLine()) |raw_line| {
         var line = raw_line;
@@ -624,48 +650,6 @@ fn runBatch(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]con
             continue;
         }
 
-        const item_has_prelude = item.prelude != null;
-        const item_no_prelude = item.no_prelude orelse false;
-        if (item_no_prelude and item_has_prelude) {
-            const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
-            emitBatchError(item.id, elapsed_ms, "noPrelude cannot be combined with prelude");
-            continue;
-        }
-        const eff_no_prelude: bool = if (item_has_prelude)
-            false
-        else if (item.no_prelude) |no_prelude|
-            !no_prelude
-        else
-            base_options.no_prelude;
-
-        var owned_prelude: ?[]u8 = null;
-        defer if (owned_prelude) |p| common.osFree(p);
-        const eff_prelude: ?[]const u8 = if (eff_no_prelude)
-            null
-        else if (item.prelude) |raw_p| blk: {
-            const full = getFullPath(raw_p) orelse {
-                var em = Buf{};
-                defer em.deinit();
-                em.bytes("prelude file not found: ");
-                em.bytes(raw_p);
-                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
-                emitBatchError(item.id, elapsed_ms, em.slice());
-                continue;
-            };
-            if (!fileExists(full)) {
-                common.osFree(full);
-                var em = Buf{};
-                defer em.deinit();
-                em.bytes("prelude file not found: ");
-                em.bytes(raw_p);
-                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
-                emitBatchError(item.id, elapsed_ms, em.slice());
-                continue;
-            }
-            owned_prelude = full;
-            break :blk full;
-        } else base_prelude;
-
         const eff_timeout: ?i32 = item.timeout_ms orelse base_options.timeout_ms;
         var owned_cwd: ?[]u8 = null;
         defer if (owned_cwd) |c| common.osFree(c);
@@ -688,6 +672,63 @@ fn runBatch(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]con
             owned_cwd = abs_cwd;
             break :blk abs_cwd;
         } else default_cwd;
+
+        const item_has_prelude = item.prelude != null;
+        const item_no_prelude = item.no_prelude orelse false;
+        if (item_no_prelude and item_has_prelude) {
+            const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+            emitBatchError(item.id, elapsed_ms, "noPrelude cannot be combined with prelude");
+            continue;
+        }
+        const eff_no_prelude: bool = if (item_has_prelude)
+            false
+        else if (item.no_prelude) |no_prelude|
+            no_prelude
+        else
+            base_options.no_prelude;
+
+        var owned_prelude: ?[]u8 = null;
+        defer if (owned_prelude) |p| common.osFree(p);
+        const eff_prelude: ?[]const u8 = if (eff_no_prelude)
+            null
+        else if (item.prelude) |raw_p| blk: {
+            const full = resolvePathFrom(eff_cwd, raw_p) orelse {
+                var em = Buf{};
+                defer em.deinit();
+                em.bytes("prelude file not found: ");
+                em.bytes(raw_p);
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                emitBatchError(item.id, elapsed_ms, em.slice());
+                continue;
+            };
+            if (!fileExists(full)) {
+                common.osFree(full);
+                var em = Buf{};
+                defer em.deinit();
+                em.bytes("prelude file not found: ");
+                em.bytes(raw_p);
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                emitBatchError(item.id, elapsed_ms, em.slice());
+                continue;
+            }
+            owned_prelude = full;
+            break :blk full;
+        } else if (base_prelude) |configured| configured
+        else if (base_options.no_prelude) blk: {
+            if (!reenabled_resolved) {
+                reenabled_resolved = true;
+                switch (resolvePreludeSelection(env_block, base_options, false)) {
+                    .ok => |resolved| reenabled_prelude = resolved,
+                    .err => |message| reenabled_error = message,
+                }
+            }
+            if (reenabled_error) |message| {
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                emitBatchError(item.id, elapsed_ms, message);
+                continue;
+            }
+            break :blk reenabled_prelude;
+        } else null;
         const mode: []const u8 = if (item.code != null) "eval" else "file";
         const source: []const u8 = item.code orelse item.file.?;
         const first_arg: []const u8 = if (item.code != null) "eval.fsx" else item.file.?;

@@ -203,13 +203,31 @@ pub fn writeEnv(env_block: [:null]const ?[*:0]const u8, req: *Buf) void {
     }
 }
 
+const PathBuffer = struct {
+    ptr: [*]u8,
+    heap: ?[]u8,
+};
+
+fn pathBuffer(path: []const u8, stack: *[4096]u8) ?PathBuffer {
+    if (path.len == 0) return null;
+    const buf: []u8 = if (path.len < stack.len)
+        stack[0..]
+    else
+        common.osAlloc(path.len + 1);
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return .{ .ptr = buf.ptr, .heap = if (path.len < stack.len) null else buf };
+}
+
+pub fn isAbsolutePath(path: []const u8) bool {
+    return path.len > 0 and path[0] == '/';
+}
+
 pub fn fileExists(path: []const u8) bool {
-    if (path.len == 0) return false;
-    var zbuf: [4096]u8 = undefined;
-    if (path.len >= zbuf.len) return false;
-    @memcpy(zbuf[0..path.len], path);
-    zbuf[path.len] = 0;
-    const z: [*:0]const u8 = @ptrCast(&zbuf);
+    var stack: [4096]u8 = undefined;
+    const buf = pathBuffer(path, &stack) orelse return false;
+    defer if (buf.heap) |heap| common.osFree(heap);
+    const z: [*:0]const u8 = @ptrCast(buf.ptr);
     if (is_linux) {
         var stx: std.os.linux.Statx = undefined;
         const rc: isize = @bitCast(std.os.linux.statx(
@@ -229,12 +247,10 @@ pub fn fileExists(path: []const u8) bool {
 }
 
 pub fn dirExists(path: []const u8) bool {
-    if (path.len == 0) return false;
-    var zbuf: [4096]u8 = undefined;
-    if (path.len >= zbuf.len) return false;
-    @memcpy(zbuf[0..path.len], path);
-    zbuf[path.len] = 0;
-    const z: [*:0]const u8 = @ptrCast(&zbuf);
+    var stack: [4096]u8 = undefined;
+    const buf = pathBuffer(path, &stack) orelse return false;
+    defer if (buf.heap) |heap| common.osFree(heap);
+    const z: [*:0]const u8 = @ptrCast(buf.ptr);
     if (is_linux) {
         var stx: std.os.linux.Statx = undefined;
         const rc: isize = @bitCast(std.os.linux.statx(

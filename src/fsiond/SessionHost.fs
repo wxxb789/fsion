@@ -53,6 +53,9 @@ let private errorOutcome (stderr: string) : RunOutcome =
       Diagnostics = [||]
       TimedOut = false }
 
+let private invalidWorkingDirectoryOutcome (ex: InvalidWorkingDirectoryException) : RunOutcome =
+    errorOutcome ("fsion: working directory not found or inaccessible: " + ex.Directory + Environment.NewLine)
+
 let private timeoutOutcome (timeoutMs: int) : RunOutcome =
     { ExitCode = TimeoutExitCode
       StandardOut = ""
@@ -474,8 +477,9 @@ type SessionHost(options: SessionHostOptions) =
 
                             try
                                 runInSession claimed true false ignore (fun active -> removeOwnedHandlers active |> ignore)
-                            with :? OperationCanceledException ->
-                                canceledOutcome ()
+                            with
+                            | :? OperationCanceledException -> canceledOutcome ()
+                            | :? InvalidWorkingDirectoryException as ex -> invalidWorkingDirectoryOutcome ex
                         | Some sessionId ->
                             if namedStore.IsGenerationLostBeforeAcquire(sessionId, request.Reset) then
                                 errorOutcome (namedStore.GenerationLostMessage sessionId)
@@ -537,15 +541,18 @@ type SessionHost(options: SessionHostOptions) =
                                                             with _ ->
                                                                 if entry.SavedHandlers.IsNone then
                                                                     entry.SavedHandlers <- previousSaved)
-                                                with :? OperationCanceledException ->
-                                                    canceledOutcome ()
+                                                with
+                                                | :? OperationCanceledException -> canceledOutcome ()
+                                                | :? InvalidWorkingDirectoryException as ex ->
+                                                    invalidWorkingDirectoryOutcome ex
 
                                             entry.LastUsedMs <- Environment.TickCount64
                                             outcome
                                     finally
                                         entry.Gate.Release() |> ignore
-                with :? OperationCanceledException ->
-                    canceledOutcome ()
+                with
+                | :? OperationCanceledException -> canceledOutcome ()
+                | :? InvalidWorkingDirectoryException as ex -> invalidWorkingDirectoryOutcome ex
 
             match capturedExit with
             | Some (code, marker) -> exitOutcome code marker

@@ -49,6 +49,10 @@ type private GateWaiter(directory: string, environment: (string * string)[], isF
     member _.IsFilePrelude = isFilePrelude
     member val Cancelled = false with get, set
 
+type internal InvalidWorkingDirectoryException(directory: string, inner: exn) =
+    inherit IOException("working directory is not accessible: " + directory, inner)
+    member _.Directory = directory
+
 type ProcessStateGate(endpointName: string) =
     let sync = obj ()
     let daemonDirectory = Directory.GetCurrentDirectory()
@@ -91,7 +95,16 @@ type ProcessStateGate(endpointName: string) =
 
     let applyRunEnvironment (directory: string) (environment: (string * string)[]) =
         if not (String.Equals(Directory.GetCurrentDirectory(), directory, StringComparison.Ordinal)) then
-            Directory.SetCurrentDirectory directory
+            try
+                Directory.SetCurrentDirectory directory
+            with ex ->
+                match ex with
+                | :? IOException
+                | :? UnauthorizedAccessException
+                | :? ArgumentException
+                | :? NotSupportedException ->
+                    raise (InvalidWorkingDirectoryException(directory, ex))
+                | _ -> reraise ()
 
         currentDirectory <- directory
 

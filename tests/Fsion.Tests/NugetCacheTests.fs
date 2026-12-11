@@ -428,3 +428,49 @@ type NugetCacheTests() =
             finally
                 purgeDependencyManagerCache packageId
                 tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
+    member _.``direct #r of a restored NuGet assembly does not retire the daemon`` () =
+        withContext "nuget-direct-reference" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-direct-cache"
+            let packageId = uniquePackageId "fsiondirect"
+            let packagesDirectory = Path.Combine(directory, "packages")
+            let environment = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", packagesDirectory ]
+
+            try
+                let feed = createTinyPackage directory packageId
+                writeNugetConfig directory feed
+
+                let restore =
+                    context.Run(
+                        [ "-e"; "#r \"nuget: " + packageId + ", 1.0.0\"\n()" ],
+                        timeoutMs = 180000,
+                        extraEnv = environment
+                    )
+
+                Assert.True(restore.ExitCode = 0, restore.Stderr)
+
+                let packageAssembly =
+                    Directory.GetFiles(packagesDirectory, "*.dll", SearchOption.AllDirectories)
+                    |> Array.find (fun path ->
+                        path.Contains(packageId, StringComparison.OrdinalIgnoreCase)
+                        && path.Contains("lib", StringComparison.OrdinalIgnoreCase))
+
+                use directContext = new FsionContext(directory)
+
+                let code =
+                    "#r @\"" + packageAssembly + "\"\nSystem.Console.Write(FsionTinyPkgNs.Greeter.Hello())"
+
+                let direct = directContext.Run([ "-e"; code ], timeoutMs = 120000, extraEnv = environment)
+                Assert.True(direct.ExitCode = 0, direct.Stderr)
+                Assert.Equal("tiny-package-ok", direct.Stdout)
+
+                let daemonPid = directContext.DaemonPid()
+                Assert.True(daemonPid.IsSome)
+
+                let after = directContext.Run([ "-e"; "printfn \"after-direct\"" ], timeoutMs = 60000, extraEnv = environment)
+                Assert.True(after.ExitCode = 0, after.Stderr)
+                Assert.Equal(daemonPid, directContext.DaemonPid())
+            finally
+                purgeDependencyManagerCache packageId
+                tryDeleteDirectory cacheDirectory)

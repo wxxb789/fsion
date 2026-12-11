@@ -8,7 +8,7 @@ open System.Threading
 open System.Threading.Tasks
 
 // Process-wide delegate hooks that user code can subscribe to and that a shared reactor must
-// clean up by ownership (declaring assembly), never by timestamp deltas across concurrent turns.
+// clean up by ownership (declaring/target assembly), never by timestamp deltas across concurrent turns.
 [<NoComparison; NoEquality>]
 type HookSnapshot = { Entries: (string * Delegate[])[] }
 
@@ -53,6 +53,12 @@ let private staticField (hookType: Type) (name: string) =
 let private instanceField (hookType: Type) (name: string) =
     hookType.GetField(name, BindingFlags.Instance ||| BindingFlags.NonPublic)
 
+let private staticEvent (hookType: Type) (name: string) =
+    hookType.GetEvent(name, BindingFlags.Static ||| BindingFlags.Public)
+
+let private instanceEvent (hookType: Type) (name: string) =
+    hookType.GetEvent(name, BindingFlags.Instance ||| BindingFlags.Public)
+
 let private appDomain = AppDomain.CurrentDomain
 let private defaultContext = AssemblyLoadContext.Default
 
@@ -70,31 +76,84 @@ let private resolvingField = instanceField typeof<AssemblyLoadContext> "_resolvi
 let private resolvingUnmanagedDllField = instanceField typeof<AssemblyLoadContext> "_resolvingUnmanagedDll"
 let private unloadingField = instanceField typeof<AssemblyLoadContext> "_unloading"
 
+let private processExitEvent = instanceEvent typeof<AppDomain> "ProcessExit"
+let private domainUnloadEvent = instanceEvent typeof<AppDomain> "DomainUnload"
+let private appDomainUnhandledEvent = instanceEvent typeof<AppDomain> "UnhandledException"
+let private appDomainFirstChanceEvent = instanceEvent typeof<AppDomain> "FirstChanceException"
+let private appDomainAssemblyLoadEvent = instanceEvent typeof<AppDomain> "AssemblyLoad"
+let private appDomainTypeResolveEvent = instanceEvent typeof<AppDomain> "TypeResolve"
+let private appDomainResourceResolveEvent = instanceEvent typeof<AppDomain> "ResourceResolve"
+let private appDomainAssemblyResolveEvent = instanceEvent typeof<AppDomain> "AssemblyResolve"
+let private unobservedTaskEvent = staticEvent typeof<TaskScheduler> "UnobservedTaskException"
+let private cancelKeyPressEvent = staticEvent typeof<Console> "CancelKeyPress"
+let private resolvingEvent = instanceEvent typeof<AssemblyLoadContext> "Resolving"
+let private resolvingUnmanagedDllEvent = instanceEvent typeof<AssemblyLoadContext> "ResolvingUnmanagedDll"
+let private unloadingEvent = instanceEvent typeof<AssemblyLoadContext> "Unloading"
+
 [<NoComparison; NoEquality>]
 type private HookSite =
     { Name: string
       Read: unit -> Delegate[]
-      Write: Delegate[] -> unit }
+      Add: Delegate -> unit
+      Remove: Delegate -> unit }
 
-let private site (name: string) (field: FieldInfo) (target: obj) =
+let private fieldAdd (field: FieldInfo) (target: obj) (handler: Delegate) =
+    try
+        writeField field target (Array.append (readField field target) [| handler |])
+    with _ ->
+        ()
+
+let private fieldRemove (field: FieldInfo) (target: obj) (handler: Delegate) =
+    try
+        let current = readField field target
+
+        if current.Length > 0 then
+            let mutable chain: Delegate = null
+
+            for existing in current do
+                chain <- Delegate.Combine(chain, existing)
+
+            chain <- Delegate.Remove(chain, handler)
+            writeField field target (if isNull chain then [||] else chain.GetInvocationList())
+    with _ ->
+        ()
+
+let private hookSite (name: string) (field: FieldInfo) (fieldTarget: obj) (eventInfo: EventInfo) (eventTarget: obj) =
+    let viaEvent (action: EventInfo -> unit) =
+        if isNull eventInfo then
+            false
+        else
+            try
+                action eventInfo
+                true
+            with _ ->
+                false
+
     { Name = name
-      Read = (fun () -> readField field target)
-      Write = (fun handlers -> writeField field target handlers) }
+      Read = (fun () -> readField field fieldTarget)
+      Add =
+        (fun handler ->
+            if not (viaEvent (fun event -> event.AddEventHandler(eventTarget, handler))) then
+                fieldAdd field fieldTarget handler)
+      Remove =
+        (fun handler ->
+            if not (viaEvent (fun event -> event.RemoveEventHandler(eventTarget, handler))) then
+                fieldRemove field fieldTarget handler) }
 
 let private sites: HookSite[] =
-    [| site "ProcessExit" processExitField (box appDomain)
-       site "DomainUnload" domainUnloadField (box appDomain)
-       site "UnhandledException" unhandledExceptionField null
-       site "FirstChanceException" firstChanceField null
-       site "UnobservedTaskException" unobservedTaskField null
-       site "CancelKeyPress" cancelCallbacksField null
-       site "AssemblyLoad" assemblyLoadField null
-       site "TypeResolve" typeResolveField null
-       site "ResourceResolve" resourceResolveField null
-       site "AssemblyResolve" assemblyResolveField null
-       site "Resolving" resolvingField (box defaultContext)
-       site "ResolvingUnmanagedDll" resolvingUnmanagedDllField (box defaultContext)
-       site "Unloading" unloadingField (box defaultContext) |]
+    [| hookSite "ProcessExit" processExitField (box appDomain) processExitEvent (box appDomain)
+       hookSite "DomainUnload" domainUnloadField (box appDomain) domainUnloadEvent (box appDomain)
+       hookSite "UnhandledException" unhandledExceptionField null appDomainUnhandledEvent (box appDomain)
+       hookSite "FirstChanceException" firstChanceField null appDomainFirstChanceEvent (box appDomain)
+       hookSite "UnobservedTaskException" unobservedTaskField null unobservedTaskEvent null
+       hookSite "CancelKeyPress" cancelCallbacksField null cancelKeyPressEvent null
+       hookSite "AssemblyLoad" assemblyLoadField null appDomainAssemblyLoadEvent (box appDomain)
+       hookSite "TypeResolve" typeResolveField null appDomainTypeResolveEvent (box appDomain)
+       hookSite "ResourceResolve" resourceResolveField null appDomainResourceResolveEvent (box appDomain)
+       hookSite "AssemblyResolve" assemblyResolveField null appDomainAssemblyResolveEvent (box appDomain)
+       hookSite "Resolving" resolvingField (box defaultContext) resolvingEvent (box defaultContext)
+       hookSite "ResolvingUnmanagedDll" resolvingUnmanagedDllField (box defaultContext) resolvingUnmanagedDllEvent (box defaultContext)
+       hookSite "Unloading" unloadingField (box defaultContext) unloadingEvent (box defaultContext) |]
 
 let snapshot () : HookSnapshot =
     { Entries = sites |> Array.map (fun hookSite -> hookSite.Name, hookSite.Read ()) }
@@ -113,110 +172,129 @@ let combine (first: HookSnapshot) (second: HookSnapshot) : HookSnapshot =
 let private contains (haystack: Delegate[]) (candidate: Delegate) =
     haystack |> Array.exists (fun existing -> Object.ReferenceEquals(existing, candidate))
 
+let private subtract (source: Delegate[]) (candidates: Delegate[]) : Delegate[] =
+    let consumed = Array.zeroCreate<bool> source.Length
+
+    candidates
+    |> Array.filter (fun candidate ->
+        let mutable matchIndex = -1
+        let mutable index = 0
+
+        while matchIndex < 0 && index < source.Length do
+            if not consumed.[index] && Object.ReferenceEquals(source.[index], candidate) then
+                matchIndex <- index
+
+            index <- index + 1
+
+        if matchIndex >= 0 then
+            consumed.[matchIndex] <- true
+            false
+        else
+            true)
+
 let diff (before: HookSnapshot) (after: HookSnapshot) : HookSnapshot =
     { Entries =
         sites
         |> Array.map (fun hookSite ->
-            let previous = handlersOf hookSite.Name before
-            let current = handlersOf hookSite.Name after
-            hookSite.Name, current |> Array.filter (contains previous >> not)) }
+            hookSite.Name, subtract (handlersOf hookSite.Name before) (handlersOf hookSite.Name after)) }
 
 let flatten (hooks: HookSnapshot) : Delegate[] =
     hooks.Entries |> Array.collect snd
 
+let isEmpty (hooks: HookSnapshot) =
+    hooks.Entries |> Array.forall (fun (_, handlers) -> handlers.Length = 0)
+
 let remove (hooks: HookSnapshot) =
     lock registryGate (fun () ->
         for hookSite in sites do
-            let removed = handlersOf hookSite.Name hooks
-
-            if removed.Length > 0 then
-                let current = hookSite.Read()
-
-                if current.Length > 0 then
-                    let mutable chain: Delegate = null
-
-                    for handler in current do
-                        chain <- Delegate.Combine(chain, handler)
-
-                    for handler in removed do
-                        chain <- Delegate.Remove(chain, handler)
-
-                    hookSite.Write(if isNull chain then [||] else chain.GetInvocationList()))
+            for handler in handlersOf hookSite.Name hooks do
+                hookSite.Remove handler)
 
 let add (hooks: HookSnapshot) =
     lock registryGate (fun () ->
         for hookSite in sites do
-            let added = handlersOf hookSite.Name hooks
+            for handler in handlersOf hookSite.Name hooks do
+                hookSite.Add handler)
 
-            if added.Length > 0 then
-                let mutable chain: Delegate = null
-
-                for handler in hookSite.Read() do
-                    chain <- Delegate.Combine(chain, handler)
-
-                for handler in added do
-                    chain <- Delegate.Combine(chain, handler)
-
-                hookSite.Write(if isNull chain then [||] else chain.GetInvocationList()))
-
-let declaringAssembly (handler: Delegate) : Assembly option =
-    try
-        let methodInfo = handler.Method
-
-        if not (isNull methodInfo) then
-            if not (isNull methodInfo.DeclaringType) then
-                Some methodInfo.DeclaringType.Assembly
-            else
-                let moduleInfo = methodInfo.Module
-                if isNull moduleInfo then None else Some moduleInfo.Assembly
-        else
-            match handler.Target with
-            | null -> None
-            | target -> Some(target.GetType().Assembly)
-    with _ ->
-        None
-
-// FSI's DynamicAssemblies entries are AssemblyBuilder wrappers: the runtime assembly behind a
-// delegate's DeclaringType is a distinct object with the same name and MVID, so identity is the
-// module version id, never the reference.
 let private assemblyKey (assembly: Assembly) =
     try
         Some(assembly.GetName().Name, assembly.ManifestModule.ModuleVersionId)
     with _ ->
         None
 
+let rec private collectOwnerAssemblies (depth: int) (handler: Delegate) (found: ResizeArray<Assembly>) =
+    try
+        let methodInfo = handler.Method
+
+        if not (isNull methodInfo) then
+            if not (isNull methodInfo.DeclaringType) then
+                found.Add methodInfo.DeclaringType.Assembly
+            elif not (isNull methodInfo.Module) then
+                found.Add methodInfo.Module.Assembly
+
+        let target = handler.Target
+
+        if not (isNull target) && depth < 4 then
+            found.Add(target.GetType().Assembly)
+
+            match target with
+            | :? Delegate as inner -> collectOwnerAssemblies (depth + 1) inner found
+            | _ -> ()
+    with _ ->
+        ()
+
+let ownerAssemblies (handler: Delegate) : Assembly[] =
+    let found = ResizeArray<Assembly>()
+    collectOwnerAssemblies 0 handler found
+
+    found
+    |> Seq.distinctBy (fun assembly -> assemblyKey assembly)
+    |> Seq.toArray
+
+// FSI's DynamicAssemblies entries are AssemblyBuilder wrappers: the runtime assembly behind a
+// delegate's declaring type is a distinct object with the same name and MVID, so identity is the
+// module version id, never the reference.
 let ownedSubset (assemblies: Assembly[]) (exempt: Delegate[]) (hooks: HookSnapshot) : HookSnapshot =
     let ownedKeys = assemblies |> Array.choose assemblyKey
 
     let isOwned (handler: Delegate) =
-        match declaringAssembly handler with
-        | None -> false
-        | Some assembly ->
-            assembly.IsCollectible
-            && (match assemblyKey assembly with
-                | Some key -> ownedKeys |> Array.exists (fun owned -> owned = key)
-                | None -> false)
-            && not (contains exempt handler)
+        (ownerAssemblies handler
+         |> Array.exists (fun assembly ->
+             assembly.IsCollectible
+             && (match assemblyKey assembly with
+                 | Some key -> ownedKeys |> Array.exists (fun owned -> owned = key)
+                 | None -> false)))
+        && not (contains exempt handler)
 
     { Entries =
         sites
         |> Array.map (fun hookSite -> hookSite.Name, handlersOf hookSite.Name hooks |> Array.filter isOwned) }
 
-let private registered = ResizeArray<int * HookSnapshot>()
+[<NoComparison; NoEquality>]
+type private SessionOwnership =
+    { Assemblies: (unit -> Assembly[]) ref
+      Handlers: HookSnapshot ref }
+
+let private registered = ResizeArray<int * SessionOwnership>()
 let mutable private nextRegistration = 0
-let private activeCreations = ref 0
 
-let beginSessionCreation () =
-    Interlocked.Increment(&activeCreations.contents) |> ignore
-
-let endSessionCreation () =
-    Interlocked.Decrement(&activeCreations.contents) |> ignore
-
-let registerSessionHandlers (handlers: SessionHandlers) : int =
+let beginSessionOwnership () : int =
     lock registryGate (fun () ->
         nextRegistration <- nextRegistration + 1
-        registered.Add(nextRegistration, handlers.Hooks)
+        registered.Add(nextRegistration, { Assemblies = ref (fun () -> [||]); Handlers = ref emptySnapshot })
         nextRegistration)
+
+let setSessionAssemblies (registration: int) (provider: unit -> Assembly[]) =
+    lock registryGate (fun () ->
+        match registered |> Seq.tryFind (fun (candidate, _) -> candidate = registration) with
+        | Some (_, entry) -> entry.Assemblies.Value <- provider
+        | None -> ())
+
+let setSessionHandlers (registration: int) (handlers: SessionHandlers) =
+    lock registryGate (fun () ->
+        match registered |> Seq.tryFind (fun (candidate, _) -> candidate = registration) with
+        | Some (_, entry) -> entry.Handlers.Value <- handlers.Hooks
+        | None -> ())
 
 // Detach and unregister under the same lock a drift check takes, so a concurrent turn can never
 // observe a live session's delegates as either foreign or unexpectedly missing.
@@ -228,6 +306,36 @@ let retireSessionHandlers (registration: int) (handlers: SessionHandlers) =
             match registered |> Seq.tryFindIndex (fun (candidate, _) -> candidate = registration) with
             | Some index -> registered.RemoveAt index
             | None -> ())
+
+let private registeredAssemblyKeys () =
+    let keys = ResizeArray<string * Guid>()
+
+    for _, entry in registered do
+        try
+            for assembly in entry.Assemblies.Value () do
+                match assemblyKey assembly with
+                | Some key -> keys.Add key
+                | None -> ()
+        with _ ->
+            ()
+
+    keys
+
+let private ownedByRegisteredSession (keys: ResizeArray<string * Guid>) (handler: Delegate) =
+    ownerAssemblies handler
+    |> Array.exists (fun assembly ->
+        assembly.IsCollectible
+        && (match assemblyKey assembly with
+            | Some key -> keys |> Seq.exists (fun owned -> owned = key)
+            | None -> false))
+
+let private isHostOwned (handler: Delegate) =
+    let owners = ownerAssemblies handler
+
+    owners.Length > 0
+    && owners
+       |> Array.forall (fun assembly ->
+           not assembly.IsCollectible && HandleTracker.isTrustedRuntimeAssembly assembly)
 
 let describe (handler: Delegate) =
     try
@@ -252,26 +360,11 @@ let unexpectedHandlers (baseline: HookSnapshot) : (string * Delegate)[] =
     lock registryGate (fun () ->
         let mutable expected = baseline
 
-        for _, hooks in registered do
-            expected <- combine expected hooks
+        for _, entry in registered do
+            expected <- combine expected entry.Handlers.Value
 
         let current = snapshot ()
-
-        // A concurrent cold/warm session creation registers its own FCS delegates before the
-        // registry entry exists; only collectible leftovers are actionable while it is in flight.
-        let creationInProgress = Volatile.Read(&activeCreations.contents) > 0
-
-        let isCollectible (handler: Delegate) =
-            match declaringAssembly handler with
-            | Some assembly -> assembly.IsCollectible
-            | None -> false
-
-        // Compiler/DependencyManager singletons legitimately register process-wide handlers on
-        // first use, outside any session creation; only non-host registrations are contamination.
-        let isHostOwned (handler: Delegate) =
-            match declaringAssembly handler with
-            | Some assembly -> not assembly.IsCollectible && HandleTracker.isTrustedRuntimeAssembly assembly
-            | None -> false
+        let ownedKeys = registeredAssemblyKeys ()
 
         sites
         |> Array.collect (fun hookSite ->
@@ -279,13 +372,11 @@ let unexpectedHandlers (baseline: HookSnapshot) : (string * Delegate)[] =
             let currentHandlers = handlersOf hookSite.Name current
 
             Array.append
-                (currentHandlers
-                 |> Array.filter (contains expectedHandlers >> not)
+                (subtract expectedHandlers currentHandlers
                  |> Array.filter (isHostOwned >> not)
-                 |> Array.filter (fun handler -> not creationInProgress || isCollectible handler)
+                 |> Array.filter (ownedByRegisteredSession ownedKeys >> not)
                  |> Array.map (fun handler -> "added:" + hookSite.Name, handler))
-                (expectedHandlers
-                 |> Array.filter (contains currentHandlers >> not)
+                (subtract currentHandlers expectedHandlers
                  |> Array.map (fun handler -> "missing:" + hookSite.Name, handler))))
 
 let snapshotSessionHandlers () : SessionHandlers =
@@ -293,3 +384,27 @@ let snapshotSessionHandlers () : SessionHandlers =
 
 let diffSessionHandlers (before: SessionHandlers) : SessionHandlers =
     { Hooks = diff before.Hooks (snapshot ()) }
+
+let private hookIsolationGate = new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion)
+
+// Named sessions attach script handlers process-wide for their own turns; excluding all other
+// turns while that happens is the only in-process guarantee that they cannot fire elsewhere.
+let tryEnterHookIsolation (exclusive: bool) (timeoutMs: int) =
+    let timeout = if timeoutMs > 0 then timeoutMs else Timeout.Infinite
+
+    try
+        if exclusive then
+            hookIsolationGate.TryEnterWriteLock timeout
+        else
+            hookIsolationGate.TryEnterReadLock timeout
+    with :? LockRecursionException ->
+        false
+
+let exitHookIsolation (exclusive: bool) =
+    try
+        if exclusive then
+            hookIsolationGate.ExitWriteLock()
+        else
+            hookIsolationGate.ExitReadLock()
+    with _ ->
+        ()

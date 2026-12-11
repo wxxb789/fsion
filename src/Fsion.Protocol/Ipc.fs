@@ -97,8 +97,49 @@ module private PosixSecurity =
     [<DllImport("libc", EntryPoint = "setsid", SetLastError = true)>]
     extern int setsid()
 
+    [<DllImport("libc", EntryPoint = "statx", SetLastError = true)>]
+    extern int statx(int dirfd, string pathname, int flags, uint32 mask, nativeint buffer)
+
+    [<DllImport("libc", EntryPoint = "lstat", SetLastError = true)>]
+    extern int lstat(string pathname, nativeint buffer)
+
     let [<Literal>] LOCK_EX = 2
     let [<Literal>] LOCK_NB = 4
+    let [<Literal>] AT_FDCWD = -100
+    let [<Literal>] AT_SYMLINK_NOFOLLOW = 0x100
+    let [<Literal>] STATX_BASIC_STATS = 0x7ffu
+    let [<Literal>] STATX_UID = 0x8u
+
+    // Linux struct statx keeps a stable kernel ABI (uid at offset 20); macOS lstat's struct stat
+    // puts uid at offset 16. Both are checked with nofollow so /tmp symlink races fail closed.
+    let verifyOwner (path: string) =
+        let buffer = Marshal.AllocHGlobal 256
+
+        try
+            let euid = geteuid ()
+
+            try
+                if OperatingSystem.IsLinux() then
+                    if statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, buffer) <> 0 then
+                        raise (UnauthorizedAccessException("failed to stat POSIX runtime directory: " + path))
+
+                    let mask = uint32 (Marshal.ReadInt32(buffer, 0))
+
+                    if (mask &&& STATX_UID) = 0u then
+                        raise (UnauthorizedAccessException("POSIX runtime directory uid is not reported: " + path))
+
+                    if uint32 (Marshal.ReadInt32(buffer, 20)) <> euid then
+                        raise (UnauthorizedAccessException("POSIX runtime directory is owned by another user: " + path))
+                elif OperatingSystem.IsMacOS() then
+                    if lstat(path, buffer) <> 0 then
+                        raise (UnauthorizedAccessException("failed to stat POSIX runtime directory: " + path))
+
+                    if uint32 (Marshal.ReadInt32(buffer, 16)) <> euid then
+                        raise (UnauthorizedAccessException("POSIX runtime directory is owned by another user: " + path))
+            with :? EntryPointNotFoundException ->
+                raise (UnauthorizedAccessException("cannot verify POSIX runtime directory ownership: " + path))
+        finally
+            Marshal.FreeHGlobal buffer
 
 let private defaultUserIdentity () =
     if isWindows then
@@ -132,6 +173,8 @@ let private ensurePrivatePosixDirectory (dir: string) =
         let forbidden = UnixFileMode.GroupRead ||| UnixFileMode.GroupWrite ||| UnixFileMode.GroupExecute ||| UnixFileMode.OtherRead ||| UnixFileMode.OtherWrite ||| UnixFileMode.OtherExecute
         if (actualMode &&& forbidden) <> UnixFileMode.None then
             raise (UnauthorizedAccessException("POSIX socket directory has unsafe permissions: " + dir))
+
+        PosixSecurity.verifyOwner dir
     dir
 
 let private posixUidString () =

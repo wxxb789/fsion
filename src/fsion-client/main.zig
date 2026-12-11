@@ -1110,7 +1110,6 @@ fn executeRequest(
         var oneshot_buf = Buf{};
         defer oneshot_buf.deinit();
         const oneshot_ep: []const u8 = blk: {
-            if (options.pipe_name != null) break :blk endpoint;
             if (getEnvVal(env_block, "FSION_ONESHOT_PIPE")) |ep| {
                 if (common.hasPathSep(ep)) {
                     const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - start_ns)) / 1_000_000.0;
@@ -1128,6 +1127,19 @@ fn executeRequest(
             oneshot_buf.bytes(common.formatHexLower(rbytes[0..4], &hex));
             break :blk oneshot_buf.slice();
         };
+
+        switch (connectOnce(env_block, oneshot_ep)) {
+            .connected => |existing| {
+                closeConn(existing);
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - start_ns)) / 1_000_000.0;
+                return emitFailure(options, elapsed_ms, "one-shot endpoint is already served by another daemon; refusing to join it");
+            },
+            .security_rejected => {
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - start_ns)) / 1_000_000.0;
+                return emitFailure(options, elapsed_ms, securityRefusedMessage());
+            },
+            .not_found => {},
+        }
 
         spawnDaemon(env_block, null, null, options, prelude_path, oneshot_ep) catch |e| {
             const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - start_ns)) / 1_000_000.0;

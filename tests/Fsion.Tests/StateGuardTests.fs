@@ -6,6 +6,7 @@ open System.IO
 open System.Text
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Xunit
 open Fsion.Tests.TestInfra
 
@@ -403,6 +404,154 @@ printfn "clean %.2f|%s" 1.5 (if isNull CultureInfo.DefaultThreadCurrentCulture t
             let after = context.Run([ "-e"; "printfn \"after-taint\"" ], timeoutMs = 120000)
             Assert.True(after.ExitCode = 0, after.Stderr)
             Assert.Equal("after-taint" + Environment.NewLine, after.Stdout)
+            let newPid = context.DaemonPid()
+            Assert.True(newPid.IsSome)
+            Assert.NotEqual(oldPid, newPid))
+
+    [<Fact>]
+    member _.``concurrent stateless turns never treat a sibling's live hook as drift or retire the daemon`` () =
+        withContext "concurrent-hook-drift" (fun context directory ->
+            let prime = context.Run([ "--pool-size"; "2"; "warmup" ], timeoutMs = 120000)
+            Assert.True(prime.ExitCode = 0, prime.Stderr)
+            let daemonPid = context.DaemonPid()
+            Assert.True(daemonPid.IsSome)
+
+            let startedA = Path.Combine(directory, "a-started.txt")
+            let startedB = Path.Combine(directory, "b-started.txt")
+
+            let attach tag started sleepMs =
+                String.concat
+                    "\n"
+                    [ "let payload = Array.zeroCreate<byte> (1024 * 1024)"
+                      "System.AppDomain.CurrentDomain.FirstChanceException.AddHandler(System.EventHandler<System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs>(fun _ _ -> ignore payload.Length))"
+                      "System.IO.File.WriteAllText(@\"" + started + "\", \"1\")"
+                      "System.Threading.Thread.Sleep " + string sleepMs
+                      "System.Console.Write(\"" + tag + "\")" ]
+
+            let taskA = Task.Run(fun () -> context.Run([ "-e"; attach "A-done" startedA 1200 ], timeoutMs = 60000))
+            Assert.True(SpinWait.SpinUntil(Func<bool>(fun () -> File.Exists startedA), TimeSpan.FromSeconds 20.0))
+
+            let taskB = Task.Run(fun () -> context.Run([ "-e"; attach "B-done" startedB 2500 ], timeoutMs = 60000))
+            Assert.True(SpinWait.SpinUntil(Func<bool>(fun () -> File.Exists startedB), TimeSpan.FromSeconds 20.0))
+
+            let resultA = taskA.GetAwaiter().GetResult()
+            Assert.True(resultA.ExitCode = 0, resultA.Stderr)
+            Assert.Equal("A-done", resultA.Stdout)
+            Assert.Equal(daemonPid, context.DaemonPid())
+
+            let resultB = taskB.GetAwaiter().GetResult()
+            Assert.True(resultB.ExitCode = 0, resultB.Stderr)
+            Assert.Equal("B-done", resultB.Stdout)
+            Assert.Equal(daemonPid, context.DaemonPid())
+
+            let after = context.Run([ "-e"; "printfn \"after\"" ], timeoutMs = 60000)
+            Assert.True(after.ExitCode = 0, after.Stderr)
+            Assert.Equal(daemonPid, context.DaemonPid()))
+
+    [<Fact>]
+    member _.``named session handlers do not fire in a concurrent stateless turn and the session survives`` () =
+        withContext "named-concurrent-isolation" (fun context directory ->
+            let prime = context.Run([ "--pool-size"; "2"; "warmup" ], timeoutMs = 120000)
+            Assert.True(prime.ExitCode = 0, prime.Stderr)
+            let daemonPid = context.DaemonPid()
+            Assert.True(daemonPid.IsSome)
+
+            let attach =
+                String.concat
+                    "\n"
+                    [ "let add (t: System.Type) (target: obj) (name: string) (d: System.Delegate) ="
+                      "    t.GetEvent(name, System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.Static ||| System.Reflection.BindingFlags.Instance).AddEventHandler(target, d)"
+                      "add typeof<System.AppDomain> (box System.AppDomain.CurrentDomain) \"AssemblyResolve\" (System.ResolveEventHandler(fun _ _ -> System.Console.Error.WriteLine(\"NAMED-HANDLER\"); null))"
+                      "System.Console.Write(\"attached\")" ]
+            let attached = context.Run([ "--session"; "s1"; "-e"; attach ], timeoutMs = 120000)
+            Assert.True(attached.ExitCode = 0, attached.Stderr)
+            Assert.Equal("attached", attached.Stdout)
+
+            let started = Path.Combine(directory, "named-started.txt")
+            let namedCode =
+                String.concat
+                    "\n"
+                    [ "System.IO.File.WriteAllText(@\"" + started + "\", \"1\")"
+                      "System.Threading.Thread.Sleep 1500"
+                      "try System.Reflection.Assembly.Load(\"MissingNamedConcurrent\") |> ignore with _ -> ()"
+                      "System.Console.Write(\"named-done\")" ]
+
+            let namedTask = Task.Run(fun () -> context.Run([ "--session"; "s1"; "-e"; namedCode ], timeoutMs = 120000))
+            Assert.True(SpinWait.SpinUntil(Func<bool>(fun () -> File.Exists started), TimeSpan.FromSeconds 20.0))
+
+            let stateless =
+                context.Run(
+                    [ "-e"; "try System.Reflection.Assembly.Load(\"MissingStatelessConcurrent\") |> ignore with _ -> ()\nSystem.Console.Write(\"stateless-done\")" ],
+                    timeoutMs = 120000
+                )
+
+            Assert.True(stateless.ExitCode = 0, stateless.Stderr)
+            Assert.Equal("stateless-done", stateless.Stdout)
+            Assert.DoesNotContain("NAMED-HANDLER", stateless.Stderr)
+
+            let namedResult = namedTask.GetAwaiter().GetResult()
+            Assert.True(namedResult.ExitCode = 0, namedResult.Stderr)
+            Assert.Equal("named-done", namedResult.Stdout)
+            Assert.Contains("NAMED-HANDLER", namedResult.Stderr)
+
+            let stillAlive = context.Run([ "--session"; "s1"; "-e"; "printfn \"alive\"" ], timeoutMs = 120000)
+            Assert.True(stillAlive.ExitCode = 0, stillAlive.Stderr)
+            Assert.Equal("alive" + Environment.NewLine, stillAlive.Stdout)
+            Assert.Equal(daemonPid, context.DaemonPid()))
+
+    [<Fact>]
+    member _.``wrapped delegates over script closures are detached and never fire in a later run`` () =
+        withContext "wrapped-delegate-hooks" (fun context _ ->
+            let prime = context.Run([ "--pool-size"; "2"; "warmup" ], timeoutMs = 120000)
+            Assert.True(prime.ExitCode = 0, prime.Stderr)
+            let daemonPid = context.DaemonPid()
+            Assert.True(daemonPid.IsSome)
+
+            let attach =
+                String.concat
+                    "\n"
+                    [ "let marker () = System.Console.Error.WriteLine(\"LEAK-WRAPPED\")"
+                      "let inner = System.EventHandler<System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs>(fun _ _ -> marker ())"
+                      "let handlerType = typeof<System.EventHandler<System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs>>"
+                      "let wrapped = System.Delegate.CreateDelegate(handlerType, inner, handlerType.GetMethod(\"Invoke\")) :?> System.EventHandler<System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs>"
+                      "System.AppDomain.CurrentDomain.FirstChanceException.AddHandler wrapped"
+                      "System.Console.Write(\"attached\")" ]
+
+            let attached = context.Run([ "-e"; attach ], timeoutMs = 60000)
+            Assert.True(attached.ExitCode = 0, attached.Stderr)
+            Assert.Equal("attached", attached.Stdout)
+
+            let victim = context.Run([ "-e"; "try failwith \"trigger\" with _ -> ()\nSystem.Console.Write(\"victim-ok\")" ], timeoutMs = 60000)
+            Assert.True(victim.ExitCode = 0, victim.Stderr)
+            Assert.Equal("victim-ok", victim.Stdout)
+            Assert.DoesNotContain("LEAK-WRAPPED", victim.Stderr)
+            Assert.Equal(daemonPid, context.DaemonPid())
+
+            let metrics = context.MetricsOrFail()
+            Assert.Equal(0, metrics.AliveDisposedSessions))
+
+    [<Fact>]
+    member _.``loading a byte-array assembly into a non-default ALC retires the generation`` () =
+        withContext "taint-byte-array-alc" (fun context directory ->
+            let prime = context.Run([ "--pool-size"; "2"; "warmup" ], timeoutMs = 120000)
+            Assert.True(prime.ExitCode = 0, prime.Stderr)
+            let oldPid = context.DaemonPid()
+            Assert.True(oldPid.IsSome)
+
+            let userAssembly = Path.Combine(directory, "user-bytes-" + Guid.NewGuid().ToString("N") + ".dll")
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Fsion.Tests.dll"), userAssembly)
+
+            let loadCode =
+                "let bytes = System.IO.File.ReadAllBytes(@\""
+                + userAssembly
+                + "\")\nlet loaded = System.Reflection.Assembly.Load(bytes)\nSystem.Console.Write(loaded.GetName().Name)"
+            let loaded = context.Run([ "-e"; loadCode ], timeoutMs = 60000)
+            Assert.True(loaded.ExitCode = 0, loaded.Stderr)
+            Assert.Equal("Fsion.Tests", loaded.Stdout)
+
+            let after = context.Run([ "-e"; "printfn \"after-byte-load\"" ], timeoutMs = 120000)
+            Assert.True(after.ExitCode = 0, after.Stderr)
+            Assert.Equal("after-byte-load" + Environment.NewLine, after.Stdout)
             let newPid = context.DaemonPid()
             Assert.True(newPid.IsSome)
             Assert.NotEqual(oldPid, newPid))

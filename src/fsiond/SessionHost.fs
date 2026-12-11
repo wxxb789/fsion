@@ -10,6 +10,7 @@ open System.Threading.Tasks
 open Fsion.Protocol
 open Fsiond.Ambient
 open Fsiond.FsiEvaluator
+open Fsiond.GlobalHooks
 open Fsiond.HandleTracker
 open Fsiond.ProcessStateGate
 open Fsiond.RuntimeGuards
@@ -202,7 +203,8 @@ type SessionHost(options: SessionHostOptions) =
             options.SessionTtlMinutes,
             cleaner,
             daemonBaselineGlobalState,
-            pool.SignalReplenish
+            pool.SignalReplenish,
+            (fun message -> Log.error options.LogPath message)
         )
 
     do
@@ -262,6 +264,7 @@ type SessionHost(options: SessionHostOptions) =
         let errWriter = new RunTextWriter()
         let mutable capturedExit: (int * string) option = None
         let handlerDrift = ref false
+        let mutable taintTurn: HandleTracker.TaintTurnState = Unchecked.defaultof<_>
 
         let gateDeadline =
             if timeoutMs > 0 then
@@ -285,6 +288,7 @@ type SessionHost(options: SessionHostOptions) =
         let runInSession
             (claimed: WarmSession)
             (stateless: bool)
+            (exclusiveHooks: bool)
             (startHandlers: unit -> unit)
             (finishHandlers: WarmSession -> unit)
             =
@@ -310,9 +314,13 @@ type SessionHost(options: SessionHostOptions) =
                         |> Array.iter (fun (kind, handler) ->
                             logDetail ("handler drift " + kind + " " + GlobalHooks.describe handler))
 
+            let acquiredHooks = tryEnterHookIsolation exclusiveHooks (remainingGateMs ())
+
             try
                 let gateWaitMs = remainingGateMs ()
-                let acquiredGate = processState.Enter(request.WorkingDirectory, request.Environment, timeoutMs > 0, gateWaitMs, disconnectToken)
+                let acquiredGate =
+                    acquiredHooks
+                    && processState.Enter(request.WorkingDirectory, request.Environment, timeoutMs > 0, gateWaitMs, disconnectToken)
 
                 if not acquiredGate then
                     timeoutOutcome timeoutMs
@@ -357,15 +365,19 @@ type SessionHost(options: SessionHostOptions) =
                                     if stateless then
                                         handleBaseline <- captureBeforeRun ()
 
-                                    beginTaintTracking ()
+                                    let turn =
+                                        beginTaintTurn
+                                            (Seq.append claimed.ManagedAssemblies prepared.ManagedAssemblies)
+                                            (HandleTracker.nugetAssemblyRoots request.Environment)
 
+                                    taintTurn <- turn
                                     let evaluateStarted = Stopwatch.GetTimestamp()
 
                                     let exitCode, diagnostics =
                                         try
                                             evaluate claimed request prepared outWriter errWriter runCts.Token
                                         finally
-                                            endTaintTracking ()
+                                            endTaintTurn ()
 
                                     evaluateMs <- Stopwatch.GetElapsedTime(evaluateStarted).TotalMilliseconds
                                     Interlocked.Increment(&executed.contents) |> ignore
@@ -389,6 +401,9 @@ type SessionHost(options: SessionHostOptions) =
             finally
                 try
                     closeHandlers ()
+
+                    if acquiredHooks then
+                        exitHookIsolation exclusiveHooks
 
                     if stateless then
                         if entered then
@@ -433,7 +448,7 @@ type SessionHost(options: SessionHostOptions) =
                             let claimed = pool.Claim(targetSpec, disconnectToken)
 
                             try
-                                runInSession claimed true ignore (fun active -> removeOwnedHandlers active |> ignore)
+                                runInSession claimed true false ignore (fun active -> removeOwnedHandlers active |> ignore)
                             with :? OperationCanceledException ->
                                 canceledOutcome ()
                         | Some sessionId ->
@@ -470,18 +485,29 @@ type SessionHost(options: SessionHostOptions) =
                                                 entry.Session <- Some(pool.Claim(targetSpec, disconnectToken))
                                                 namedStore.WriteTombstone sessionId
 
+                                            let previousSaved = entry.SavedHandlers
+
                                             let outcome =
                                                 try
                                                     runInSession
                                                         entry.Session.Value
                                                         false
+                                                        entry.SavedHandlers.IsSome
                                                         (fun () ->
                                                             match entry.SavedHandlers with
                                                             | Some saved ->
                                                                 GlobalHooks.add saved
                                                                 entry.SavedHandlers <- None
                                                             | None -> ())
-                                                        (fun active -> entry.SavedHandlers <- Some(removeOwnedHandlers active))
+                                                        (fun active ->
+                                                            try
+                                                                let saved = removeOwnedHandlers active
+
+                                                                entry.SavedHandlers <-
+                                                                    if isEmpty saved then None else Some saved
+                                                            with _ ->
+                                                                if entry.SavedHandlers.IsNone then
+                                                                    entry.SavedHandlers <- previousSaved)
                                                 with :? OperationCanceledException ->
                                                     canceledOutcome ()
 
@@ -506,7 +532,7 @@ type SessionHost(options: SessionHostOptions) =
 
         let tainted () =
             let drift = handlerDrift.Value
-            let loaded = takeTaint ()
+            let loaded = not (isNull taintTurn) && taintTurn.LoadedUntrusted
 
             if (drift || loaded) && options.LogPath.IsSome then
                 logDetail (
@@ -515,7 +541,7 @@ type SessionHost(options: SessionHostOptions) =
                     + " unmanagedAssemblyLoad="
                     + string loaded
                     + " assembly="
-                    + HandleTracker.taintedAssemblyDescription ()
+                    + (if isNull taintTurn then "" else taintTurn.UntrustedAssembly)
                 )
 
             drift || loaded

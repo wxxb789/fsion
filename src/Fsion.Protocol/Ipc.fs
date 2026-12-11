@@ -352,7 +352,21 @@ type private WindowsListener(name: string) =
     let cancellation = new CancellationTokenSource()
     let stopSync = obj ()
     let mutable stopped = false
+
+    let createServer () =
+        new NamedPipeServerStream(
+            name,
+            PipeDirection.InOut,
+            64,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly
+        )
+
+    // Keep a standby listening instance ready at all times (starting at construction
+    // and replenished immediately on accept) so clients never see a zero-instance
+    // ERROR_FILE_NOT_FOUND gap between connections.
     let mutable pending: NamedPipeServerStream option = None
+    let mutable standby: NamedPipeServerStream option = Some(createServer ())
 
     member _.Accept() : Task<Stream> =
         task {
@@ -360,16 +374,22 @@ type private WindowsListener(name: string) =
                 lock stopSync (fun () ->
                     if stopped then
                         raise (OperationCanceledException cancellation.Token)
-                    let created =
-                        new NamedPipeServerStream(
-                            name,
-                            PipeDirection.InOut,
-                            64,
-                            PipeTransmissionMode.Byte,
-                            PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly
-                        )
-                    pending <- Some created
-                    created)
+                    let active =
+                        match standby with
+                        | Some existing ->
+                            standby <- None
+                            existing
+                        | None -> createServer ()
+                    // Pre-create the next standby instance BEFORE waiting on `active`
+                    // so a second concurrent client always sees a listening pipe instance
+                    // even while `active` is being accepted and handed off.
+                    if standby.IsNone then
+                        try
+                            standby <- Some(createServer ())
+                        with _ ->
+                            ()
+                    pending <- Some active
+                    active)
             try
                 do! server.WaitForConnectionAsync cancellation.Token
                 lock stopSync (fun () ->
@@ -388,19 +408,26 @@ type private WindowsListener(name: string) =
         }
 
     member _.Stop() =
-        let toDispose =
+        let shouldStop, toDisposePending, toDisposeStandby =
             lock stopSync (fun () ->
-                stopped <- true
-                let current = pending
-                pending <- None
-                current)
-        cancellation.Cancel()
-        toDispose
-        |> Option.iter (fun server ->
-            try
-                server.Dispose()
-            with _ ->
-                ())
+                if stopped then
+                    false, None, None
+                else
+                    stopped <- true
+                    let current = pending
+                    let next = standby
+                    pending <- None
+                    standby <- None
+                    true, current, next)
+        if shouldStop then
+            cancellation.Cancel()
+            for item in [ toDisposePending; toDisposeStandby ] do
+                item
+                |> Option.iter (fun server ->
+                    try
+                        server.Dispose()
+                    with _ ->
+                        ())
     interface IListener with
         member this.Accept() = this.Accept()
         member this.Stop() = this.Stop()
@@ -409,6 +436,7 @@ type private WindowsListener(name: string) =
 type private UnixListener(path: string) =
     let cancellation = new CancellationTokenSource()
     let socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+    let mutable stopped = 0
 
     do
         socket.Bind(UnixDomainSocketEndPoint path)
@@ -424,15 +452,18 @@ type private UnixListener(path: string) =
         }
 
     member _.Stop() =
-        cancellation.Cancel()
-        try
-            socket.Dispose()
-        with _ ->
-            ()
-        try
-            File.Delete path
-        with _ ->
-            ()
+        // Idempotent: a second Stop()/Dispose() after stop() already released endpoint
+        // ownership must never unlink a replacement daemon's newly bound socket at `path`.
+        if Interlocked.Exchange(&stopped, 1) = 0 then
+            cancellation.Cancel()
+            try
+                socket.Dispose()
+            with _ ->
+                ()
+            try
+                File.Delete path
+            with _ ->
+                ()
 
     interface IListener with
         member this.Accept() = this.Accept()

@@ -1,6 +1,5 @@
 const std = @import("std");
 const common = @import("common.zig");
-const protocol = @import("protocol.zig");
 const Buf = common.Buf;
 
 pub const HANDLE = *anyopaque;
@@ -14,16 +13,17 @@ const SECURITY_SQOS_PRESENT: u32 = 0x00100000;
 const SECURITY_IDENTIFICATION: u32 = 0x00010000;
 const FILE_FLAG_OVERLAPPED: u32 = 0x40000000;
 const ERROR_PIPE_BUSY: u32 = 231;
-const ERROR_IO_PENDING: u32 = 997;
+pub const ERROR_IO_PENDING: u32 = 997;
 const OWNER_SECURITY_INFORMATION: u32 = 0x00000001;
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_INFO_OWNER: u32 = 4;
 const STATUS_BUFFER_TOO_SMALL: i32 = @bitCast(@as(u32, 0xC0000023));
 const CP_UTF8: u32 = 65001;
-const INFINITE: u32 = 0xFFFFFFFF;
-const WAIT_OBJECT_0: u32 = 0x00000000;
+pub const INFINITE: u32 = 0xFFFFFFFF;
+pub const WAIT_OBJECT_0: u32 = 0x00000000;
 const WAIT_ABANDONED: u32 = 0x00000080;
-const WAIT_TIMEOUT: u32 = 0x00000102;
+pub const WAIT_TIMEOUT: u32 = 0x00000102;
+pub const WAIT_FAILED: u32 = 0xFFFFFFFF;
 const STD_INPUT_HANDLE: u32 = @bitCast(@as(i32, -10));
 const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
 const STD_ERROR_HANDLE: u32 = @bitCast(@as(i32, -12));
@@ -34,29 +34,22 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DETACHED_PROCESS: u32 = 0x00000008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+pub const CREATE_SUSPENDED: u32 = 0x00000004;
 const STARTF_USESTDHANDLES: u32 = 0x00000100;
 
 pub const ConnectResult = union(enum) {
     connected: HANDLE,
+    busy,
     not_found,
     security_rejected,
 };
 
-const OVERLAPPED = extern struct {
+pub const OVERLAPPED = extern struct {
     Internal: usize = 0,
     InternalHigh: usize = 0,
     Offset: u32 = 0,
     OffsetHigh: u32 = 0,
     hEvent: ?HANDLE = null,
-};
-
-const CRITICAL_SECTION = extern struct {
-    DebugInfo: ?*anyopaque = null,
-    LockCount: i32 = 0,
-    RecursionCount: i32 = 0,
-    OwningThread: ?HANDLE = null,
-    LockSemaphore: ?HANDLE = null,
-    SpinCount: usize = 0,
 };
 
 const STARTUPINFOW = extern struct {
@@ -104,22 +97,23 @@ extern "kernel32" fn WideCharToMultiByte(cp: u32, flags: u32, src: [*]const u16,
 extern "kernel32" fn MultiByteToWideChar(cp: u32, flags: u32, src: [*]const u8, src_len: i32, dst: ?[*]u16, dst_len: i32) callconv(.winapi) i32;
 extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, sa: ?*anyopaque, disp: u32, flags: u32, tmpl: ?HANDLE) callconv(.winapi) HANDLE;
 extern "kernel32" fn WaitNamedPipeW(name: [*:0]const u16, timeout: u32) callconv(.winapi) i32;
-extern "kernel32" fn ReadFile(h: HANDLE, buf: [*]u8, n: u32, got: *u32, ov: ?*OVERLAPPED) callconv(.winapi) i32;
-extern "kernel32" fn WriteFile(h: HANDLE, buf: [*]const u8, n: u32, sent: *u32, ov: ?*OVERLAPPED) callconv(.winapi) i32;
-extern "kernel32" fn GetOverlappedResult(h: HANDLE, ov: *OVERLAPPED, transferred: *u32, bWait: i32) callconv(.winapi) i32;
-extern "kernel32" fn CancelIoEx(h: HANDLE, ov: ?*OVERLAPPED) callconv(.winapi) i32;
+pub extern "kernel32" fn ReadFile(h: HANDLE, buf: [*]u8, n: u32, got: *u32, ov: ?*OVERLAPPED) callconv(.winapi) i32;
+pub extern "kernel32" fn WriteFile(h: HANDLE, buf: [*]const u8, n: u32, sent: *u32, ov: ?*OVERLAPPED) callconv(.winapi) i32;
+pub extern "kernel32" fn GetOverlappedResult(h: HANDLE, ov: *OVERLAPPED, transferred: *u32, bWait: i32) callconv(.winapi) i32;
+pub extern "kernel32" fn CancelIoEx(h: HANDLE, ov: ?*OVERLAPPED) callconv(.winapi) i32;
+pub extern "kernel32" fn PeekNamedPipe(h: HANDLE, buf: ?[*]u8, buf_size: u32, bytes_read: ?*u32, total_avail: ?*u32, bytes_left: ?*u32) callconv(.winapi) i32;
 extern "kernel32" fn CreateEventW(sa: ?*anyopaque, manual_reset: i32, initial_state: i32, name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
-extern "kernel32" fn SetEvent(h: HANDLE) callconv(.winapi) i32;
+pub extern "kernel32" fn SetEvent(h: HANDLE) callconv(.winapi) i32;
 extern "kernel32" fn CreateMutexW(sa: ?*anyopaque, initial_owner: i32, name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
 extern "kernel32" fn ReleaseMutex(h: HANDLE) callconv(.winapi) i32;
-extern "kernel32" fn CreateThread(sa: ?*anyopaque, stack_size: usize, start: *const fn (?*anyopaque) callconv(.winapi) u32, param: ?*anyopaque, flags: u32, tid: ?*u32) callconv(.winapi) ?HANDLE;
-extern "kernel32" fn InitializeCriticalSection(cs: *CRITICAL_SECTION) callconv(.winapi) void;
-extern "kernel32" fn EnterCriticalSection(cs: *CRITICAL_SECTION) callconv(.winapi) void;
-extern "kernel32" fn LeaveCriticalSection(cs: *CRITICAL_SECTION) callconv(.winapi) void;
+pub extern "kernel32" fn CreateThread(sa: ?*anyopaque, stack_size: usize, start: *const fn (?*anyopaque) callconv(.winapi) u32, param: ?*anyopaque, flags: u32, tid: ?*u32) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn ResumeThread(thread: HANDLE) callconv(.winapi) u32;
+pub extern "kernel32" fn CancelSynchronousIo(thread: HANDLE) callconv(.winapi) i32;
 pub extern "kernel32" fn CloseHandle(h: HANDLE) callconv(.winapi) i32;
-extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+pub extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 extern "kernel32" fn CreateProcessW(app: ?[*:0]const u16, cmd: ?[*]u16, pa: ?*anyopaque, ta: ?*anyopaque, inherit: i32, flags: u32, env: ?*anyopaque, cwd: ?[*:0]const u16, si: *STARTUPINFOW, pi: *PROCESS_INFORMATION) callconv(.winapi) i32;
-extern "kernel32" fn WaitForSingleObject(h: HANDLE, ms: u32) callconv(.winapi) u32;
+pub extern "kernel32" fn WaitForSingleObject(h: HANDLE, ms: u32) callconv(.winapi) u32;
+pub extern "kernel32" fn WaitForMultipleObjects(count: u32, handles: *const HANDLE, wait_all: i32, ms: u32) callconv(.winapi) u32;
 extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 extern "kernel32" fn QueryPerformanceCounter(counter: *i64) callconv(.winapi) i32;
@@ -585,6 +579,7 @@ pub fn spawnDetachedDaemon(daemon_path: []const u8, args: []const []const u8) bo
     const ok = CreateProcessW(wapp.ptr, wcmd.ptr, null, null, 0, flags, null, if (wcwd_opt) |wc| wc.ptr else null, &si, &pi);
     if (ok == 0) return false;
     if (pi.hProcess) |hp| _ = CloseHandle(hp);
+    if (pi.hThread) |ht| _ = CloseHandle(ht);
     return true;
 }
 
@@ -725,6 +720,7 @@ pub fn connectEndpointOnce(endpoint: []const u8) ConnectResult {
     _ = utf8ToUtf16Z(path_utf8[0 .. pfx.len + endpoint.len], &wpath) orelse return .not_found;
 
     var attempt: usize = 0;
+    var saw_busy = false;
     while (attempt < 3) : (attempt += 1) {
         const h = CreateFileW(
             @ptrCast(&wpath),
@@ -743,103 +739,36 @@ pub fn connectEndpointOnce(endpoint: []const u8) ConnectResult {
             return .{ .connected = h };
         }
         if (GetLastError() == ERROR_PIPE_BUSY) {
+            saw_busy = true;
             _ = WaitNamedPipeW(@ptrCast(&wpath), 50);
             continue;
         }
         return .not_found;
     }
-    return .not_found;
+    return if (saw_busy) .busy else .not_found;
 }
 
 pub fn connectEndpointWithTimeout(endpoint: []const u8, timeout_ms: u32) ConnectResult {
     const start_ns = nowNs();
     const deadline_ns = start_ns + @as(i64, timeout_ms) * 1_000_000;
+    var last_busy = false;
     while (true) {
         const res = connectEndpointOnce(endpoint);
         switch (res) {
             .connected, .security_rejected => return res,
-            .not_found => {},
+            .busy => last_busy = true,
+            .not_found => last_busy = false,
         }
-        if (nowNs() >= deadline_ns) return .not_found;
+        if (nowNs() >= deadline_ns) return if (last_busy) .busy else .not_found;
         Sleep(15);
     }
-}
-
-pub fn createManualEvent() ?HANDLE {
-    return CreateEventW(null, 1, 0, null);
 }
 
 pub fn createAutoEvent() ?HANDLE {
     return CreateEventW(null, 0, 0, null);
 }
 
-pub fn writeAllPipe(h: HANDLE, ev: HANDLE, data: []const u8) bool {
-    var off: usize = 0;
-    while (off < data.len) {
-        var ov = OVERLAPPED{ .hEvent = ev };
-        var sent: u32 = 0;
-        const chunk: u32 = @intCast(@min(data.len - off, 65536));
-        const ok = WriteFile(h, data.ptr + off, chunk, &sent, &ov);
-        if (ok == 0) {
-            if (GetLastError() != ERROR_IO_PENDING) return false;
-            if (GetOverlappedResult(h, &ov, &sent, 1) == 0) return false;
-        }
-        if (sent == 0) return false;
-        off += sent;
-    }
-    return true;
-}
-
-pub const ReadStatus = enum { ok, eof, timed_out };
-
-pub fn readExactPipe(h: HANDLE, ev: HANDLE, dst: []u8, deadline_ns: ?i64) ReadStatus {
-    var off: usize = 0;
-    while (off < dst.len) {
-        var ov = OVERLAPPED{ .hEvent = ev };
-        var got: u32 = 0;
-        const chunk: u32 = @intCast(@min(dst.len - off, 65536));
-        const ok = ReadFile(h, dst.ptr + off, chunk, &got, &ov);
-        if (ok == 0) {
-            if (GetLastError() != ERROR_IO_PENDING) return .eof;
-            if (deadline_ns) |dl| {
-                const rem_ns = dl - nowNs();
-                if (rem_ns <= 0) {
-                    _ = CancelIoEx(h, &ov);
-                    _ = GetOverlappedResult(h, &ov, &got, 1);
-                    return .timed_out;
-                }
-                const wait_ms: u32 = @intCast(@min(@divTrunc(rem_ns + 999_999, 1_000_000), 0x7FFFFFFF));
-                const w = WaitForSingleObject(ev, wait_ms);
-                if (w == WAIT_TIMEOUT) {
-                    _ = CancelIoEx(h, &ov);
-                    _ = GetOverlappedResult(h, &ov, &got, 1);
-                    return .timed_out;
-                }
-                if (w != WAIT_OBJECT_0) return .eof;
-                if (GetOverlappedResult(h, &ov, &got, 0) == 0) return .eof;
-            } else {
-                if (GetOverlappedResult(h, &ov, &got, 1) == 0) return .eof;
-            }
-        }
-        if (got == 0) return .eof;
-        off += got;
-    }
-    return .ok;
-}
-
-pub fn readFramePipe(h: HANDLE, ev: HANDLE, out_buf: *[]u8, deadline_ns: ?i64) ReadStatus {
-    var hdr: [4]u8 = undefined;
-    const hst = readExactPipe(h, ev, &hdr, deadline_ns);
-    if (hst != .ok) return hst;
-    const plen = std.mem.readInt(i32, &hdr, .little);
-    if (plen <= 0 or plen > common.MAX_FRAME_LENGTH) return .eof;
-    const ulen: usize = @intCast(plen);
-    if (out_buf.len < ulen) {
-        if (out_buf.len > 0) common.osFree(out_buf.*);
-        out_buf.* = common.osAlloc(ulen);
-    }
-    return readExactPipe(h, ev, out_buf.*[0..ulen], deadline_ns);
-}
+pub const ReadStatus = enum { ok, eof, eof_at_start, timed_out };
 
 pub fn readStdinSome(dst: []u8) usize {
     const h = GetStdHandle(STD_INPUT_HANDLE) orelse return 0;
@@ -848,99 +777,3 @@ pub fn readStdinSome(dst: []u8) usize {
     if (ReadFile(h, dst.ptr, @intCast(dst.len), &got, null) == 0) return 0;
     return got;
 }
-
-pub const StdinWorker = struct {
-    pipe: HANDLE,
-    write_ev: HANDLE,
-    wake_ev: HANDLE,
-    cs: CRITICAL_SECTION,
-    queue: [64]usize,
-    head: usize,
-    tail: usize,
-    count: usize,
-    started: bool,
-    stopped: bool,
-
-    pub fn init(pipe: HANDLE, write_ev: HANDLE, wake_ev: HANDLE) StdinWorker {
-        var w = StdinWorker{
-            .pipe = pipe,
-            .write_ev = write_ev,
-            .wake_ev = wake_ev,
-            .cs = .{},
-            .queue = @splat(0),
-            .head = 0,
-            .tail = 0,
-            .count = 0,
-            .started = false,
-            .stopped = false,
-        };
-        InitializeCriticalSection(&w.cs);
-        return w;
-    }
-
-    fn workerProc(param: ?*anyopaque) callconv(.winapi) u32 {
-        const self: *StdinWorker = @ptrCast(@alignCast(param orelse return 0));
-        while (true) {
-            var max_bytes: usize = 0;
-            var has_item = false;
-            var is_stopped = false;
-            EnterCriticalSection(&self.cs);
-            is_stopped = self.stopped;
-            if (!is_stopped and self.count > 0) {
-                max_bytes = self.queue[self.head];
-                self.head = (self.head + 1) % self.queue.len;
-                self.count -= 1;
-                has_item = true;
-            }
-            LeaveCriticalSection(&self.cs);
-
-            if (is_stopped) return 0;
-            if (!has_item) {
-                _ = WaitForSingleObject(self.wake_ev, INFINITE);
-                continue;
-            }
-
-            const tmp = common.osAlloc(max_bytes);
-            const got = readStdinSome(tmp);
-            EnterCriticalSection(&self.cs);
-            is_stopped = self.stopped;
-            LeaveCriticalSection(&self.cs);
-            if (is_stopped) {
-                common.osFree(tmp);
-                return 0;
-            }
-
-            var chunk = protocol.buildStdinChunkFrame(tmp[0..got], got == 0);
-            const ok = writeAllPipe(self.pipe, self.write_ev, chunk.slice());
-            chunk.deinit();
-            common.osFree(tmp);
-            if (!ok) return 0;
-        }
-    }
-
-    pub fn enqueue(self: *StdinWorker, max_bytes: usize) bool {
-        EnterCriticalSection(&self.cs);
-        const need_start = !self.started;
-        if (self.count < self.queue.len) {
-            self.queue[self.tail] = max_bytes;
-            self.tail = (self.tail + 1) % self.queue.len;
-            self.count += 1;
-        }
-        if (need_start) self.started = true;
-        LeaveCriticalSection(&self.cs);
-
-        if (need_start) {
-            const th = CreateThread(null, 0, workerProc, self, 0, null) orelse return false;
-            _ = CloseHandle(th);
-        }
-        _ = SetEvent(self.wake_ev);
-        return true;
-    }
-
-    pub fn stop(self: *StdinWorker) void {
-        EnterCriticalSection(&self.cs);
-        self.stopped = true;
-        LeaveCriticalSection(&self.cs);
-        _ = SetEvent(self.wake_ev);
-    }
-};

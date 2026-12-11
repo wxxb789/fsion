@@ -50,10 +50,15 @@ type internal PullStdinStream
     let mutable endAfterPending = false
     let mutable pending: byte[] = Array.empty
     let mutable pendingOffset = 0
+    let mutable detached = false
 
     let pullChunk () =
         try
-            lock sendGate (fun () -> sendResponse connection (StdinReadRequest (64 * 1024)))
+            lock sendGate (fun () ->
+                if detached then
+                    eof <- true
+                else
+                    sendResponse connection (StdinReadRequest (64 * 1024)))
         with _ ->
             eof <- true
 
@@ -67,6 +72,9 @@ type internal PullStdinStream
                     pending <- data
                     pendingOffset <- 0
                     endAfterPending <- isEof
+
+    member _.Detach() =
+        lock sendGate (fun () -> detached <- true)
 
     override _.CanRead = true
     override _.CanSeek = false
@@ -136,128 +144,258 @@ type internal PullStdinStream
             written
 
 let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) =
-    use connection = stream
-    let mutable requestVersion = ProtocolVersion
-    try
-        match tryReceiveFrame connection with
+    let connection = stream
+    // One reader owns framing for the whole connection, so no blocked helper
+    // can steal the next Execute frame, and EOF/disconnect is always observed.
+    let requests = new System.Collections.Concurrent.BlockingCollection<(int * Request) option>(16)
+    let stdinLock = obj ()
+    let faultLock = obj ()
+    let sendGate = obj ()
+    let mutable activeDisconnect: CancellationTokenSource option = None
+    let mutable stdinTarget: System.Collections.Concurrent.BlockingCollection<(byte[] * bool) option> option = None
+    let mutable activePullStream: PullStdinStream option = None
+    let mutable connectionClosed = false
+    let mutable readerFault: string option = None
+    let mutable served = 0
+
+    // Detach the current Execute's stdin channel, pull stream, and disconnect token.
+    // Late StdinChunk frames hit a completed channel and are discarded; a leaked
+    // background thread cannot inject a StdinReadRequest onto a reused connection.
+    let clearExecuteState () =
+        let disconnect, target, pullStream =
+            lock stdinLock (fun () ->
+                let currentDisconnect = activeDisconnect
+                let currentTarget = stdinTarget
+                let currentPull = activePullStream
+                activeDisconnect <- None
+                stdinTarget <- None
+                activePullStream <- None
+                currentDisconnect, currentTarget, currentPull)
+
+        match pullStream with
+        | Some stream -> stream.Detach ()
         | None -> ()
-        | Some payload ->
-            if payload.Length >= 4 then
-                requestVersion <- BitConverter.ToInt32(payload, 0)
-            let reqVer, req = parseRequestWithVersion payload
-            requestVersion <- reqVer
-            match req with
-            | Execute request ->
-                use disconnects = new CancellationTokenSource()
-                let sendGate = obj ()
-                let stdinChunks = new System.Collections.Concurrent.BlockingCollection<(byte[] * bool) option>()
-                // Single reader loop on the connection: delivers StdinChunk frames to the PullStdinStream
-                // when the script reads stdin, and signals disconnects on EOF.
-                let readerTask =
-                    Task.Run(fun () ->
-                        try
-                            let rec loop () =
-                                match tryReceiveFrame connection with
-                                | None ->
-                                    try disconnects.Cancel() with _ -> ()
-                                    stdinChunks.Add None
-                                | Some frame ->
-                                    match parseRequest frame with
-                                    | StdinChunk (data, isEof) ->
-                                        stdinChunks.Add(Some(data, isEof))
-                                        loop ()
-                                    | _ ->
-                                        loop ()
-                            loop ()
-                        with _ ->
-                            try disconnects.Cancel() with _ -> ()
-                            try stdinChunks.Add None with _ -> ())
 
-                let createStdinReader (runToken: CancellationToken) : TextReader =
-                    if request.Mode = "stdin" then
-                        TextReader.Null
-                    else
-                        let pullStream =
-                            new PullStdinStream(
-                                connection,
-                                sendGate,
-                                fun () ->
-                                    try
-                                        stdinChunks.Take(runToken)
-                                    with _ ->
-                                        None
-                            )
-                        new StreamReader(pullStream, UTF8Encoding(false), detectEncodingFromByteOrderMarks = false, bufferSize = 4096) :> TextReader
+        match disconnect with
+        | Some cts -> try cts.Cancel () with _ -> ()
+        | None -> ()
 
-                let started = Stopwatch.GetTimestamp()
-                let report = hooks.Execute request disconnects.Token createStdinReader
-                let daemonMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds
+        match target with
+        | Some chunks -> try chunks.CompleteAdding () with _ -> ()
+        | None -> ()
 
-                let logExecuted () =
-                    Log.info
-                        options.LogPath
-                        ("executed exit="
-                         + string report.Outcome.ExitCode
-                         + " timedOut="
-                         + string report.Outcome.TimedOut
-                         + " wedged="
-                         + string report.Wedged
-                         + " tainted="
-                         + string report.Tainted
-                         + (if options.Oneshot then " totalExecuted=" + string (hooks.Status().Executed) else "")
-                         + " daemonMs="
-                         + daemonMs.ToString("F3", CultureInfo.InvariantCulture)
-                         + " elapsedMs="
-                         + string (int daemonMs))
-
-                if report.Wedged || report.Tainted then
-                    hooks.Retire ()
-                    hooks.Respawn ()
-
+    let readerTask =
+        Task.Run(fun () ->
+            try
                 try
-                    lock sendGate (fun () ->
-                        sendResponse
-                            connection
-                            (Executed
-                                { ExitCode = report.Outcome.ExitCode
-                                  StandardOut = report.Outcome.StandardOut
-                                  StandardError = report.Outcome.StandardError
-                                  Diagnostics = report.Outcome.Diagnostics
-                                  TimedOut = report.Outcome.TimedOut }))
-                finally
-                    try stdinChunks.CompleteAdding() with _ -> ()
-                    ignore readerTask
+                    let rec loop () =
+                        match tryReceiveFrame connection with
+                        | None -> ()
+                        | Some frame ->
+                            let reqVer, req = parseRequestWithVersion frame
 
-                logExecuted ()
+                            match req with
+                            | StdinChunk (data, isEof) ->
+                                let target = lock stdinLock (fun () -> stdinTarget)
 
-                if options.Oneshot && not report.Wedged && not report.Tainted then
-                    hooks.Stop ()
-            | Ping (preludePath, noPrelude, workingDirectory, environment) ->
-                let spec =
-                    if noPrelude then
-                        Prelude.Spec.Bare
-                    elif preludePath.IsSome then
-                        Prelude.specOfOptions preludePath false
-                    else
-                        match Fsion.PreludeConfig.userPreludePathForEnvironment workingDirectory environment with
-                        | Some path -> Prelude.Spec.File(Path.GetFullPath path)
-                        | None -> Prelude.Spec.Builtin
-                hooks.EnsureWarm spec
-                sendResponse connection Pong
-            | GetStatus -> sendResponseWithVersion requestVersion connection (Status(hooks.Status ()))
-            | GetMetrics -> sendResponse connection (Metrics(hooks.Metrics ()))
-            | Shutdown ->
-                sendResponseWithVersion requestVersion connection ShuttingDown
-                hooks.ClearTombstones ()
-                hooks.Stop ()
-            | StdinChunk _ -> ()
-    with ex ->
-        Log.error options.LogPath ("connection error: " + ex.ToString())
+                                (match target with
+                                 | Some chunks ->
+                                     try
+                                         chunks.Add(Some(data, isEof))
+                                     with _ ->
+                                         ()
+                                 | None -> ())
+
+                                loop ()
+                            | request ->
+                                requests.Add(Some(reqVer, request))
+                                loop ()
+
+                    loop ()
+                with ex ->
+                    lock faultLock (fun () -> readerFault <- Some(ex.ToString()))
+            finally
+                lock stdinLock (fun () -> connectionClosed <- true)
+                clearExecuteState ()
+                try requests.CompleteAdding () with _ -> ())
+
+    let execute (request: ExecuteRequest) : bool =
+        use disconnects = new CancellationTokenSource()
+        use stdinChunks = new System.Collections.Concurrent.BlockingCollection<(byte[] * bool) option>()
+
+        let alreadyClosed =
+            lock stdinLock (fun () ->
+                if connectionClosed then
+                    true
+                else
+                    activeDisconnect <- Some disconnects
+                    stdinTarget <- Some stdinChunks
+                    activePullStream <- None
+                    false)
+
+        if alreadyClosed then
+            disconnects.Cancel ()
+            stdinChunks.CompleteAdding ()
+
+        let createStdinReader (runToken: CancellationToken) : TextReader =
+            if request.Mode = "stdin" then
+                TextReader.Null
+            else
+                let pullStream =
+                    new PullStdinStream(
+                        connection,
+                        sendGate,
+                        fun () ->
+                            let target = lock stdinLock (fun () -> stdinTarget)
+
+                            match target with
+                            | None -> None
+                            | Some chunks ->
+                                try
+                                    chunks.Take runToken
+                                with _ ->
+                                    None
+                    )
+
+                let stillActive =
+                    lock stdinLock (fun () ->
+                        if stdinTarget.IsSome then
+                            activePullStream <- Some pullStream
+                            true
+                        else
+                            false)
+
+                if not stillActive then
+                    pullStream.Detach ()
+
+                new StreamReader(pullStream, UTF8Encoding(false), detectEncodingFromByteOrderMarks = false, bufferSize = 4096) :> TextReader
+
         try
-            sendResponseWithVersion requestVersion connection (Failure(ex.ToString()))
-        with _ ->
-            ()
-let run (options: Options) (listener: IListener) (releaseOwnership: unit -> unit) : int =
+            let started = Stopwatch.GetTimestamp()
+            let report = hooks.Execute request disconnects.Token createStdinReader
+            let daemonMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds
+
+            let logExecuted () =
+                Log.info
+                    options.LogPath
+                    ("executed exit="
+                     + string report.Outcome.ExitCode
+                     + " timedOut="
+                     + string report.Outcome.TimedOut
+                     + " wedged="
+                     + string report.Wedged
+                     + " tainted="
+                     + string report.Tainted
+                     + (if options.Oneshot then " totalExecuted=" + string (hooks.Status().Executed) else "")
+                     + " daemonMs="
+                     + daemonMs.ToString("F3", CultureInfo.InvariantCulture)
+                     + " elapsedMs="
+                     + string (int daemonMs))
+
+            let retiring = report.Wedged || report.Tainted
+
+            if retiring then
+                hooks.Retire ()
+                hooks.Respawn ()
+
+            clearExecuteState ()
+
+            lock sendGate (fun () ->
+                sendResponse
+                    connection
+                    (Executed
+                        { ExitCode = report.Outcome.ExitCode
+                          StandardOut = report.Outcome.StandardOut
+                          StandardError = report.Outcome.StandardError
+                          Diagnostics = report.Outcome.Diagnostics
+                          TimedOut = report.Outcome.TimedOut }))
+
+            logExecuted ()
+
+            if options.Oneshot && not retiring then
+                hooks.Stop ()
+
+            retiring || options.Oneshot
+        finally
+            clearExecuteState ()
+
+    let mutable running = true
+
+    try
+        while running do
+            let next =
+                try
+                    requests.Take ()
+                with :? InvalidOperationException ->
+                    None
+
+            match next with
+            | None ->
+                let fault = lock faultLock (fun () -> readerFault)
+
+                (match fault with
+                 | Some message ->
+                     try
+                         lock sendGate (fun () -> sendResponseWithVersion ProtocolVersion connection (Failure message))
+                     with _ ->
+                         ()
+                 | None -> ())
+
+                running <- false
+            | Some(requestVersion, request) ->
+                try
+                    served <- served + 1
+
+                    match request with
+                    | Execute executeRequest ->
+                        if execute executeRequest then
+                            running <- false
+                    | Ping (preludePath, noPrelude, workingDirectory, environment) ->
+                        let spec =
+                            if noPrelude then
+                                Prelude.Spec.Bare
+                            elif preludePath.IsSome then
+                                Prelude.specOfOptions preludePath false
+                            else
+                                match Fsion.PreludeConfig.userPreludePathForEnvironment workingDirectory environment with
+                                | Some path -> Prelude.Spec.File(Path.GetFullPath path)
+                                | None -> Prelude.Spec.Builtin
+
+                        hooks.EnsureWarm spec
+
+                        lock sendGate (fun () -> sendResponse connection Pong)
+                    | GetStatus ->
+                        let status = hooks.Status ()
+                        lock sendGate (fun () -> sendResponseWithVersion requestVersion connection (Status status))
+                    | GetMetrics ->
+                        let metrics = hooks.Metrics ()
+                        lock sendGate (fun () -> sendResponse connection (Metrics metrics))
+                    | Shutdown ->
+                        lock sendGate (fun () -> sendResponseWithVersion requestVersion connection ShuttingDown)
+                        hooks.ClearTombstones ()
+                        hooks.Stop ()
+                        running <- false
+                    | StdinChunk _ -> ()
+                with ex ->
+                    Log.error options.LogPath ("connection error: " + ex.ToString())
+
+                    try
+                        lock sendGate (fun () -> sendResponseWithVersion requestVersion connection (Failure(ex.ToString())))
+                    with _ ->
+                        ()
+
+                    running <- false
+    finally
+        try connection.Dispose () with _ -> ()
+        try requests.CompleteAdding () with _ -> ()
+        let drained = try readerTask.Wait 2000 with _ -> false
+        if drained then
+            try requests.Dispose () with _ -> ()
+
+        if served > 0 then
+            Log.info options.LogPath ("connection served " + string served + " request(s)")
+
+let run (options: Options) (startListener: unit -> IListener) (releaseOwnership: unit -> unit) : int =
     let generationId = Guid.NewGuid().ToString("N")
     let session =
         new SessionHost(
@@ -270,6 +408,10 @@ let run (options: Options) (listener: IListener) (releaseOwnership: unit -> unit
               LogPath = options.LogPath
               Prelude = options.Prelude }
         )
+
+    // Bind the endpoint only after SessionHost is initialized so clients cannot
+    // connect to a pre-created pipe instance while acceptLoop has not started yet.
+    use listener = startListener ()
 
     let startedAt = DateTime.UtcNow
     let mutable lastActivityTicks = DateTime.UtcNow.Ticks
@@ -423,4 +565,6 @@ let run (options: Options) (listener: IListener) (releaseOwnership: unit -> unit
     while Volatile.Read(&activeRequests) > 0 && DateTime.UtcNow < drainDeadline do
         Thread.Sleep 50
     watchdog.Wait 1000 |> ignore
+    // Guarantee listener teardown runs before ownership release on every exit path.
+    stop ()
     0

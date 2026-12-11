@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <IsPackable>false</IsPackable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Output.fs" />
+    <Compile Include="MsBuild.fs" />
+    <Compile Include="Proc.fs" />
+    <Compile Include="Repo.fs" />
+    <Compile Include="Host.fs" />
+    <Compile Include="Client.fs" />
+    <Compile Include="LineEndings.fs" />
+    <Compile Include="Test.fs" />
+    <Compile Include="Gate.fs" />
+    <Compile Include="Package.fs" />
+    <Compile Include="Cli.fs" />
+  </ItemGroup>
+
+</Project>

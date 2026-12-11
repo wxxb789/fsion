@@ -9,6 +9,7 @@ Fast, Windows-first F# script execution (`fsion` zero-CRT Zig thin CLI + `fsiond
 - Converged scope and black-box testing seam: [docs/specs/2026-11-22-fsion-core-design.md](docs/specs/2026-11-22-fsion-core-design.md)
 - Active and archived goal contracts: [docs/goals/README.md](docs/goals/README.md) and [docs/goals/AGENTS.md](docs/goals/AGENTS.md)
 - Measured evidence records: [docs/evidence/](docs/evidence/)
+- Build harness commands, CI wiring, and platform guards: [.harness/README.md](.harness/README.md)
 
 ## Repository Layout
 
@@ -18,14 +19,16 @@ Fast, Windows-first F# script execution (`fsion` zero-CRT Zig thin CLI + `fsiond
 |`src/fsion-client`|Zig native exe|Standalone zero-CRT thin CLI (~70–115 KB; Windows: `kernel32.dll`+`ntdll.dll` only; Linux: static zero-libc).|
 |`src/fsiond`|CoreCLR exe|F# reactor: endpoint listener, warm collectible `FsiEvaluationSession` pool & `ProcessStateGate` (`SessionHost.fs`), `AsyncLocal` console (`Ambient.fs`), NuGet cache (`NugetCache.fs`).|
 |`tests/Fsion.Tests`|xunit (`net10.0;net11.0`)|Black-box tests driving built `fsion` over real IPC against `dotnet fsi` with per-test `FSION_PIPE`/`FSIOND_PATH` isolation.|
+|`tests/Fsion.Harness.Tests`|xunit (`net10.0;net11.0`)|Unit tests for the harness modules and a real-YAML CI-parity proof of `ci.yml`.|
 |`bench/`|python + json|Interleaved unseen-script benchmark harness (`run-bench.py`, `data.json`); generated scripts live in gitignored `bench/.work/`.|
-|`build.fsx`|F# script|Unified `gate\|client\|package` entrypoint: Zig client + MVID fingerprint injection, `dotnet test`, LF hygiene, ReadyToRun bundle + smoke test.|
+|`.harness/`|F# modules|`Proc`, `Host`, `Client`, `Test`, `LineEndings`, `Gate`, `Package`, `Cli` and `Fsion.Harness.fsproj`; the testable behavior behind `build.fsx`.|
+|`build.fsx`|F# script|Thin `dotnet fsi` dispatcher (≤40 lines) that `#load`s `.harness/` modules for `gate\|client\|package`.|
 |`.github/workflows/ci.yml`|workflow|3-OS (`windows`, `macos`, `ubuntu`) x 2-TFM (`net10.0`, `net11.0`) gate + `net10.0` packaging smoke test.|
 |`docs/plans/`, `docs/evidence/`|docs|Per-goal implementation choices and measured evidence records.|
 
 ## Commands
 
-- **Repository gate** (build Release both TFMs, build Zig `fsion` into `artifacts/publish/fsion/<tfm>/`, run `dotnet test` per TFM, check LF hygiene):
+- **Repository gate** (build Release both TFMs, build Zig `fsion` into `artifacts/publish/fsion/<tfm>/`, run product and harness `dotnet test` per TFM, check LF hygiene):
   `dotnet fsi build.fsx -- gate`
   (Pass `--framework net10.0|net11.0` or `--filter "..."` to narrow. Tests resolve `artifacts/publish/fsion/<tfm>/fsion(.exe)` and `src/fsiond/bin/Release/<tfm>/fsiond.exe`, so build before testing.)
 - **Host packaging + smoke test** (Zig client + ReadyToRun `fsiond` in `artifacts/package/fsion-<rid>-<tfm>/`, tested from a fresh temp dir without `FSIOND_PATH`):

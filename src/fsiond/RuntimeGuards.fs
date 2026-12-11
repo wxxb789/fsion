@@ -47,6 +47,15 @@ let private checkerField =
 let private tcConfigBField =
     typeof<FsiEvaluationSession>.GetField("tcConfigB", BindingFlags.Instance ||| BindingFlags.NonPublic)
 
+let private interactionProcessorField =
+    typeof<FsiEvaluationSession>.GetField("fsiInteractionProcessor", BindingFlags.Instance ||| BindingFlags.NonPublic)
+
+let private interactionStateField =
+    if isNull interactionProcessorField then
+        null
+    else
+        interactionProcessorField.FieldType.GetField("currState", BindingFlags.Instance ||| BindingFlags.NonPublic)
+
 let private fxClearStaticCaches =
     match typeof<FsiEvaluationSession>.Assembly.GetType("FSharp.Compiler.FxResolver") with
     | null -> null
@@ -251,6 +260,47 @@ let tryGetCompilerDirectoryAccessor (session: FsiEvaluationSession) : (string * 
             Some(current, fun directory -> property.SetValue(builder, directory))
         else
             None
+
+// FSI commits typecheck-only interaction state exactly as if the interaction had run. A diagnostic
+// pass must not leave declarations behind whose values were never produced, so the committed state
+// and the #cd directory are pinned and restored around it.
+let tryRunTypecheckOnly (session: FsiEvaluationSession) (action: unit -> 'T) : 'T option =
+    let builder = if isNull tcConfigBField then null else tcConfigBField.GetValue session
+
+    let processor =
+        if isNull interactionProcessorField then
+            null
+        else
+            interactionProcessorField.GetValue session
+
+    let typeCheckOnly =
+        if isNull builder then
+            null
+        else
+            builder
+                .GetType()
+                .GetProperty("typeCheckOnly", BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic)
+
+    if isNull typeCheckOnly || not typeCheckOnly.CanWrite || isNull processor || isNull interactionStateField then
+        None
+    else
+        let savedState = interactionStateField.GetValue processor
+        let savedDirectory = tryGetCompilerDirectoryAccessor session
+        let previous = typeCheckOnly.GetValue builder :?> bool
+
+        try
+            typeCheckOnly.SetValue(builder, true)
+
+            try
+                Some(action ())
+            finally
+                typeCheckOnly.SetValue(builder, previous)
+        finally
+            interactionStateField.SetValue(processor, savedState)
+
+            match savedDirectory with
+            | Some (directory, setDirectory) -> setDirectory directory
+            | None -> ()
 
 // FCS stores a TcConfigBuilder callback closure that captures the session, and FSI's own
 // process-global registrations capture an ExecutionContext whose diagnostics-logger AsyncLocal

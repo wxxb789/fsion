@@ -310,7 +310,7 @@ type SessionHost(options: SessionHostOptions) =
                             )
 
                             try
-                                let prepared = prepareExecution request
+                                let prepared = prepareExecution options.LogPath claimed.Session.Value.InteractiveChecker request
                                 disconnectToken.ThrowIfCancellationRequested()
                                 Volatile.Write(&evaluationStarted.contents, 1)
 

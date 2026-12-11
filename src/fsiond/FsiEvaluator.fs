@@ -7,6 +7,7 @@ open System.IO
 open System.Reflection
 open System.Text
 open System.Threading
+open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.Diagnostics
 open FSharp.Compiler.Interactive.Shell
 open FSharp.Compiler.Tokenization
@@ -211,45 +212,6 @@ let private mayMutateCompilerDirectory (text: string) =
     || text.IndexOf("#silentCd", StringComparison.Ordinal) >= 0
     || text.IndexOf("#load", StringComparison.Ordinal) >= 0
 
-let private firstLineMinIndent (text: string) =
-    let mutable idx = 0
-    let mutable col = 0
-    let mutable inIndent = true
-    let mutable minCol = Int32.MaxValue
-
-    while idx < text.Length do
-        let ch = text.[idx]
-
-        if ch = '\n' then
-            col <- 0
-            inIndent <- true
-            idx <- idx + 1
-        elif ch = '\r' then
-            idx <- idx + 1
-        elif inIndent && ch = ' ' then
-            col <- col + 1
-            idx <- idx + 1
-        elif inIndent && ch = '\t' then
-            col <- col + 4
-            idx <- idx + 1
-        elif inIndent then
-            if col < minCol then
-                minCol <- col
-
-            inIndent <- false
-            idx <- idx + 1
-        else
-            idx <- idx + 1
-
-    if minCol = Int32.MaxValue then 0 else minCol
-
-let private appendTrailingUnit (padded: string) =
-    if padded.TrimEnd().EndsWith("=", StringComparison.Ordinal) then
-        padded
-    else
-        let unitIndent = firstLineMinIndent padded
-        padded + "\n" + (if unitIndent > 0 then String(' ', unitIndent) else "") + "()"
-
 // EvalInteraction stops at the first top-level `;;` terminator, whereas `dotnet fsi` executes every
 // `;;`-delimited interaction in a script. Use FCS's own `FSharpSourceTokenizer` to find top-level
 // `SEMICOLON_SEMICOLON` tokens outside strings/comments/backtick identifiers/inactive `#if` blocks
@@ -260,7 +222,7 @@ let private splitInteractions (source: string) (scriptName: string) : string[] =
         source.IndexOf(";;", StringComparison.Ordinal) < 0
         && not (source.TrimStart().StartsWith(";", StringComparison.Ordinal))
     then
-        [| appendTrailingUnit source |]
+        [| source |]
     else
         let chunks = ResizeArray<string>()
         let length = source.Length
@@ -316,9 +278,8 @@ let private splitInteractions (source: string) (scriptName: string) : string[] =
                 let padNewlines = max 0 (chunkStartLines - chunkOpenIfs)
                 let prefix = openLines + (if padNewlines > 0 then String('\n', padNewlines) else "")
                 let combined = prefix + colPrefix + body
-                let withUnit = if forceEmit then combined else appendTrailingUnit combined
                 let suffix = if closeIfs > 0 then String.replicate closeIfs "\n#endif" else ""
-                chunks.Add(withUnit + suffix)
+                chunks.Add(combined + suffix)
 
             chunkStart <- nextStart
             chunkStartLines <- nextLines
@@ -394,12 +355,15 @@ let private infrastructurePrelude =
           "let fsionFsiState = FsionFsiState()\n"
           "let fsi = fsionFsiState\n"
           "exception FsionExit of int\n"
-          "let exit (code: int) : 'T =\n"
-          "    if not fsionFsiState.Exited then\n"
-          "        fsionFsiState.Exited <- true\n"
-          "        fsionFsiState.ExitCode <- code\n"
-          "        if not (isNull fsionFsiState.OnExit) then fsionFsiState.OnExit.Invoke()\n"
-          "    raise (FsionExit code)\n" ]
+          "let exit (code: int) =\n"
+          "    if true then\n"
+          "        if not fsionFsiState.Exited then\n"
+          "            fsionFsiState.Exited <- true\n"
+          "            fsionFsiState.ExitCode <- code\n"
+          "            if not (isNull fsionFsiState.OnExit) then fsionFsiState.OnExit.Invoke()\n"
+          "        raise (FsionExit code)\n"
+          "    else\n"
+          "        Microsoft.FSharp.Core.Operators.exit code\n" ]
     )
 
 let private builtinPrelude =
@@ -446,7 +410,7 @@ module Fsion =
     let json (text: string) : System.Text.Json.JsonDocument = System.Text.Json.JsonDocument.Parse text
 """
 
-let private evaluateUserPrelude (session: FsiEvaluationSession) (path: string) : Prelude.Tag * string =
+let private evaluateUserPrelude (session: FsiEvaluationSession) (logPath: string option) (path: string) : Prelude.Tag * string =
     match Prelude.readAndHashFile path with
     | None ->
         let missingTag = Prelude.Tag.File(Path.GetFullPath path, "unreadable")
@@ -462,11 +426,11 @@ let private evaluateUserPrelude (session: FsiEvaluationSession) (path: string) :
 
             session.EvalInteraction("#cd @\"" + Prelude.escapeVerbatim directory + "\"")
 
-            match NugetCache.prepare text directory path with
+            match NugetCache.prepare session.InteractiveChecker logPath text directory path with
             | Some plan ->
                 session.EvalInteraction(NugetCache.referenceBlock plan, "fsion-prelude-refs.fsx")
-                session.EvalInteraction(plan.RewrittenSource + "\n()", path)
-            | None -> session.EvalInteraction(text + "\n()", path)
+                session.EvalInteraction(plan.RewrittenSource, path)
+            | None -> session.EvalInteraction(text, path)
 
             let trackedDirectory =
                 if mayMutateCompilerDirectory text then "" else directory
@@ -479,6 +443,7 @@ let createWarmSession
     (ensureBaselineWhenIdle: bool -> unit)
     (onSessionCreated: unit -> unit)
     (failedWarmOut: WarmSession option ref)
+    (logPath: string option)
     (spec: Prelude.Spec)
     : WarmSession =
     ensureBaselineWhenIdle (match spec with Prelude.Spec.File _ -> true | _ -> false)
@@ -523,7 +488,7 @@ let createWarmSession
                     | Prelude.Spec.File path ->
                         session.EvalInteraction(infrastructurePrelude + builtinPrelude)
                         recordBuiltinWarmBaseline ()
-                        evaluateUserPrelude session path
+                        evaluateUserPrelude session logPath path
                 with
                 | PreludeEvaluationFailure (exactTag, (:? FsiCompilationException as compEx)) ->
                     let diagnostics = creationErr.ToString()
@@ -588,7 +553,7 @@ let private readUtf8File (path: string) =
     use reader = new StreamReader(stream, Encoding.UTF8, true)
     reader.ReadToEnd()
 
-let prepareExecution (request: ExecuteRequest) : PreparedSource =
+let prepareExecution (logPath: string option) (checker: FSharpChecker) (request: ExecuteRequest) : PreparedSource =
     let sourceName = if request.Mode = "stdin" then "stdin.fsx" else "eval.fsx"
 
     let sourcePath =
@@ -613,16 +578,13 @@ let prepareExecution (request: ExecuteRequest) : PreparedSource =
         else
             Some(stripLeadingBom request.Source)
 
-    let containsNuget (text: string) =
-        text.IndexOf("nuget:", StringComparison.OrdinalIgnoreCase) >= 0
-
     let rewritten =
         match loadedText with
-        | Some text when containsNuget text ->
+        | Some text ->
             let directiveSource =
                 if request.Mode = "file" && sourceExists then sourcePath else sourceName
 
-            NugetCache.prepare text scriptDirectory directiveSource
+            NugetCache.prepare checker logPath text scriptDirectory directiveSource
             |> Option.map (fun plan -> NugetCache.referenceBlock plan, plan.RewrittenSource)
         | _ -> None
 
@@ -674,8 +636,8 @@ let evaluate
 
     let mutable attemptedCode = ""
     let mutable attemptedScriptName = prepared.SourceName
+    let mutable attemptedDirectory = ""
     let mutable typesBeforeCurrentEval = 0
-    let mutable precheckedDiagnostics: ScriptDiagnostic[] option = None
 
     let evalCode (code: string) (scriptName: string) (normalizeWindowsHeader: bool) =
         let chunks = splitInteractions code scriptName
@@ -685,47 +647,15 @@ let evaluate
                 checkedSource <- true
                 attemptedCode <- chunk
                 attemptedScriptName <- scriptName
+                // An earlier interaction may have executed `#cd`; replay diagnostics from the directory
+                // this chunk actually ran in, not from the script's original directory.
+                attemptedDirectory <-
+                    match tryGetCompilerDirectoryAccessor session with
+                    | Some (directory, _) -> directory
+                    | None -> ""
                 typesBeforeCurrentEval <- emittedTypeCount ()
-                precheckedDiagnostics <- None
                 let errLenBefore = errWriter.SafeLength()
-
-                if request.IncludeDiagnostics && chunk.IndexOf("#load", StringComparison.Ordinal) >= 0 then
-                    let checkResults =
-                        let saved = Ambient.get ()
-                        Ambient.set { Out = TextWriter.Null; Error = TextWriter.Null; In = TextReader.Null }
-
-                        try
-                            let _, _, check = session.ParseAndCheckInteraction chunk
-                            check
-                        finally
-                            match saved with
-                            | Some s -> Ambient.set s
-                            | None -> Ambient.clear ()
-
-                    let hasCompileErrors =
-                        checkResults.Diagnostics
-                        |> Array.exists (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
-
-                    if hasCompileErrors then
-                        precheckedDiagnostics <-
-                            Some(
-                                checkResults.Diagnostics
-                                |> Array.map (fun diagnostic ->
-                                    let mapped = scriptDiagnostic diagnostic
-
-                                    if mapped.File.EndsWith("stdin.fsx", StringComparison.OrdinalIgnoreCase) then
-                                        { mapped with File = scriptName }
-                                    else
-                                        mapped)
-                            )
-
-                        session.EvalInteraction(chunk, scriptName, cancellationToken = cancellationToken)
-                    else
-                        typesBeforeCurrentEval <- Int32.MinValue
-                        session.EvalInteraction(chunk, scriptName, cancellationToken = cancellationToken)
-                else
-                    session.EvalInteraction(chunk, scriptName, cancellationToken = cancellationToken)
-
+                session.EvalInteraction(chunk, scriptName, cancellationToken = cancellationToken)
                 // FCS `EvalInteraction` returns without throwing on syntax/indentation errors (printing
                 // `): error FSxxxx:` without emitting any CLR types), whereas warning-only empty/stray-`;`
                 // interactions print only `warning FSxxxx:` and must stay exit 0.
@@ -764,10 +694,12 @@ let evaluate
                 else
                     changeDirectory request.WorkingDirectory
                     checkedSource <- true
+                    attemptedCode <- "#load @\"" + escapedSource + "\""
+                    attemptedScriptName <- "stdin"
 
                     try
                         try
-                            session.EvalInteraction("#load @\"" + escapedSource + "\"", "stdin")
+                            session.EvalInteraction(attemptedCode, "stdin")
                         with :? FsiCompilationException ->
                             // dotnet fsi reports the synthetic #load location as stdin(0,1); FCS uses stdin(1,1).
                             errWriter.ReplaceInBuilder("stdin(1,1): error FS0078", "stdin(0,1): error FS0078")
@@ -779,35 +711,58 @@ let evaluate
                 evalCode (defaultArg prepared.LoadedText "") prepared.SourceName false
 
     // Throwing Eval* APIs print diagnostics to the error writer but construct FsiCompilationException
-    // with ErrorInfos = None; only non-throwing APIs return structured diagnostics.
+    // with ErrorInfos = None (runtime failures throw the same type), so only a non-throwing evaluation
+    // can classify the failure and return structured diagnostics. The failing chunk is never executed
+    // twice: the diagnostic pass compiles it with the session switched to typecheck-only mode, which
+    // processes #load/#I/#cd and resolves loaded bindings against the same committed state without
+    // emitting or running code, then restores the interaction state and directory. A chunk that
+    // typechecks cleanly therefore failed at runtime and has no compile diagnostics; FS0971 is the
+    // IL-generation "Undefined value 'it'" artifact of skipping codegen, not a script error.
     let compileDiagnostics () =
-        if not checkedSource || (request.Mode = "file" && not prepared.SourceExists) then
+        if not checkedSource then
             [||]
         else
-            match precheckedDiagnostics with
-            | Some diagnostics -> diagnostics
-            | None ->
-                changeDirectory (
-                    if request.Mode = "file" && prepared.SourceExists then
-                        prepared.ScriptDirectory
+            changeDirectory (
+                if attemptedDirectory.Length > 0 then
+                    attemptedDirectory
+                elif request.Mode = "file" && prepared.SourceExists then
+                    prepared.ScriptDirectory
+                else
+                    request.WorkingDirectory
+            )
+
+            let missingTopLevelFile = request.Mode = "file" && not prepared.SourceExists
+
+            // Route "Stopped due to error" from the typecheck-only pass to TextWriter.Null so
+            // stderr stays byte-identical to the throwing pass.
+            let saved = Ambient.get ()
+            Ambient.set { Out = TextWriter.Null; Error = TextWriter.Null; In = TextReader.Null }
+
+            try
+                match
+                    tryRunTypecheckOnly session (fun () ->
+                        session.EvalInteractionNonThrowing(attemptedCode, attemptedScriptName))
+                with
+                | None -> [||]
+                | Some (_, diagnostics) ->
+                    let diagnostics =
+                        diagnostics |> Array.filter (fun diagnostic -> diagnostic.ErrorNumber <> 971)
+
+                    if diagnostics |> Array.exists (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error) then
+                        diagnostics
+                        |> Array.map (fun diagnostic ->
+                            let mapped = scriptDiagnostic diagnostic
+
+                            if missingTopLevelFile && mapped.File = "stdin" && mapped.StartLine = 1 then
+                                { mapped with StartLine = 0; EndLine = 0 }
+                            else
+                                mapped)
                     else
-                        request.WorkingDirectory
-                )
-
-                // Route "Stopped due to error" from the non-throwing pass to TextWriter.Null so
-                // stderr stays byte-identical to the throwing pass.
-                let saved = Ambient.get ()
-                Ambient.set { Out = TextWriter.Null; Error = TextWriter.Null; In = TextReader.Null }
-
-                let diagnostics =
-                    try
-                        snd (session.EvalInteractionNonThrowing(attemptedCode, attemptedScriptName))
-                    finally
-                        match saved with
-                        | Some s -> Ambient.set s
-                        | None -> Ambient.clear ()
-
-                diagnostics |> Array.map scriptDiagnostic
+                        [||]
+            finally
+                match saved with
+                | Some s -> Ambient.set s
+                | None -> Ambient.clear ()
 
     let applyExitIfTriggered () =
         if claimed.ExitedProperty.Value.GetValue state :?> bool then
@@ -837,20 +792,7 @@ let evaluate
         match applyExitIfTriggered () with
         | Some res -> res
         | None ->
-            // A failed compilation emits no CLR types for the failing interaction (and `#load`
-            // interactions pre-checked clean set `typesBeforeCurrentEval = Int32.MinValue`), so
-            // `emittedTypeCount () > typesBeforeCurrentEval` proves user IL ran without sniffing text.
-            let compiledAndEnteredRuntime =
-                match precheckedDiagnostics with
-                | Some _ -> false
-                | None -> typesBeforeCurrentEval = Int32.MinValue || emittedTypeCount () > typesBeforeCurrentEval
-
-            if
-                request.IncludeDiagnostics
-                && not compiledAndEnteredRuntime
-                && checkedSource
-                && not (request.Mode = "file" && not prepared.SourceExists)
-            then
+            if request.IncludeDiagnostics then
                 1, compileDiagnostics ()
             else
                 1, [||]

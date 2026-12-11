@@ -12,6 +12,12 @@ let private diagnosticLocations (json: string) =
     [ for diagnostic in diagnostics.EnumerateArray() ->
           diagnostic.GetProperty("file").GetString(), diagnostic.GetProperty("startLine").GetInt32() ]
 
+let private cacheEntries (directory: string) =
+    if Directory.Exists directory then
+        Directory.GetFiles(directory, "*.json")
+    else
+        [||]
+
 [<Collection("NuGet")>]
 type NugetCacheTests() =
     [<Fact>]
@@ -195,6 +201,230 @@ type NugetCacheTests() =
                 Assert.Equal(0, result.ExitCode)
                 Assert.Equal("tiny-package-ok" + Environment.NewLine, result.Stdout)
                 Assert.Equal(daemonPid, context.DaemonPid())
+            finally
+                purgeDependencyManagerCache packageId
+                tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
+    member _.``nuget directive text inside string literals is preserved without resolving or caching`` () =
+        withContext "nuget-string-literals" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-string-cache"
+            let packageId = uniquePackageId "fsionstring"
+            let packagesDirectory = Path.Combine(directory, "packages")
+
+            try
+                let feed = createTinyPackage directory packageId
+                writeNugetConfig directory feed
+                writeFile directory "expected-content.txt" ("\n#r \"nuget: " + packageId + ", 1.0.0\"\n")
+
+                writeFile
+                    directory
+                    "literals.fsx"
+                    (String.concat
+                        "\n"
+                        [ "let c, s = '\"', \"\"\""
+                          "#r \"nuget: " + packageId + ", 1.0.0\""
+                          "\"\"\""
+                          "let raw = $$\"\"\""
+                          "#r \"nuget: " + packageId + ", 1.0.0\""
+                          "\"\"\""
+                          "let expected = System.IO.File.ReadAllText(System.IO.Path.Combine(__SOURCE_DIRECTORY__, \"expected-content.txt\"))"
+                          "printfn \"%d|%b|%b|%b|%b\" (int c) (s = expected) (raw = expected) (s.Contains \"nuget:\") (raw.Contains \"nuget:\")" ])
+
+                let result =
+                    context.Run(
+                        [ "literals.fsx" ],
+                        timeoutMs = 180000,
+                        extraEnv = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", packagesDirectory ])
+
+                Assert.Equal(0, result.ExitCode)
+                Assert.Equal("34|true|true|true|true" + Environment.NewLine, result.Stdout)
+                Assert.Equal("", result.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+                Assert.False(Directory.Exists packagesDirectory, "a nuget directive inside a string literal was resolved")
+            finally
+                purgeDependencyManagerCache packageId
+                tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
+    member _.``nuget directives inside an inactive conditional are skipped without restoring`` () =
+        withContext "nuget-inactive-conditional" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-conditional-cache"
+            let packageId = uniquePackageId "fsionconditional"
+            let missingPackageId = uniquePackageId "fsionmissingpkg"
+            let packagesDirectory = Path.Combine(directory, "packages")
+
+            try
+                let feed = createTinyPackage directory packageId
+                writeNugetConfig directory feed
+
+                writeFile
+                    directory
+                    "inactive.fsx"
+                    ("#if !INTERACTIVE\n#r \"nuget: " + packageId + ", 1.0.0\"\n#endif\nprintfn \"skipped-ok\"\n")
+
+                let result =
+                    context.Run(
+                        [ "inactive.fsx" ],
+                        timeoutMs = 180000,
+                        extraEnv = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", packagesDirectory ])
+
+                Assert.Equal(0, result.ExitCode)
+                Assert.Equal("skipped-ok" + Environment.NewLine, result.Stdout)
+                Assert.Equal("", result.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+                Assert.False(Directory.Exists packagesDirectory, "an inactive nuget directive was resolved")
+
+                writeFile
+                    directory
+                    "inactive_missing.fsx"
+                    ("#if !INTERACTIVE\n#r \"nuget: " + missingPackageId + ", 1.0.0\"\n#endif\nprintfn \"missing-skipped-ok\"\n")
+
+                let missing =
+                    context.Run(
+                        [ "inactive_missing.fsx" ],
+                        timeoutMs = 120000,
+                        extraEnv = [ "FSION_CACHE_DIR", cacheDirectory ])
+
+                Assert.Equal(0, missing.ExitCode)
+                Assert.Equal("missing-skipped-ok" + Environment.NewLine, missing.Stdout)
+                Assert.Equal("", missing.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+            finally
+                purgeDependencyManagerCache packageId
+                purgeDependencyManagerCache missingPackageId
+                tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
+    member _.``a failed nuget resolution keeps daemon log lines out of script stderr`` () =
+        withContext "nuget-log-isolation" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-log-cache"
+            let packagesDirectory = Path.Combine(directory, "packages")
+            let emptyFeed = createTempDir "nuget-empty-feed"
+            let packageId = uniquePackageId "fsionnosuchpkg"
+
+            try
+                writeNugetConfig directory emptyFeed
+
+                writeFile
+                    directory
+                    "missing-package.fsx"
+                    ("#r \"nuget: " + packageId + ", 1.0.0\"\nprintfn \"unreachable\"\n")
+
+                let result =
+                    context.Run(
+                        [ "missing-package.fsx" ],
+                        timeoutMs = 240000,
+                        extraEnv =
+                            [ "FSIOND_LOG", null
+                              "FSION_CACHE_DIR", cacheDirectory
+                              "NUGET_PACKAGES", packagesDirectory ])
+
+                Assert.Equal(1, result.ExitCode)
+                Assert.Equal("", result.Stdout)
+                Assert.Contains(packageId, result.Stderr)
+                Assert.DoesNotContain("[error] nuget resolution failed:", result.Stderr)
+                Assert.DoesNotContain("[error]", result.Stderr)
+                Assert.DoesNotContain("[info]", result.Stderr)
+                Assert.DoesNotMatch(@"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", result.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+            finally
+                purgeDependencyManagerCache packageId
+                tryDeleteDirectory emptyFeed
+                tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
+    member _.``an uppercase #R nuget directive stays a compiler warning and is not intercepted`` () =
+        withContext "nuget-uppercase-directive" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-uppercase-cache"
+            let packageId = uniquePackageId "fsionuppercase"
+            let packagesDirectory = Path.Combine(directory, "packages")
+
+            try
+                let feed = createTinyPackage directory packageId
+                writeNugetConfig directory feed
+                writeFile directory "uppercase.fsx" ("#R \"nuget: " + packageId + ", 1.0.0\"\nprintfn \"ok\"\n")
+
+                let result =
+                    context.Run(
+                        [ "uppercase.fsx" ],
+                        timeoutMs = 180000,
+                        extraEnv = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", packagesDirectory ])
+
+                let expected = runFsi directory [ "uppercase.fsx" ] None
+                Assert.Equal(0, result.ExitCode)
+                Assert.Equal("ok" + Environment.NewLine, result.Stdout)
+                Assert.Contains("warning FS3353", result.Stderr)
+                Assert.Equal(expected.Stderr, result.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+                Assert.False(Directory.Exists packagesDirectory, "an uppercase #R directive was intercepted")
+            finally
+                purgeDependencyManagerCache packageId
+                tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
+    member _.``a mixed-case nuget package key is left to the compiler's own dependency manager`` () =
+        withContext "nuget-mixedcase-key" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-mixedcase-cache"
+            let packageId = uniquePackageId "fsionmixedcase"
+            let packagesDirectory = Path.Combine(directory, "packages")
+
+            try
+                let feed = createTinyPackage directory packageId
+                writeNugetConfig directory feed
+                writeFile directory "mixedcase.fsx" ("#r \"NuGet: " + packageId + ", 1.0.0\"\nprintfn \"ok\"\n")
+
+                let result =
+                    context.Run(
+                        [ "mixedcase.fsx" ],
+                        timeoutMs = 180000,
+                        extraEnv = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", packagesDirectory ])
+
+                Assert.Equal(1, result.ExitCode)
+                Assert.Equal("", result.Stdout)
+                Assert.Contains("FS0998", result.Stderr)
+                Assert.Contains("NuGet", result.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+                Assert.False(Directory.Exists packagesDirectory, "a mixed-case package key was intercepted")
+            finally
+                purgeDependencyManagerCache packageId
+                tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
+    member _.``a nuget directive inside a named module is not intercepted and keeps its error line`` () =
+        withContext "nuget-named-module" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-module-cache"
+            let packageId = uniquePackageId "fsionmodule"
+            let packagesDirectory = Path.Combine(directory, "packages")
+
+            try
+                let feed = createTinyPackage directory packageId
+                writeNugetConfig directory feed
+
+                writeFile
+                    directory
+                    "named_module.fsx"
+                    ("module M\n#r \"nuget: " + packageId + ", 1.0.0\"\nprintfn \"ok\"\n")
+
+                let environment = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", packagesDirectory ]
+                let result = context.Run([ "named_module.fsx" ], timeoutMs = 180000, extraEnv = environment)
+                let expected = runFsi directory [ "named_module.fsx" ] None
+
+                Assert.Equal(1, result.ExitCode)
+                Assert.Contains("named_module.fsx(2,1): error FS0010", result.Stderr)
+                Assert.Equal(expected.Stderr, result.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+                Assert.False(Directory.Exists packagesDirectory, "a nuget directive inside a named module was intercepted")
+
+                let json = context.Run([ "--json"; "named_module.fsx" ], timeoutMs = 120000, extraEnv = environment)
+                Assert.Equal(1, json.ExitCode)
+                use document = JsonDocument.Parse json.Stdout
+                let diagnostics = document.RootElement.GetProperty("diagnostics")
+                Assert.True(diagnostics.GetArrayLength() > 0, "the named-module error produced no diagnostics")
+                let diagnostic = diagnostics.[0]
+                Assert.Equal("FS0010", diagnostic.GetProperty("code").GetString())
+                Assert.Equal(2, diagnostic.GetProperty("startLine").GetInt32())
+                Assert.Equal(0, diagnostic.GetProperty("startColumn").GetInt32())
             finally
                 purgeDependencyManagerCache packageId
                 tryDeleteDirectory cacheDirectory)

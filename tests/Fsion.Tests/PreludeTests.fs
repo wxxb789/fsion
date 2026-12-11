@@ -478,7 +478,7 @@ type PreludeConcurrencyTests() =
             writeFile
                 directory
                 "prelude.fsx"
-                (sprintf "System.IO.File.WriteAllText(@\"%s\", \"1\")\nwhile not (System.IO.File.Exists(@\"%s\")) do System.Threading.Thread.Sleep 20\nfailwith \"stale-v1-boom\"\n" failEntered failRelease)
+                (sprintf "System.IO.File.WriteAllText(@\"%s\", \"1\")\nwhile not (System.IO.File.Exists(@\"%s\")) do System.Threading.Thread.Sleep 20\ndo failwith \"stale-v1-boom\"\n" failEntered failRelease)
 
             let staleWarmup =
                 System.Threading.Tasks.Task.Run(fun () ->
@@ -503,7 +503,7 @@ type PreludeConcurrencyTests() =
             Assert.True(v2Run.ExitCode = 0, v2Run.Stderr)
             Assert.Equal("v2-ok", v2Run.Stdout)
 
-            writeFile directory "prelude.fsx" "failwith \"bg-broken\"\n"
+            writeFile directory "prelude.fsx" "do failwith \"bg-broken\"\n"
             let brokenWarm = context.Run([ "--pool-size"; "1"; "--prelude"; preludePath; "warmup" ], timeoutMs = 120000)
             Assert.Equal(1, brokenWarm.ExitCode)
             let statusBroken = context.Run([ "daemon"; "status" ], timeoutMs = 30000)
@@ -805,7 +805,7 @@ type PreludeConcurrencyTests() =
                         directory
                         "p0-fail.fsx"
                         (sprintf
-                            "type P0FailFin() =\n    override _.Finalize() =\n        System.IO.File.WriteAllText(@\"%s\", \"1\")\n        while not (System.IO.File.Exists(@\"%s\")) do System.Threading.Thread.Sleep 20\nlet mutable p0Holder : obj = box (P0FailFin())\np0Holder <- null\nSystem.GC.Collect()\nfailwith \"p0-fail-boom\"\n"
+                            "type P0FailFin() =\n    override _.Finalize() =\n        System.IO.File.WriteAllText(@\"%s\", \"1\")\n        while not (System.IO.File.Exists(@\"%s\")) do System.Threading.Thread.Sleep 20\nlet mutable p0Holder : obj = box (P0FailFin())\np0Holder <- null\nSystem.GC.Collect()\ndo failwith \"p0-fail-boom\"\n"
                             p0FailEntered
                             p0FailRelease)
                     let p0FailWarm =
@@ -1080,7 +1080,7 @@ type PreludeConcurrencyTests() =
                     System.Threading.Thread.Sleep 25
                 Assert.True(File.Exists v1Entered, "V1 prelude never entered evaluation")
 
-                writeFile directory "mid-edit.fsx" "failwith \"broken-v2\"\n"
+                writeFile directory "mid-edit.fsx" "do failwith \"broken-v2\"\n"
                 let warmV2Task =
                     System.Threading.Tasks.Task.Run(fun () ->
                         runProcess Fsion.Tests.TestInfra.fsionBinary [ "--pool-size"; "1"; "--prelude"; editPrelude; "warmup" ] directory editEnv None 120000)

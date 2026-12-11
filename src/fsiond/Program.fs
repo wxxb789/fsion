@@ -168,6 +168,7 @@ let private runDaemon (options: Options) (releaseOwnership: unit -> unit) =
 
 [<EntryPoint>]
 let main argv =
+    Log.initialize ()
     detachPosixSession ()
     Ambient.install ()
     initializeProcessCaches ()

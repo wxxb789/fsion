@@ -25,12 +25,17 @@ For physical constraints and explicit non-goals, see [docs/core-design.md](core-
 
 - **Console routing (`src/fsiond/Ambient.fs`)**:
   - Install `AsyncLocal`-routed `Console.Out`/`Console.Error`/`Console.In` once at daemon startup; each run binds per-run `StringWriter`s in the ambient context. Never call `Console.SetOut`/`SetError` per run on a shared session.
+- **Daemon log isolation (`src/fsiond/Log.fs`)**:
+  - `Log` binds `Console.OpenStandardError()` once (`Log.initialize ()`, before `Ambient.install ()`) and never reads `Console.Error`, so daemon `[info]`/`[error]` records can never reach a run's captured `stderr`.
+  - `--log` / `FSIOND_LOG` plumbing routes NuGet cache and resolution diagnostics to that file; a detached daemon without a log writes to the OS stderr handle (NUL).
 - **ProcessStateGate (`src/fsiond/ProcessStateGate.fs`)**:
   - Same-cwd, same-environment turns share a `ProcessStateGate` epoch. Different epochs serialize with fair FIFO turn ordering, honoring disconnect cancellation and `--timeout`.
   - Reconciles changed environment keys at the next epoch instead of restoring the baseline on every reply; the final turn restores daemon cwd before replying.
   - Detects nested same-daemon conflicting-epoch calls via `FSION_ACTIVE_ENDPOINT` / `FSION_ACTIVE_RUN_ID`.
 - **File-mode evaluation (`src/fsiond/FsiEvaluator.fs`)**:
   - Reads UTF-8 source directly and evaluates through `EvalInteraction(chunk, sourcePath)` using FCS `FSharpSourceTokenizer` to split top-level `;;` interactions with exact line/column preservation and Windows `file.fsx(line,col): ` diagnostic-header normalization (avoiding `EvalScript`'s ~25–30 ms synthetic `#load` wrapper).
+  - User source is never rewritten: no synthetic `()` suffix, no compiler-directive pre-pass. A trailing `exit <n>` typechecks because the prelude `exit` unifies with `Microsoft.FSharp.Core.Operators.exit` (`DefaultsTo(0, obj)`).
+  - `--json` diagnostics come from one typecheck-only `EvalInteractionNonThrowing` pass over the failing chunk: no code generation or user code runs, `#load`/`#I`/`#cd` are processed and loaded bindings resolve against the same committed state, and the interaction state and directory are restored afterwards (FS0971, the IL-generation artifact of skipping codegen, is dropped). A chunk that typechecks cleanly failed at runtime and reports no diagnostics, so compile failures keep FCS's own `FS0078`/`FS0001` codes unchanged and missing top-level files and `#load` targets report `FS0078` exactly once.
   - `Settings` disables `ShowDeclarationValues`, `ShowIEnumerable`, and `ShowProperties` (skipping per-binding reflection formatting).
   - `CompilerDirectory` skips redundant `#cd` interactions (invalidated on `#cd`/`#silentCd`/`#load`).
 - **Warm pool replenishment & oneshot (`src/fsiond/SessionPool.fs`, `src/fsiond/SessionHost.fs`)**:
@@ -90,8 +95,9 @@ For physical constraints and explicit non-goals, see [docs/core-design.md](core-
   - `--no-prelude` evaluates only the infrastructure prelude.
   - A user `prelude.fsx` is evaluated as an interaction from its own directory after the built-in module (FSI `EvalScript` bindings do not survive into later interactions).
 - **NuGet directive cache (`src/fsiond/NugetCache.fs`)**:
-  - Extracts top-level `#r "nuget: ..."` lines with a string/comment-aware scanner, keys a JSON cache under `FSION_CACHE_DIR` (default `%LOCALAPPDATA%/fsion/nuget-cache`, `$XDG_CACHE_HOME/fsion/nuget-cache` elsewhere) by `(TFM, RID, normalized directives, nuget.config fingerprint)`.
-  - Resolves misses via `FSharp.Compiler.DependencyManager.DependencyProvider`; feeds hits as `#r`/`#I` lines with directive lines blanked in place (preserving line numbers). User preludes go through the same path during session creation.
+  - Extracts active top-level `#r "nuget: ..."` directives (case-sensitive `#r`, anonymous module only) from the official FCS syntax tree (`FSharpChecker.ParseFile` with `INTERACTIVE` defines) and only rewrites a leading, unconditional run of them; every other case is left to FSI's own resolution rather than a private scanner.
+  - Keys a JSON cache under `FSION_CACHE_DIR` (default `%LOCALAPPDATA%/fsion/nuget-cache`, `$XDG_CACHE_HOME/fsion/nuget-cache` elsewhere) by `(TFM, RID, normalized directives, nuget.config fingerprint)`.
+  - Resolves misses via `FSharp.Compiler.DependencyManager.DependencyProvider`; feeds hits as `#r`/`#I` lines and blanks each matched directive range in place with spaces (newlines and columns preserved). User preludes go through the same path during session creation.
   - Known limit: native library probing on cache hits is registered as `#I` directories; a package with native assets is code-reviewed, not black-box tested.
 
 ## 6. Piped Stdin, Caught-Exit & Global State Guards

@@ -636,6 +636,7 @@ let evaluate
 
     let mutable attemptedCode = ""
     let mutable attemptedScriptName = prepared.SourceName
+    let mutable attemptedDirectory = ""
     let mutable typesBeforeCurrentEval = 0
 
     let evalCode (code: string) (scriptName: string) (normalizeWindowsHeader: bool) =
@@ -646,6 +647,12 @@ let evaluate
                 checkedSource <- true
                 attemptedCode <- chunk
                 attemptedScriptName <- scriptName
+                // An earlier interaction may have executed `#cd`; replay diagnostics from the directory
+                // this chunk actually ran in, not from the script's original directory.
+                attemptedDirectory <-
+                    match tryGetCompilerDirectoryAccessor session with
+                    | Some (directory, _) -> directory
+                    | None -> ""
                 typesBeforeCurrentEval <- emittedTypeCount ()
                 let errLenBefore = errWriter.SafeLength()
                 session.EvalInteraction(chunk, scriptName, cancellationToken = cancellationToken)
@@ -716,7 +723,9 @@ let evaluate
             [||]
         else
             changeDirectory (
-                if request.Mode = "file" && prepared.SourceExists then
+                if attemptedDirectory.Length > 0 then
+                    attemptedDirectory
+                elif request.Mode = "file" && prepared.SourceExists then
                     prepared.ScriptDirectory
                 else
                     request.WorkingDirectory

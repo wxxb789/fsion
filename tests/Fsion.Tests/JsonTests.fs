@@ -129,6 +129,25 @@ type JsonTests() =
             Assert.Equal(0, root.GetProperty("diagnostics").GetArrayLength()))
 
     [<Fact>]
+    member _.``a runtime failure after #cd in an earlier interaction keeps diagnostics empty`` () =
+        withContext "json-cd-interaction-runtime" (fun context directory ->
+            writeFile directory "sub/good.fsx" "module Good\n\nlet x = 42\n"
+
+            writeFile
+                directory
+                "cd_interaction.fsx"
+                "#cd \"sub\";;\n#load \"good.fsx\"\nopen Good\nprintfn \"%d\" x\ndo failwith \"boom\"\n"
+
+            let result = context.Run([ "--json"; "cd_interaction.fsx" ], timeoutMs = 120000)
+            Assert.Equal(1, result.ExitCode)
+            use document = parseSingleJson result.Stdout
+            let root = document.RootElement
+            Assert.Equal(1, root.GetProperty("exitCode").GetInt32())
+            Assert.Equal("42" + Environment.NewLine, root.GetProperty("stdout").GetString())
+            Assert.Contains("boom", root.GetProperty("stderr").GetString())
+            Assert.Equal(0, root.GetProperty("diagnostics").GetArrayLength()))
+
+    [<Fact>]
     member _.``missing scripts and missing #load files report FS0078 in diagnostics`` () =
         withContext "json-missing-fs0078" (fun context directory ->
             let missing = context.Run([ "--json"; "missing.fsx" ], timeoutMs = 120000)

@@ -6,10 +6,13 @@ const protocol = @import("protocol.zig");
 const json = @import("json.zig");
 const win = if (common.is_windows) @import("win32.zig") else struct {};
 const posix = if (!common.is_windows) @import("posix.zig") else struct {};
+const wtransport = if (common.is_windows) @import("wintransport.zig") else struct {};
 
 const is_windows = common.is_windows;
 const Buf = common.Buf;
-const Conn = if (is_windows) win.HANDLE else i32;
+const RawConn = if (is_windows) win.HANDLE else i32;
+const Conn = if (is_windows) wtransport.Connection else posix.Connection;
+const StdinFeed = if (is_windows) wtransport.StdinPump else posix.StdinPending;
 
 const EnvSlice = if (is_windows) void else [:null]const ?[*:0]const u8;
 
@@ -29,8 +32,13 @@ fn writeStderr(s: []const u8) void {
     if (is_windows) win.writeStderr(s) else posix.writeStderr(s);
 }
 
-fn closeConn(c: Conn) void {
+fn closeRaw(c: RawConn) void {
     if (is_windows) _ = win.CloseHandle(c) else posix.closeFd(c);
+}
+
+fn adoptConn(raw: RawConn) ?Conn {
+    if (is_windows) return wtransport.Connection.init(raw);
+    return posix.Connection.init(raw);
 }
 
 fn getEnvVal(env_block: EnvSlice, name: []const u8) ?[]u8 {
@@ -219,7 +227,7 @@ fn emitExecution(options: cli.Options, elapsed_ms: f64, res: protocol.ExecutionR
 }
 
 const ConnectOutcome = union(enum) {
-    connected: Conn,
+    connected: RawConn,
     not_found,
     security_rejected,
 };
@@ -348,7 +356,7 @@ fn spawnDaemon(
 }
 
 const EnsureResult = union(enum) {
-    connected: Conn,
+    connected: RawConn,
     err: []const u8,
 };
 
@@ -362,6 +370,19 @@ fn ensureDaemon(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]cons
     if (is_windows) {
         var lock = win.AutoStartLock.acquire(endpoint, 5000);
         defer lock.release();
+        return startUnderLease(env_block, options, prelude_path, endpoint, lock.acquired, false);
+    } else {
+        var lock = posix.AutoStartLock.acquire(env_block, endpoint, 5000);
+        defer lock.release();
+        return startUnderLease(env_block, options, prelude_path, endpoint, lock.acquired, lock.refused);
+    }
+}
+
+// The lease owner re-probes and spawns; every waiter only connects, so a cold
+// burst starts one fsiond and a failed lease acquisition never spawns.
+fn startUnderLease(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]const u8, endpoint: []const u8, acquired: bool, refused: bool) EnsureResult {
+    if (refused) return .{ .err = securityRefusedMessage() };
+    if (acquired) {
         switch (connectWithTimeout(env_block, endpoint, 100)) {
             .connected => |c| return .{ .connected = c },
             .security_rejected => return .{ .err = securityRefusedMessage() },
@@ -370,31 +391,22 @@ fn ensureDaemon(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]cons
         spawnDaemon(env_block, resolveIdleTtl(env_block, options), resolveSessionTtl(env_block, options), options, prelude_path, endpoint) catch |e| {
             return .{ .err = if (e == error.DaemonNotFound) "fsiond was not found next to fsion; set FSIOND_PATH" else "failed to start fsiond" };
         };
-        return switch (connectWithTimeout(env_block, endpoint, 30000)) {
-            .connected => |c| .{ .connected = c },
-            .security_rejected => .{ .err = securityRefusedMessage() },
-            .not_found => .{ .err = "timed out waiting for fsiond to start" },
-        };
-    } else {
-        spawnDaemon(env_block, resolveIdleTtl(env_block, options), resolveSessionTtl(env_block, options), options, prelude_path, endpoint) catch |e| {
-            return .{ .err = if (e == error.DaemonNotFound) "fsiond was not found next to fsion; set FSIOND_PATH" else "failed to start fsiond" };
-        };
-        return switch (connectWithTimeout(env_block, endpoint, 60000)) {
-            .connected => |c| .{ .connected = c },
-            .security_rejected => .{ .err = securityRefusedMessage() },
-            .not_found => .{ .err = "timed out waiting for fsiond to start" },
-        };
     }
+    return switch (connectWithTimeout(env_block, endpoint, 30000)) {
+        .connected => |c| .{ .connected = c },
+        .security_rejected => .{ .err = securityRefusedMessage() },
+        .not_found => .{ .err = "timed out waiting for fsiond to start" },
+    };
 }
 
 const Delivery = union(enum) {
     not_delivered,
     no_response,
     deadline_expired: i32,
-    delivered: struct { resp: protocol.Response, raw_buf: []u8, diags: []protocol.Diagnostic },
+    delivered: struct { resp: protocol.Response, diags: []protocol.Diagnostic },
 };
 
-fn sendAndReceiveImpl(conn: Conn, frame: []const u8, timeout_ms: ?i32, allow_stdin: bool) Delivery {
+fn sendAndReceiveImpl(conn: *Conn, frame: []const u8, timeout_ms: ?i32, allow_stdin: bool) Delivery {
     const deadline_ns: ?i64 = if (timeout_ms) |t| blk: {
         if (t <= 0) break :blk null;
         // Last-resort client safety net matching Program.fs: timeoutMs + 30000ms.
@@ -402,123 +414,39 @@ fn sendAndReceiveImpl(conn: Conn, frame: []const u8, timeout_ms: ?i32, allow_std
         break :blk nowNs() + wait_ms * 1_000_000;
     } else null;
 
-    if (is_windows) {
-        const read_ev = win.createManualEvent() orelse return .not_delivered;
-        defer _ = win.CloseHandle(read_ev);
-        const write_ev = win.createManualEvent() orelse return .not_delivered;
-        defer _ = win.CloseHandle(write_ev);
-        const stdin_write_ev = win.createManualEvent() orelse return .not_delivered;
-        defer _ = win.CloseHandle(stdin_write_ev);
-        const stdin_wake_ev = win.createAutoEvent() orelse return .not_delivered;
-        defer _ = win.CloseHandle(stdin_wake_ev);
+    if (!conn.writeAll(frame)) return .not_delivered;
 
-        if (!win.writeAllPipe(conn, write_ev, frame)) return .not_delivered;
+    var stdin_feed = StdinFeed{};
+    defer stdin_feed.stop();
 
-        var stdin_worker = win.StdinWorker.init(conn, stdin_write_ev, stdin_wake_ev);
-        defer stdin_worker.stop();
+    while (true) {
+        const st = conn.readFrame(deadline_ns, &stdin_feed);
+        if (st == .timed_out) return .{ .deadline_expired = timeout_ms orelse 0 };
+        if (st == .eof) return .no_response;
 
-        var resp_buf: []u8 = &.{};
-        while (true) {
-            const st = win.readFramePipe(conn, read_ev, &resp_buf, deadline_ns);
-            if (st == .timed_out) {
-                if (resp_buf.len > 0) common.osFree(resp_buf);
-                return .{ .deadline_expired = timeout_ms orelse 0 };
-            }
-            if (st == .eof) {
-                if (resp_buf.len > 0) common.osFree(resp_buf);
-                return .no_response;
-            }
-            var diags: []protocol.Diagnostic = &.{};
-            const resp = protocol.parseResponse(resp_buf, &diags);
-            switch (resp) {
-                .stdin_read_request => |raw_max| {
-                    if (!allow_stdin) {
-                        var eof_chunk = protocol.buildStdinChunkFrame(&.{}, true);
-                        const ok = win.writeAllPipe(conn, write_ev, eof_chunk.slice());
-                        eof_chunk.deinit();
-                        if (!ok) {
-                            if (resp_buf.len > 0) common.osFree(resp_buf);
-                            return .no_response;
-                        }
-                        continue;
-                    }
-                    const clamped: usize = if (raw_max <= 0) 4096 else @min(@as(usize, @intCast(raw_max)), 65536);
-                    if (!stdin_worker.enqueue(clamped)) {
-                        if (resp_buf.len > 0) common.osFree(resp_buf);
-                        return .no_response;
-                    }
-                    continue;
-                },
-                .invalid => {
-                    protocol.freeDiagnostics(diags);
-                    if (resp_buf.len > 0) common.osFree(resp_buf);
-                    return .no_response;
-                },
-                else => return .{ .delivered = .{ .resp = resp, .raw_buf = resp_buf, .diags = diags } },
-            }
-        }
-    } else {
-        if (!posix.writeFd(conn, frame)) return .not_delivered;
-        var resp_buf: []u8 = &.{};
-        var posix_stdin_pending: usize = 0;
-        while (true) {
-            if (allow_stdin and posix_stdin_pending > 0) {
-                const ready = posix.pollConnOrStdin(conn, true, deadline_ns);
-                if ((ready & 4) != 0) {
-                    if (resp_buf.len > 0) common.osFree(resp_buf);
-                    return .{ .deadline_expired = timeout_ms orelse 0 };
-                }
-                if ((ready & 2) != 0 and (ready & 1) == 0) {
-                    const tmp = common.osAlloc(posix_stdin_pending);
-                    const rc = posix.readFdSome(0, tmp);
-                    const got: usize = if (rc > 0) @intCast(rc) else 0;
-                    var chunk = protocol.buildStdinChunkFrame(tmp[0..got], got == 0);
-                    _ = posix.writeFd(conn, chunk.slice());
-                    chunk.deinit();
-                    common.osFree(tmp);
-                    posix_stdin_pending = 0;
+        var diags: []protocol.Diagnostic = &.{};
+        const resp = protocol.parseResponse(conn.frameData(), &diags);
+        switch (resp) {
+            .stdin_read_request => |raw_max| {
+                if (!allow_stdin) {
+                    var eof_chunk = protocol.buildStdinChunkFrame(&.{}, true);
+                    defer eof_chunk.deinit();
+                    if (!conn.writeAll(eof_chunk.slice())) return .no_response;
                     continue;
                 }
-            }
-            const st = posix.readFrameFd(conn, &resp_buf, deadline_ns);
-            if (st == .timed_out) {
-                if (resp_buf.len > 0) common.osFree(resp_buf);
-                return .{ .deadline_expired = timeout_ms orelse 0 };
-            }
-            if (st == .eof) {
-                if (resp_buf.len > 0) common.osFree(resp_buf);
+                const clamped: usize = if (raw_max <= 0) 4096 else @min(@as(usize, @intCast(raw_max)), 65536);
+                if (!stdin_feed.request(clamped)) return .no_response;
+            },
+            .invalid => {
+                protocol.freeDiagnostics(diags);
                 return .no_response;
-            }
-            var diags: []protocol.Diagnostic = &.{};
-            const resp = protocol.parseResponse(resp_buf, &diags);
-            switch (resp) {
-                .stdin_read_request => |raw_max| {
-                    if (!allow_stdin) {
-                        var eof_chunk = protocol.buildStdinChunkFrame(&.{}, true);
-                        const ok = posix.writeFd(conn, eof_chunk.slice());
-                        eof_chunk.deinit();
-                        if (!ok) {
-                            if (resp_buf.len > 0) common.osFree(resp_buf);
-                            return .no_response;
-                        }
-                        continue;
-                    }
-                    const clamped: usize = if (raw_max <= 0) 4096 else @min(@as(usize, @intCast(raw_max)), 65536);
-                    posix_stdin_pending = clamped;
-                    continue;
-                },
-                .invalid => {
-                    protocol.freeDiagnostics(diags);
-                    if (resp_buf.len > 0) common.osFree(resp_buf);
-                    return .no_response;
-                },
-                else => return .{ .delivered = .{ .resp = resp, .raw_buf = resp_buf, .diags = diags } },
-            }
+            },
+            else => return .{ .delivered = .{ .resp = resp, .diags = diags } },
         }
     }
 }
 
-fn sendAndReceive(conn: Conn, frame: []const u8, timeout_ms: ?i32) Delivery {
+fn sendAndReceive(conn: *Conn, frame: []const u8, timeout_ms: ?i32) Delivery {
     return sendAndReceiveImpl(conn, frame, timeout_ms, true);
 }
 const StdinLineReader = struct {
@@ -615,6 +543,10 @@ fn runBatch(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]con
 
     var reader = StdinLineReader{};
     defer reader.deinit();
+
+    var conn: Conn = undefined;
+    var conn_live = false;
+    defer if (conn_live) conn.deinit();
 
     var reenabled_resolved = false;
     var reenabled_prelude: ?[]const u8 = null;
@@ -766,42 +698,58 @@ fn runBatch(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]con
         var attempt: usize = 0;
         var delivered = false;
         while (attempt < 2 and !delivered) : (attempt += 1) {
-            const conn: Conn = blk: {
-                if (attempt == 0) {
-                    switch (connectOnce(env_block, endpoint)) {
+            if (!conn_live) {
+                const raw: RawConn = blk: {
+                    if (attempt == 0) {
+                        switch (connectOnce(env_block, endpoint)) {
+                            .connected => |c| break :blk c,
+                            .security_rejected => {
+                                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                                emitBatchError(item.id, elapsed_ms, securityRefusedMessage());
+                                delivered = true;
+                                break :blk undefined;
+                            },
+                            .not_found => {},
+                        }
+                    }
+                    switch (ensureDaemon(env_block, base_options, eff_prelude, endpoint)) {
                         .connected => |c| break :blk c,
-                        .security_rejected => {
+                        .err => |msg| {
                             const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
-                            emitBatchError(item.id, elapsed_ms, securityRefusedMessage());
+                            emitBatchError(item.id, elapsed_ms, msg);
                             delivered = true;
                             break :blk undefined;
                         },
-                        .not_found => {},
                     }
-                }
-                switch (ensureDaemon(env_block, base_options, eff_prelude, endpoint)) {
-                    .connected => |c| break :blk c,
-                    .err => |msg| {
-                        const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
-                        emitBatchError(item.id, elapsed_ms, msg);
-                        delivered = true;
-                        break :blk undefined;
-                    },
-                }
-            };
-            if (delivered) break;
+                };
+                if (delivered) break;
+                conn = adoptConn(raw) orelse {
+                    closeRaw(raw);
+                    const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                    emitBatchError(item.id, elapsed_ms, "failed to prepare the IPC connection");
+                    delivered = true;
+                    break;
+                };
+                conn_live = true;
+            }
 
-            const delivery = sendAndReceiveImpl(conn, frame.slice(), eff_timeout, false);
-            closeConn(conn);
-            if (delivery == .not_delivered and attempt == 0) continue;
+            const delivery = sendAndReceiveImpl(&conn, frame.slice(), eff_timeout, false);
+            if (delivery == .not_delivered) {
+                // The daemon may have retired between items; reconnect once.
+                conn.deinit();
+                conn_live = false;
+                if (attempt == 0) continue;
+            } else if (delivery == .no_response or delivery == .deadline_expired) {
+                // A half-read frame or an expired deadline leaves the stream
+                // out of sync: never reuse this connection for the next item.
+                conn.deinit();
+                conn_live = false;
+            }
 
             const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
             switch (delivery) {
                 .delivered => |del| {
-                    defer {
-                        protocol.freeDiagnostics(del.diags);
-                        if (del.raw_buf.len > 0) common.osFree(del.raw_buf);
-                    }
+                    defer protocol.freeDiagnostics(del.diags);
                     switch (del.resp) {
                         .executed => |ex| emitBatchLine(item.id, elapsed_ms, ex),
                         .failure => |msg| emitBatchError(item.id, elapsed_ms, msg),
@@ -835,27 +783,30 @@ fn runBatch(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]con
 fn sendControlWithFallback(env_block: EnvSlice, endpoint: []const u8, is_shutdown: bool) ?struct { resp: protocol.Response, raw_buf: []u8, diags: []protocol.Diagnostic } {
     var ver: i32 = common.PROTOCOL_VERSION;
     while (ver >= 1) : (ver -= 1) {
-        const conn = switch (connectWithTimeout(env_block, endpoint, 250)) {
+        const raw = switch (connectWithTimeout(env_block, endpoint, 250)) {
             .connected => |c| c,
             .not_found, .security_rejected => return null,
         };
-        defer closeConn(conn);
+        var conn = adoptConn(raw) orelse {
+            closeRaw(raw);
+            return null;
+        };
+        defer conn.deinit();
 
         var frame = if (is_shutdown) protocol.buildShutdownFrame(ver) else protocol.buildGetStatusFrame(ver);
         defer frame.deinit();
 
-        switch (sendAndReceive(conn, frame.slice(), null)) {
+        switch (sendAndReceive(&conn, frame.slice(), null)) {
             .delivered => |d| {
                 switch (d.resp) {
                     .failure => |msg| {
                         if (ver > 1 and common.containsAsciiIgnoreCase(msg, "unsupported protocol version")) {
                             protocol.freeDiagnostics(d.diags);
-                            if (d.raw_buf.len > 0) common.osFree(d.raw_buf);
                             continue;
                         }
-                        return .{ .resp = d.resp, .raw_buf = d.raw_buf, .diags = d.diags };
+                        return .{ .resp = d.resp, .raw_buf = conn.detachFrame(), .diags = d.diags };
                     },
-                    else => return .{ .resp = d.resp, .raw_buf = d.raw_buf, .diags = d.diags },
+                    else => return .{ .resp = d.resp, .raw_buf = conn.detachFrame(), .diags = d.diags },
                 }
             },
             else => return null,
@@ -900,7 +851,7 @@ fn stopDaemon(env_block: EnvSlice, endpoint: []const u8) bool {
     switch (connectWithTimeout(env_block, endpoint, 250)) {
         .not_found => return true,
         .security_rejected => return false,
-        .connected => |probe| closeConn(probe),
+        .connected => |probe| closeRaw(probe),
     }
     const replied = blk: {
         const res = sendControlWithFallback(env_block, endpoint, true) orelse break :blk false;
@@ -918,7 +869,7 @@ fn stopDaemon(env_block: EnvSlice, endpoint: []const u8) bool {
             .not_found => return true,
             .security_rejected => return false,
             .connected => |p| {
-                closeConn(p);
+                closeRaw(p);
                 sleepMs(100);
             },
         }
@@ -985,7 +936,7 @@ fn buildExecuteFrame(
 }
 
 fn runWarmup(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]const u8, endpoint: []const u8) u8 {
-    const conn = switch (ensureDaemon(env_block, options, prelude_path, endpoint)) {
+    const raw = switch (ensureDaemon(env_block, options, prelude_path, endpoint)) {
         .connected => |c| c,
         .err => |msg| {
             var b = Buf{};
@@ -997,17 +948,23 @@ fn runWarmup(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]const u
             return 1;
         },
     };
-    defer closeConn(conn);
+    var conn = adoptConn(raw) orelse {
+        closeRaw(raw);
+        var b = Buf{};
+        defer b.deinit();
+        b.bytes("fsion: failed to prepare the IPC connection");
+        b.bytes(common.NEWLINE);
+        writeStderr(b.slice());
+        return 1;
+    };
+    defer conn.deinit();
 
     var frame = buildPingFrame(env_block, prelude_path, options.no_prelude);
     defer frame.deinit();
 
-    switch (sendAndReceive(conn, frame.slice(), null)) {
+    switch (sendAndReceive(&conn, frame.slice(), null)) {
         .delivered => |d| {
-            defer {
-                protocol.freeDiagnostics(d.diags);
-                if (d.raw_buf.len > 0) common.osFree(d.raw_buf);
-            }
+            defer protocol.freeDiagnostics(d.diags);
             switch (d.resp) {
                 .pong => {
                     if (sendControlWithFallback(env_block, endpoint, false)) |st| {
@@ -1088,7 +1045,7 @@ fn runDaemonStart(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]co
             return 0;
         }
     }
-    const conn = switch (ensureDaemon(env_block, options, prelude_path, endpoint)) {
+    const raw = switch (ensureDaemon(env_block, options, prelude_path, endpoint)) {
         .connected => |c| c,
         .err => |msg| {
             var b = Buf{};
@@ -1100,7 +1057,7 @@ fn runDaemonStart(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]co
             return 1;
         },
     };
-    closeConn(conn);
+    closeRaw(raw);
 
     if (sendControlWithFallback(env_block, endpoint, false)) |st| {
         defer {
@@ -1135,10 +1092,7 @@ fn handleDelivery(options: cli.Options, start_ns: i64, d: Delivery) i32 {
     const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - start_ns)) / 1_000_000.0;
     switch (d) {
         .delivered => |del| {
-            defer {
-                protocol.freeDiagnostics(del.diags);
-                if (del.raw_buf.len > 0) common.osFree(del.raw_buf);
-            }
+            defer protocol.freeDiagnostics(del.diags);
             return switch (del.resp) {
                 .executed => |ex| emitExecution(options, elapsed_ms, ex),
                 .failure => |msg| emitFailure(options, elapsed_ms, msg),
@@ -1197,7 +1151,7 @@ fn executeRequest(
 
         switch (connectOnce(env_block, oneshot_ep)) {
             .connected => |existing| {
-                closeConn(existing);
+                closeRaw(existing);
                 const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - start_ns)) / 1_000_000.0;
                 return emitFailure(options, elapsed_ms, "one-shot endpoint is already served by another daemon; refusing to join it");
             },
@@ -1212,7 +1166,7 @@ fn executeRequest(
             const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - start_ns)) / 1_000_000.0;
             return emitFailure(options, elapsed_ms, if (e == error.DaemonNotFound) "fsiond was not found next to fsion; set FSIOND_PATH" else "failed to start fsiond");
         };
-        const conn = switch (connectWithTimeout(env_block, oneshot_ep, 60000)) {
+        const raw = switch (connectWithTimeout(env_block, oneshot_ep, 60000)) {
             .connected => |c| c,
             .security_rejected => {
                 const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - start_ns)) / 1_000_000.0;
@@ -1223,15 +1177,20 @@ fn executeRequest(
                 return emitFailure(options, elapsed_ms, "timed out waiting for oneshot fsiond to start");
             },
         };
-        defer closeConn(conn);
-        const delivery = sendAndReceive(conn, frame, options.timeout_ms);
+        var conn = adoptConn(raw) orelse {
+            closeRaw(raw);
+            const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - start_ns)) / 1_000_000.0;
+            return emitFailure(options, elapsed_ms, "failed to prepare the IPC connection");
+        };
+        defer conn.deinit();
+        const delivery = sendAndReceive(&conn, frame, options.timeout_ms);
         return handleDelivery(options, start_ns, delivery);
     }
 
     // Standard warm-daemon path: try direct connect first (0ms fast path), else ensureDaemon.
     var attempt: usize = 0;
     while (attempt < 2) : (attempt += 1) {
-        const conn: Conn = blk: {
+        const raw: RawConn = blk: {
             if (attempt == 0) {
                 switch (connectOnce(env_block, endpoint)) {
                     .connected => |c| break :blk c,
@@ -1250,10 +1209,21 @@ fn executeRequest(
                 },
             }
         };
-        const delivery = sendAndReceive(conn, frame, options.timeout_ms);
-        closeConn(conn);
-        if (delivery == .not_delivered and attempt == 0) continue;
-        return handleDelivery(options, start_ns, delivery);
+        var conn = adoptConn(raw) orelse {
+            closeRaw(raw);
+            const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - start_ns)) / 1_000_000.0;
+            return emitFailure(options, elapsed_ms, "failed to prepare the IPC connection");
+        };
+        const delivery = sendAndReceive(&conn, frame, options.timeout_ms);
+        if (delivery == .not_delivered and attempt == 0) {
+            conn.deinit();
+            continue;
+        }
+        // The response slices live in conn.resp_buf: keep the connection alive
+        // until the delivery has been emitted.
+        const exit_code = handleDelivery(options, start_ns, delivery);
+        conn.deinit();
+        return exit_code;
     }
     const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - start_ns)) / 1_000_000.0;
     return emitFailure(options, elapsed_ms, "fsiond did not accept the request");
@@ -1262,6 +1232,7 @@ fn executeRequest(
 pub fn main(init: std.process.Init.Minimal) void {
     const start_ns = nowNs();
     if (is_windows) win.ensureUtf8ConsoleOutput();
+    if (!is_windows) posix.ignoreSigPipe();
 
     const env_block: EnvSlice = if (is_windows) {} else init.environ.block.slice;
 

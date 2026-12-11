@@ -1,6 +1,7 @@
 module Fsion.Protocol
 
 open System
+open System.Globalization
 open System.IO
 open System.Text
 
@@ -30,6 +31,16 @@ let [<Literal>] DefaultIdleTtlMinutes = 30.0
 
 let [<Literal>] DefaultSessionTtlMinutes = 15.0
 
+let [<Literal>] MinTtlMinutes = 0.001
+
+let [<Literal>] MaxTtlMinutes = 5256000.0
+
+let [<Literal>] MaxFrameLength = 64 * 1024 * 1024
+
+let [<Literal>] MaxCollectionCount = 1000000
+
+let [<Literal>] MaxDiagnosticCount = 100000
+
 let [<Literal>] TimeoutExitCode = 124
 
 let targetFrameworkMoniker =
@@ -49,6 +60,27 @@ let buildFingerprint =
     $"p{ProtocolVersion}-{targetFrameworkMoniker}-{mvid}"
 let timeoutMessage (timeoutMs: int) =
     "fsion: script timed out after " + string timeoutMs + " ms" + Environment.NewLine
+
+let clampTtlMinutes (minutes: float) : float option =
+    if Double.IsFinite minutes && minutes >= MinTtlMinutes then
+        Some(min minutes MaxTtlMinutes)
+    else
+        None
+
+let parseTtlMinutes (raw: string) : float option =
+    match Double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture) with
+    | true, value -> clampTtlMinutes value
+    | _ -> None
+
+let clampTrimIdleMinutes (minutes: float) : float option =
+    if Double.IsFinite minutes && minutes >= 0.0 then
+        Some(min minutes MaxTtlMinutes)
+    else
+        None
+
+let ttlMilliseconds (minutes: float) : int64 =
+    let clamped = min MaxTtlMinutes (max MinTtlMinutes minutes)
+    int64 (Math.Round(clamped * 60000.0, MidpointRounding.AwayFromZero))
 
 let environmentSnapshot () : (string * string)[] =
     let variables = Environment.GetEnvironmentVariables()
@@ -132,6 +164,28 @@ type Response =
     | StdinReadRequest of maxBytes: int
 
 let private utf8 = UTF8Encoding(false)
+
+let private strictUtf8 = UTF8Encoding(false, true)
+
+let private zeroHeader = [| 0uy; 0uy; 0uy; 0uy |]
+
+let private readStrictBoolean (reader: BinaryReader) =
+    match reader.ReadByte() with
+    | 0uy -> false
+    | 1uy -> true
+    | value -> failwith ("invalid boolean byte " + string value)
+
+let private readCount (reader: BinaryReader) (name: string) =
+    let count = reader.ReadInt32()
+
+    if count < 0 || count > MaxCollectionCount then
+        failwith ("invalid " + name + " count " + string count)
+
+    count
+
+let private ensureConsumed (stream: MemoryStream) =
+    if stream.Position <> stream.Length then
+        failwith "unexpected trailing bytes"
 
 let private writeRequestPayloadWithVersion (version: int) (writer: BinaryWriter) (request: Request) =
     writer.Write version
@@ -243,7 +297,7 @@ let private writeResponsePayloadWithVersion (version: int) (writer: BinaryWriter
 
 let private sendFramedWith (stream: Stream) (write: BinaryWriter -> unit) =
     use frameStream = new MemoryStream(16384)
-    frameStream.Write(ReadOnlySpan<byte>(Array.zeroCreate<byte> 4))
+    frameStream.Write(ReadOnlySpan<byte>(zeroHeader))
     do
         use writer = new BinaryWriter(frameStream, utf8, true)
         write writer
@@ -284,7 +338,7 @@ let tryReceiveFrame (stream: Stream) : byte[] option =
     | None -> None
     | Some header ->
         let length = BitConverter.ToInt32(header, 0)
-        if length <= 0 || length > 64 * 1024 * 1024 then
+        if length <= 0 || length > MaxFrameLength then
             failwith ("invalid frame length " + string length)
         readExactly stream length
 
@@ -293,12 +347,16 @@ let tryReceiveFrame (stream: Stream) : byte[] option =
 // or older `fsion` CLI can always inspect and stop/restart a mismatched `fsiond` on an explicit `--pipe`.
 let parseRequestWithVersion (payload: byte[]) : int * Request =
     use stream = new MemoryStream(payload)
-    use reader = new BinaryReader(stream, utf8)
+    use reader = new BinaryReader(stream, strictUtf8)
     let version = reader.ReadInt32()
     let kind = reader.ReadByte()
     match kind with
-    | 2uy -> version, GetStatus
-    | 3uy -> version, Shutdown
+    | 2uy ->
+        ensureConsumed stream
+        version, GetStatus
+    | 3uy ->
+        ensureConsumed stream
+        version, Shutdown
     | _ ->
         if version <> ProtocolVersion then
             failwith ("unsupported protocol version " + string version + " (expected " + string ProtocolVersion + ")")
@@ -307,18 +365,19 @@ let parseRequestWithVersion (payload: byte[]) : int * Request =
             let mode = reader.ReadString()
             let source = reader.ReadString()
             let workingDirectory = reader.ReadString()
-            let count = reader.ReadInt32()
+            let count = readCount reader "argument"
             let args = Array.init count (fun _ -> reader.ReadString())
-            let environmentCount = reader.ReadInt32()
+            let environmentCount = readCount reader "environment"
             let environment = Array.init environmentCount (fun _ -> reader.ReadString(), reader.ReadString())
-            let includeDiagnostics = reader.ReadBoolean()
-            let hasSession = reader.ReadBoolean()
+            let includeDiagnostics = readStrictBoolean reader
+            let hasSession = readStrictBoolean reader
             let sessionId = if hasSession then Some(reader.ReadString()) else None
-            let reset = reader.ReadBoolean()
+            let reset = readStrictBoolean reader
             let timeoutMs = reader.ReadInt32()
-            let noPrelude = reader.ReadBoolean()
-            let hasPrelude = reader.ReadBoolean()
+            let noPrelude = readStrictBoolean reader
+            let hasPrelude = readStrictBoolean reader
             let preludePath = if hasPrelude then Some(reader.ReadString()) else None
+            ensureConsumed stream
             version,
             Execute
                 { Mode = mode
@@ -332,18 +391,25 @@ let parseRequestWithVersion (payload: byte[]) : int * Request =
                   TimeoutMs = timeoutMs
                   PreludePath = preludePath
                   NoPrelude = noPrelude }
-        | 5uy -> version, GetMetrics
+        | 5uy ->
+            ensureConsumed stream
+            version, GetMetrics
         | 4uy ->
-            let noPrelude = reader.ReadBoolean()
-            let hasPrelude = reader.ReadBoolean()
+            let noPrelude = readStrictBoolean reader
+            let hasPrelude = readStrictBoolean reader
             let preludePath = if hasPrelude then Some(reader.ReadString()) else None
             let workingDirectory = if stream.Position < stream.Length then reader.ReadString() else ""
-            let envCount = if stream.Position < stream.Length then reader.ReadInt32() else 0
+            let envCount = if stream.Position < stream.Length then readCount reader "environment" else 0
             let environment = Array.init envCount (fun _ -> reader.ReadString(), reader.ReadString())
+            ensureConsumed stream
             version, Ping(preludePath, noPrelude, workingDirectory, environment)
         | 6uy ->
-            let eof = reader.ReadBoolean()
+            let eof = readStrictBoolean reader
             let len = reader.ReadInt32()
+
+            if len < 0 || len > MaxFrameLength || int64 len <> stream.Length - stream.Position then
+                failwith ("invalid stdin chunk length " + string len)
+
             let data = if len > 0 then reader.ReadBytes len else [||]
             version, StdinChunk(data, eof)
         | _ -> failwith ("unknown request kind " + string kind)
@@ -352,7 +418,7 @@ let parseRequest (payload: byte[]) : Request = snd (parseRequestWithVersion payl
 
 let parseResponse (payload: byte[]) : Response =
     use stream = new MemoryStream(payload)
-    use reader = new BinaryReader(stream, utf8)
+    use reader = new BinaryReader(stream, strictUtf8)
     let version = reader.ReadInt32()
     let kind = reader.ReadByte()
     match kind with
@@ -362,7 +428,7 @@ let parseResponse (payload: byte[]) : Response =
         let uptimeMs = reader.ReadInt64()
         let idleMs = reader.ReadInt64()
         let executed = reader.ReadInt32()
-        let warm = reader.ReadBoolean()
+        let warm = readStrictBoolean reader
         let protoVer, tfm, fingerprint, poolSize, idleTtl, sessionTtl, genId =
             if stream.Position < stream.Length then
                 let pv = reader.ReadInt32()
@@ -389,8 +455,13 @@ let parseResponse (payload: byte[]) : Response =
               IdleTtlMinutes = idleTtl
               SessionTtlMinutes = sessionTtl
               GenerationId = genId }
-    | 13uy -> ShuttingDown
-    | 15uy -> Failure(reader.ReadString())
+    | 13uy ->
+        ensureConsumed stream
+        ShuttingDown
+    | 15uy ->
+        let message = reader.ReadString()
+        ensureConsumed stream
+        Failure message
     | _ ->
         if version <> ProtocolVersion then
             failwith ("unsupported protocol version " + string version + " (expected " + string ProtocolVersion + ")")
@@ -399,8 +470,12 @@ let parseResponse (payload: byte[]) : Response =
             let exitCode = reader.ReadInt32()
             let standardOut = reader.ReadString()
             let standardError = reader.ReadString()
-            let timedOut = reader.ReadBoolean()
+            let timedOut = readStrictBoolean reader
             let diagnosticsCount = reader.ReadInt32()
+
+            if diagnosticsCount < 0 || diagnosticsCount > MaxDiagnosticCount then
+                failwith ("invalid diagnostic count " + string diagnosticsCount)
+
             let diagnostics =
                 Array.init diagnosticsCount (fun _ ->
                     { Code = reader.ReadString()
@@ -412,6 +487,7 @@ let parseResponse (payload: byte[]) : Response =
                       StartColumn = reader.ReadInt32()
                       EndLine = reader.ReadInt32()
                       EndColumn = reader.ReadInt32() })
+            ensureConsumed stream
             Executed
                 { ExitCode = exitCode
                   StandardOut = standardOut
@@ -427,6 +503,7 @@ let parseResponse (payload: byte[]) : Response =
             let scriptAssemblies = reader.ReadInt32()
             let aliveDisposedSessions = reader.ReadInt32()
             let namedSessions = reader.ReadInt32()
+            ensureConsumed stream
             Metrics
                 { PoolTarget = poolTarget
                   PoolWarm = poolWarm
@@ -436,6 +513,11 @@ let parseResponse (payload: byte[]) : Response =
                   ScriptAssemblies = scriptAssemblies
                   AliveDisposedSessions = aliveDisposedSessions
                   NamedSessions = namedSessions }
-        | 14uy -> Pong
-        | 17uy -> StdinReadRequest(reader.ReadInt32())
+        | 14uy ->
+            ensureConsumed stream
+            Pong
+        | 17uy ->
+            let maxBytes = reader.ReadInt32()
+            ensureConsumed stream
+            StdinReadRequest maxBytes
         | _ -> failwith ("unknown response kind " + string kind)

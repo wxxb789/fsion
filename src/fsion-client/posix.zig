@@ -228,7 +228,32 @@ pub fn fileExists(path: []const u8) bool {
     }
 }
 
-pub fn getFullPath(path: []const u8) []u8 {
+pub fn dirExists(path: []const u8) bool {
+    if (path.len == 0) return false;
+    var zbuf: [4096]u8 = undefined;
+    if (path.len >= zbuf.len) return false;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    const z: [*:0]const u8 = @ptrCast(&zbuf);
+    if (is_linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc: isize = @bitCast(std.os.linux.statx(
+            std.os.linux.AT.FDCWD,
+            z,
+            0,
+            .{ .TYPE = true },
+            &stx,
+        ));
+        if (rc < 0) return false;
+        return (stx.mode & 0o170000) == 0o040000;
+    } else {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstatat(std.c.AT.FDCWD, z, &st, 0) != 0) return false;
+        return (st.mode & 0o170000) == 0o040000;
+    }
+}
+
+pub fn getFullPath(path: []const u8) ?[]u8 {
     var raw = Buf{};
     defer raw.deinit();
     if (path.len > 0 and path[0] == '/') {
@@ -236,33 +261,26 @@ pub fn getFullPath(path: []const u8) []u8 {
     } else {
         var cwd_buf: [4096]u8 = undefined;
         const cwd = getCwdSlice(&cwd_buf);
+        if (cwd.len == 0) return null;
         raw.bytes(cwd);
-        if (cwd.len == 0 or cwd[cwd.len - 1] != '/') raw.u8Val('/');
+        if (cwd[cwd.len - 1] != '/') raw.u8Val('/');
         raw.bytes(path);
     }
-    // Lexical normalization of "." and ".." segments.
-    var parts: [256][]const u8 = undefined;
-    var part_count: usize = 0;
+    var out = Buf{};
+    defer out.deinit();
     var it = std.mem.splitScalar(u8, raw.slice(), '/');
     while (it.next()) |seg| {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
         if (std.mem.eql(u8, seg, "..")) {
-            if (part_count > 0) part_count -= 1;
-        } else if (part_count < parts.len) {
-            parts[part_count] = seg;
-            part_count += 1;
-        }
-    }
-    var out = Buf{};
-    defer out.deinit();
-    if (part_count == 0) {
-        out.u8Val('/');
-    } else {
-        for (parts[0..part_count]) |seg| {
+            if (out.len > 0) {
+                out.len = std.mem.lastIndexOfScalar(u8, out.data[0..out.len], '/') orelse 0;
+            }
+        } else {
             out.u8Val('/');
             out.bytes(seg);
         }
     }
+    if (out.len == 0) out.u8Val('/');
     return common.dupBytes(out.slice());
 }
 
@@ -599,7 +617,7 @@ pub fn readFrameFd(fd: i32, out_buf: *[]u8, deadline_ns: ?i64) ReadStatus {
     const hst = readExactFd(fd, &hdr, deadline_ns);
     if (hst != .ok) return hst;
     const plen = std.mem.readInt(i32, &hdr, .little);
-    if (plen <= 0 or plen > 64 * 1024 * 1024) return .eof;
+    if (plen <= 0 or plen > common.MAX_FRAME_LENGTH) return .eof;
     const ulen: usize = @intCast(plen);
     if (out_buf.len < ulen) {
         if (out_buf.len > 0) common.osFree(out_buf.*);

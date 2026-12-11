@@ -43,6 +43,10 @@ type private PullStdinStream
     inherit Stream()
 
     let mutable eof = false
+    let mutable firstChunk = true
+    let mutable endAfterPending = false
+    let mutable pending: byte[] = Array.empty
+    let mutable pendingOffset = 0
     override _.CanRead = true
     override _.CanSeek = false
     override _.CanWrite = false
@@ -59,27 +63,46 @@ type private PullStdinStream
         if eof || count <= 0 then
             0
         else
-            let requested = min (64 * 1024) count
-            try
-                lock sendGate (fun () -> sendResponse connection (StdinReadRequest requested))
-            with _ ->
-                eof <- true
-                ()
-            if eof then
-                0
-            else
-                match readChunk () with
-                | None ->
-                    eof <- true
-                    0
-                | Some (data, isEof) ->
-                    if isEof || data.Length = 0 then
+            let mutable written = 0
+
+            while written = 0 && not eof do
+                if pendingOffset >= pending.Length then
+                    if endAfterPending then
                         eof <- true
-                        0
                     else
-                        let toCopy = min count data.Length
-                        Buffer.BlockCopy(data, 0, buffer, offset, toCopy)
-                        toCopy
+                        let requested = min (64 * 1024) count
+
+                        try
+                            lock sendGate (fun () -> sendResponse connection (StdinReadRequest requested))
+                        with _ ->
+                            eof <- true
+
+                        if not eof then
+                            match readChunk () with
+                            | None -> eof <- true
+                            | Some (data, isEof) ->
+                                let mutable start = 0
+
+                                if firstChunk then
+                                    firstChunk <- false
+
+                                    if data.Length >= 3 && data.[0] = 0xEFuy && data.[1] = 0xBBuy && data.[2] = 0xBFuy then
+                                        start <- 3
+
+                                if data.Length = 0 then
+                                    eof <- true
+                                else
+                                    pending <- data
+                                    pendingOffset <- start
+                                    endAfterPending <- isEof
+
+                if pendingOffset < pending.Length then
+                    let toCopy = min count (pending.Length - pendingOffset)
+                    Buffer.BlockCopy(pending, pendingOffset, buffer, offset, toCopy)
+                    pendingOffset <- pendingOffset + toCopy
+                    written <- toCopy
+
+            written
 
 let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) =
     use connection = stream
@@ -222,7 +245,7 @@ let run (options: Options) (listener: IListener) (releaseOwnership: unit -> unit
     let mutable activeRequests = 0
     let mutable retired = 0
     let mutable stopped = 0
-    let idleTtlMs = int64 (TimeSpan.FromMinutes(options.IdleTtlMinutes).TotalMilliseconds)
+    let idleTtlMs = ttlMilliseconds options.IdleTtlMinutes
 
     let stopToken = new CancellationTokenSource()
 

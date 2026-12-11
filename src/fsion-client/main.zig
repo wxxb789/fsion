@@ -50,6 +50,10 @@ fn fileExists(path: []const u8) bool {
     return if (is_windows) win.fileExists(path) else posix.fileExists(path);
 }
 
+fn dirExists(path: []const u8) bool {
+    return if (is_windows) win.dirExists(path) else posix.dirExists(path);
+}
+
 fn getFullPath(path: []const u8) ?[]u8 {
     return if (is_windows) win.getFullPath(path) else posix.getFullPath(path);
 }
@@ -58,7 +62,9 @@ fn resolveIdleTtl(env_block: EnvSlice, options: cli.Options) f64 {
     if (options.idle_ttl_minutes) |v| return v;
     if (getEnvVal(env_block, "FSION_IDLE_TTL_MINUTES")) |raw| {
         defer common.osFree(raw);
-        if (common.parseF64(raw)) |v| return v;
+        if (common.parseF64(raw)) |v| {
+            if (common.isValidTtlMinutes(v)) return common.clampTtlMinutes(v);
+        }
     }
     return common.DEFAULT_IDLE_TTL_MINUTES;
 }
@@ -67,7 +73,9 @@ fn resolveSessionTtl(env_block: EnvSlice, options: cli.Options) f64 {
     if (options.session_ttl_minutes) |v| return v;
     if (getEnvVal(env_block, "FSION_SESSION_TTL_MINUTES")) |raw| {
         defer common.osFree(raw);
-        if (common.parseF64(raw)) |v| return v;
+        if (common.parseF64(raw)) |v| {
+            if (common.isValidTtlMinutes(v)) return common.clampTtlMinutes(v);
+        }
     }
     return common.DEFAULT_SESSION_TTL_MINUTES;
 }
@@ -616,12 +624,19 @@ fn runBatch(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]con
             continue;
         }
 
-        const eff_no_prelude: bool = item.no_prelude orelse base_options.no_prelude;
-        if (eff_no_prelude and item.prelude != null) {
+        const item_has_prelude = item.prelude != null;
+        const item_no_prelude = item.no_prelude orelse false;
+        if (item_no_prelude and item_has_prelude) {
             const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
             emitBatchError(item.id, elapsed_ms, "noPrelude cannot be combined with prelude");
             continue;
         }
+        const eff_no_prelude: bool = if (item_has_prelude)
+            false
+        else if (item.no_prelude) |no_prelude|
+            !no_prelude
+        else
+            base_options.no_prelude;
 
         var owned_prelude: ?[]u8 = null;
         defer if (owned_prelude) |p| common.osFree(p);
@@ -660,6 +675,16 @@ fn runBatch(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]con
                 emitBatchError(item.id, elapsed_ms, "invalid working directory");
                 continue;
             };
+            if (!dirExists(abs_cwd)) {
+                common.osFree(abs_cwd);
+                var em = Buf{};
+                defer em.deinit();
+                em.bytes("working directory not found: ");
+                em.bytes(raw_cwd);
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - item_start_ns)) / 1_000_000.0;
+                emitBatchError(item.id, elapsed_ms, em.slice());
+                continue;
+            }
             owned_cwd = abs_cwd;
             break :blk abs_cwd;
         } else default_cwd;

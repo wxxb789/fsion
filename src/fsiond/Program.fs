@@ -44,12 +44,12 @@ let private parse (argv: string[]) =
             endpointSet <- true
             index <- index + 2
         | "--idle-ttl" when index + 1 < argv.Length ->
-            match Double.TryParse(argv.[index + 1], NumberStyles.Float, CultureInfo.InvariantCulture) with
-            | true, value ->
+            match parseTtlMinutes argv.[index + 1] with
+            | Some value ->
                 idleTtlMinutes <- value
                 idleTtlSet <- true
                 index <- index + 2
-            | _ -> valid <- false
+            | None -> valid <- false
         | "--pool-size" when index + 1 < argv.Length ->
             match Int32.TryParse(argv.[index + 1], NumberStyles.Integer, CultureInfo.InvariantCulture) with
             | true, value when value >= 0 ->
@@ -58,12 +58,12 @@ let private parse (argv: string[]) =
                 index <- index + 2
             | _ -> valid <- false
         | "--session-ttl" when index + 1 < argv.Length ->
-            match Double.TryParse(argv.[index + 1], NumberStyles.Float, CultureInfo.InvariantCulture) with
-            | true, value when value > 0.0 ->
+            match parseTtlMinutes argv.[index + 1] with
+            | Some value ->
                 sessionTtlMinutes <- value
                 sessionTtlSet <- true
                 index <- index + 2
-            | _ -> valid <- false
+            | None -> valid <- false
         | "--oneshot" ->
             oneshot <- true
             index <- index + 1
@@ -98,9 +98,9 @@ let private parse (argv: string[]) =
                 match Environment.GetEnvironmentVariable IdleTtlEnvironmentVariable with
                 | null | "" -> idleTtlMinutes
                 | value ->
-                    match Double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture) with
-                    | true, parsed -> parsed
-                    | _ -> idleTtlMinutes
+                    match parseTtlMinutes value with
+                    | Some parsed -> parsed
+                    | None -> idleTtlMinutes
         let envPoolSize =
             if poolSizeSet then
                 poolSize
@@ -118,15 +118,18 @@ let private parse (argv: string[]) =
                 match Environment.GetEnvironmentVariable SessionTtlEnvironmentVariable with
                 | null | "" -> sessionTtlMinutes
                 | value ->
-                    match Double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture) with
-                    | true, parsed when parsed > 0.0 -> parsed
-                    | _ -> sessionTtlMinutes
+                    match parseTtlMinutes value with
+                    | Some parsed -> parsed
+                    | None -> sessionTtlMinutes
         let envTrimIdle =
             match Environment.GetEnvironmentVariable TrimIdleEnvironmentVariable with
             | null | "" -> DefaultTrimIdleMinutes
             | value ->
                 match Double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture) with
-                | true, parsed when parsed >= 0.0 -> parsed
+                | true, parsed ->
+                    match clampTrimIdleMinutes parsed with
+                    | Some clamped -> clamped
+                    | None -> DefaultTrimIdleMinutes
                 | _ -> DefaultTrimIdleMinutes
         let configuredPrelude =
             if preludePath.IsSome then

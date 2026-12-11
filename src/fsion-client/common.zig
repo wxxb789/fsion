@@ -10,6 +10,10 @@ pub const VERSION_STR = "0.1.0";
 pub const DEFAULT_POOL_SIZE: i32 = 4;
 pub const DEFAULT_IDLE_TTL_MINUTES: f64 = 30.0;
 pub const DEFAULT_SESSION_TTL_MINUTES: f64 = 15.0;
+pub const MIN_TTL_MINUTES: f64 = 0.001;
+pub const MAX_TTL_MINUTES: f64 = 5_256_000.0;
+pub const MAX_FRAME_LENGTH: i32 = 64 * 1024 * 1024;
+pub const MAX_DIAGNOSTIC_COUNT: i32 = 100000;
 pub const TIMEOUT_EXIT_CODE: i32 = 124;
 
 pub const NEWLINE: []const u8 = if (is_windows) "\r\n" else "\n";
@@ -164,7 +168,11 @@ pub const Buf = struct {
             v = -v;
         }
         // Format with up to 4 decimal places, trimming trailing zeros (matches InvariantCulture for TTLs & elapsedMs).
-        const scaled: u64 = @intFromFloat(@round(v * 10000.0));
+        const scaled_f = @round(v * 10000.0);
+        const scaled: u64 = if (scaled_f >= @as(f64, @floatFromInt(std.math.maxInt(u64))))
+            std.math.maxInt(u64)
+        else
+            @intFromFloat(scaled_f);
         const int_part = scaled / 10000;
         const frac_part = scaled % 10000;
         self.appendU64(int_part);
@@ -305,4 +313,21 @@ pub fn parseF64(s: []const u8) ?f64 {
     const v = std.fmt.parseFloat(f64, std.mem.trim(u8, s, " \t\r\n")) catch return null;
     if (std.math.isNan(v) or std.math.isInf(v)) return null;
     return v;
+}
+
+pub fn isValidTtlMinutes(v: f64) bool {
+    return std.math.isFinite(v) and v >= MIN_TTL_MINUTES;
+}
+
+pub fn clampTtlMinutes(v: f64) f64 {
+    return @min(v, MAX_TTL_MINUTES);
+}
+
+pub fn rdBool(p: []const u8, off: *usize) ?bool {
+    const v = rdU8(p, off) orelse return null;
+    return switch (v) {
+        0 => false,
+        1 => true,
+        else => null,
+    };
 }

@@ -211,7 +211,7 @@ type SessionHost(options: SessionHostOptions) =
         pool.StartBackgroundReplenisher()
 
         if not options.Oneshot && namedStore.TtlMs > 0L then
-            let sweepIntervalMs = max 250 (min 5000 (int (namedStore.TtlMs / 4L)))
+            let sweepIntervalMs = int (min 5000L (max 250L (namedStore.TtlMs / 4L)))
 
             Task.Factory.StartNew(
                 (fun () ->
@@ -450,9 +450,19 @@ type SessionHost(options: SessionHostOptions) =
         let work () =
             let targetSpec = Prelude.specOfRequest request
 
+            let invalidWorkingDirectory =
+                String.IsNullOrWhiteSpace request.WorkingDirectory
+                || not (Directory.Exists request.WorkingDirectory)
+
             let outcome =
                 try
-                    if timeoutMs = 0 && processState.IsNestedConflict(request.WorkingDirectory, request.Environment) then
+                    if invalidWorkingDirectory then
+                        errorOutcome (
+                            "fsion: working directory not found: "
+                            + request.WorkingDirectory
+                            + Environment.NewLine
+                        )
+                    elif timeoutMs = 0 && processState.IsNestedConflict(request.WorkingDirectory, request.Environment) then
                         errorOutcome (
                             "fsion: nested invocation targeting the same daemon endpoint with a different working directory or environment would deadlock; pass --no-daemon, a distinct --pipe, or --timeout"
                             + Environment.NewLine

@@ -8,6 +8,7 @@ open System.Security.Cryptography
 open System.Text
 open System.Threading
 open FSharp.Compiler.Interactive.Shell
+open Fsion.Protocol
 open Fsiond.FsiEvaluator
 open Fsiond.GlobalHooks
 open Fsiond.HandleTracker
@@ -240,7 +241,8 @@ type NamedSessionStore
         onEvicted: unit -> unit,
         logError: string -> unit
     ) =
-    let sessionTtlMs = int64 (max 0.0 sessionTtlMinutes * 60000.0)
+    let sessionTtlMs =
+        if sessionTtlMinutes <= 0.0 then 0L else ttlMilliseconds sessionTtlMinutes
     let namedGate = obj ()
     let namedSessions = Dictionary<string, NamedSessionEntry>()
 

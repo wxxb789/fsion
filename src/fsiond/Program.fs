@@ -166,8 +166,7 @@ let private runDaemon (options: Options) (releaseOwnership: unit -> unit) =
           PoolSize = options.PoolSize
           LogPath = options.LogPath
           Prelude = options.Prelude }
-    let listener = createListener options.Endpoint
-    Server.run serverOptions listener releaseOwnership
+    Server.run serverOptions (fun () -> createListener options.Endpoint) releaseOwnership
 
 [<EntryPoint>]
 let main argv =

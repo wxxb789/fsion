@@ -283,7 +283,7 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
                                 delivered = true;
                                 break :blk undefined;
                             },
-                            .not_found => {},
+                            .busy, .not_found => {},
                         }
                     }
                     switch (daemon.ensureDaemon(env_block, base_options, eff_prelude, endpoint)) {

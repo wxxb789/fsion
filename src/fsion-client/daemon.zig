@@ -190,6 +190,7 @@ pub fn resolveEndpoint(env_block: EnvSlice, options: cli.Options, out_buf: []u8)
 
 pub const ConnectOutcome = union(enum) {
     connected: RawConn,
+    busy,
     not_found,
     security_rejected,
 };
@@ -198,6 +199,7 @@ pub fn connectOnce(env_block: EnvSlice, endpoint: []const u8) ConnectOutcome {
     if (is_windows) {
         return switch (win.connectEndpointOnce(endpoint)) {
             .connected => |c| .{ .connected = c },
+            .busy => .busy,
             .not_found => .not_found,
             .security_rejected => .security_rejected,
         };
@@ -214,6 +216,7 @@ pub fn connectWithTimeout(env_block: EnvSlice, endpoint: []const u8, timeout_ms:
     if (is_windows) {
         return switch (win.connectEndpointWithTimeout(endpoint, timeout_ms)) {
             .connected => |c| .{ .connected = c },
+            .busy => .busy,
             .not_found => .not_found,
             .security_rejected => .security_rejected,
         };
@@ -326,6 +329,15 @@ pub fn ensureDaemon(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]
     switch (connectWithTimeout(env_block, endpoint, 250)) {
         .connected => |c| return .{ .connected = c },
         .security_rejected => return .{ .err = securityRefusedMessage() },
+        .busy => {
+            // Endpoint already exists (ERROR_PIPE_BUSY); wait for the live daemon
+            // without acquiring the autostart lease or spawning a duplicate.
+            return switch (connectWithTimeout(env_block, endpoint, 30000)) {
+                .connected => |c| .{ .connected = c },
+                .security_rejected => .{ .err = securityRefusedMessage() },
+                .busy, .not_found => .{ .err = "timed out waiting for fsiond to start" },
+            };
+        },
         .not_found => {},
     }
 
@@ -350,16 +362,19 @@ fn startUnderLease(env_block: EnvSlice, options: cli.Options, prelude_path: ?[]c
         switch (connectWithTimeout(env_block, endpoint, 500)) {
             .connected => |c| return .{ .connected = c },
             .security_rejected => return .{ .err = securityRefusedMessage() },
-            .not_found => {},
+            // Pipe already exists and is busy: wait for the live daemon instead of spawning.
+            .busy => {},
+            .not_found => {
+                spawnDaemon(env_block, resolveIdleTtl(env_block, options), resolveSessionTtl(env_block, options), options, prelude_path, endpoint) catch |e| {
+                    return .{ .err = if (e == error.DaemonNotFound) "fsiond was not found next to fsion; set FSIOND_PATH" else "failed to start fsiond" };
+                };
+            },
         }
-        spawnDaemon(env_block, resolveIdleTtl(env_block, options), resolveSessionTtl(env_block, options), options, prelude_path, endpoint) catch |e| {
-            return .{ .err = if (e == error.DaemonNotFound) "fsiond was not found next to fsion; set FSIOND_PATH" else "failed to start fsiond" };
-        };
     }
     return switch (connectWithTimeout(env_block, endpoint, 30000)) {
         .connected => |c| .{ .connected = c },
         .security_rejected => .{ .err = securityRefusedMessage() },
-        .not_found => .{ .err = "timed out waiting for fsiond to start" },
+        .busy, .not_found => .{ .err = "timed out waiting for fsiond to start" },
     };
 }
 
@@ -421,9 +436,9 @@ pub fn sendAndReceive(conn: *Conn, frame: []const u8, timeout_ms: ?i32) Delivery
 pub fn sendControlWithFallback(env_block: EnvSlice, endpoint: []const u8, is_shutdown: bool) ?struct { resp: protocol.Response, raw_buf: []u8, diags: []protocol.Diagnostic } {
     var ver: i32 = common.PROTOCOL_VERSION;
     while (ver >= 1) : (ver -= 1) {
-        const raw = switch (connectWithTimeout(env_block, endpoint, 250)) {
+        const raw = switch (connectWithTimeout(env_block, endpoint, 1000)) {
             .connected => |c| c,
-            .not_found, .security_rejected => return null,
+            .busy, .not_found, .security_rejected => return null,
         };
         var conn = adoptConn(raw) orelse {
             closeRaw(raw);
@@ -489,6 +504,7 @@ pub fn stopDaemon(env_block: EnvSlice, endpoint: []const u8) bool {
     switch (connectWithTimeout(env_block, endpoint, 250)) {
         .not_found => return true,
         .security_rejected => return false,
+        .busy => {},
         .connected => |probe| closeRaw(probe),
     }
     const replied = blk: {
@@ -506,6 +522,7 @@ pub fn stopDaemon(env_block: EnvSlice, endpoint: []const u8) bool {
         switch (connectWithTimeout(env_block, endpoint, 150)) {
             .not_found => return true,
             .security_rejected => return false,
+            .busy => sleepMs(100),
             .connected => |p| {
                 closeRaw(p);
                 sleepMs(100);

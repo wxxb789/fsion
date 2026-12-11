@@ -395,7 +395,7 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
         if served > 0 then
             Log.info options.LogPath ("connection served " + string served + " request(s)")
 
-let run (options: Options) (listener: IListener) (releaseOwnership: unit -> unit) : int =
+let run (options: Options) (startListener: unit -> IListener) (releaseOwnership: unit -> unit) : int =
     let generationId = Guid.NewGuid().ToString("N")
     let session =
         new SessionHost(
@@ -408,6 +408,10 @@ let run (options: Options) (listener: IListener) (releaseOwnership: unit -> unit
               LogPath = options.LogPath
               Prelude = options.Prelude }
         )
+
+    // Bind the endpoint only after SessionHost is initialized so clients cannot
+    // connect to a pre-created pipe instance while acceptLoop has not started yet.
+    use listener = startListener ()
 
     let startedAt = DateTime.UtcNow
     let mutable lastActivityTicks = DateTime.UtcNow.Ticks

@@ -158,6 +158,10 @@ fn executeRequest(
                 const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - start_ns)) / 1_000_000.0;
                 return emitFailure(options, elapsed_ms, "one-shot endpoint is already served by another daemon; refusing to join it");
             },
+            .busy => {
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - start_ns)) / 1_000_000.0;
+                return emitFailure(options, elapsed_ms, "one-shot endpoint is already served by another daemon; refusing to join it");
+            },
             .security_rejected => {
                 const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - start_ns)) / 1_000_000.0;
                 return emitFailure(options, elapsed_ms, daemon.securityRefusedMessage());
@@ -175,7 +179,7 @@ fn executeRequest(
                 const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - start_ns)) / 1_000_000.0;
                 return emitFailure(options, elapsed_ms, daemon.securityRefusedMessage());
             },
-            .not_found => {
+            .busy, .not_found => {
                 const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - start_ns)) / 1_000_000.0;
                 return emitFailure(options, elapsed_ms, "timed out waiting for oneshot fsiond to start");
             },
@@ -201,7 +205,7 @@ fn executeRequest(
                         const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - start_ns)) / 1_000_000.0;
                         return emitFailure(options, elapsed_ms, daemon.securityRefusedMessage());
                     },
-                    .not_found => {},
+                    .busy, .not_found => {},
                 }
             }
             switch (daemon.ensureDaemon(env_block, options, prelude_path, endpoint)) {

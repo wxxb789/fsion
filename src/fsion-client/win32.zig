@@ -39,6 +39,7 @@ const STARTF_USESTDHANDLES: u32 = 0x00000100;
 
 pub const ConnectResult = union(enum) {
     connected: HANDLE,
+    busy,
     not_found,
     security_rejected,
 };
@@ -719,6 +720,7 @@ pub fn connectEndpointOnce(endpoint: []const u8) ConnectResult {
     _ = utf8ToUtf16Z(path_utf8[0 .. pfx.len + endpoint.len], &wpath) orelse return .not_found;
 
     var attempt: usize = 0;
+    var saw_busy = false;
     while (attempt < 3) : (attempt += 1) {
         const h = CreateFileW(
             @ptrCast(&wpath),
@@ -737,24 +739,27 @@ pub fn connectEndpointOnce(endpoint: []const u8) ConnectResult {
             return .{ .connected = h };
         }
         if (GetLastError() == ERROR_PIPE_BUSY) {
+            saw_busy = true;
             _ = WaitNamedPipeW(@ptrCast(&wpath), 50);
             continue;
         }
         return .not_found;
     }
-    return .not_found;
+    return if (saw_busy) .busy else .not_found;
 }
 
 pub fn connectEndpointWithTimeout(endpoint: []const u8, timeout_ms: u32) ConnectResult {
     const start_ns = nowNs();
     const deadline_ns = start_ns + @as(i64, timeout_ms) * 1_000_000;
+    var last_busy = false;
     while (true) {
         const res = connectEndpointOnce(endpoint);
         switch (res) {
             .connected, .security_rejected => return res,
-            .not_found => {},
+            .busy => last_busy = true,
+            .not_found => last_busy = false,
         }
-        if (nowNs() >= deadline_ns) return .not_found;
+        if (nowNs() >= deadline_ns) return if (last_busy) .busy else .not_found;
         Sleep(15);
     }
 }

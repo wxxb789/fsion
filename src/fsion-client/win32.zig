@@ -407,6 +407,10 @@ pub fn isAbsolutePath(s: []const u8) bool {
     return false;
 }
 
+pub fn isRootRelativePath(s: []const u8) bool {
+    return s.len > 0 and (s[0] == '\\' or s[0] == '/') and !isAbsolutePath(s);
+}
+
 pub fn parseArgs() [][]const u8 {
     const cmd_z = GetCommandLineW();
     const cmd_len = wlen(cmd_z);

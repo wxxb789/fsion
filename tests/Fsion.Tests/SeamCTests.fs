@@ -582,6 +582,28 @@ let ``batch item prelude resolves relative to the item working directory`` () =
         Assert.Equal("5" + nl, result.RootElement.GetProperty("stdout").GetString()))
 
 [<Fact>]
+let ``batch root-relative prelude does not resolve under the item working directory`` () =
+    if isWindows then
+        withContext "batch-root-relative-prelude" (fun context directory ->
+            let name = "fsion-root-probe-" + Guid.NewGuid().ToString("N") + ".fsx"
+            writeFile directory name "let rootRelativeValue = 9\n"
+            let line =
+                JsonSerializer.Serialize
+                    {| id = "rooted"
+                       cwd = directory
+                       prelude = "\\" + name
+                       code = "printfn \"%d\" rootRelativeValue" |}
+
+            let batch = context.Run([ "batch" ], stdin = line + "\n", timeoutMs = 180000)
+            Assert.True(batch.ExitCode = 0, batch.Stderr)
+            let outLines = batch.Stdout.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+            Assert.Equal(1, outLines.Length)
+
+            use result = JsonDocument.Parse(outLines.[0])
+            Assert.NotEqual(0, result.RootElement.GetProperty("exitCode").GetInt32())
+            Assert.Contains("prelude file not found", result.RootElement.GetProperty("stderr").GetString()))
+
+[<Fact>]
 let ``empty environment values survive client serialization`` () =
     withContext "env-empty" (fun context _ ->
         let code =

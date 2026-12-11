@@ -63,7 +63,9 @@ fn getFullPath(path: []const u8) ?[]u8 {
 }
 
 fn resolvePathFrom(base_dir: []const u8, raw: []const u8) ?[]u8 {
-    if (base_dir.len == 0 or isAbsolutePath(raw) or (is_windows and win.isDriveRelativePath(raw))) {
+    const direct = isAbsolutePath(raw) or
+        (is_windows and (win.isDriveRelativePath(raw) or win.isRootRelativePath(raw)));
+    if (base_dir.len == 0 or direct) {
         return getFullPath(raw);
     }
     var joined = Buf{};

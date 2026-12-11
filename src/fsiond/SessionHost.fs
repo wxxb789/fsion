@@ -53,6 +53,9 @@ let private errorOutcome (stderr: string) : RunOutcome =
       Diagnostics = [||]
       TimedOut = false }
 
+let private invalidWorkingDirectoryOutcome (ex: InvalidWorkingDirectoryException) : RunOutcome =
+    errorOutcome ("fsion: working directory not found or inaccessible: " + ex.Directory + Environment.NewLine)
+
 let private timeoutOutcome (timeoutMs: int) : RunOutcome =
     { ExitCode = TimeoutExitCode
       StandardOut = ""
@@ -211,7 +214,7 @@ type SessionHost(options: SessionHostOptions) =
         pool.StartBackgroundReplenisher()
 
         if not options.Oneshot && namedStore.TtlMs > 0L then
-            let sweepIntervalMs = max 250 (min 5000 (int (namedStore.TtlMs / 4L)))
+            let sweepIntervalMs = int (min 5000L (max 250L (namedStore.TtlMs / 4L)))
 
             Task.Factory.StartNew(
                 (fun () ->
@@ -450,9 +453,19 @@ type SessionHost(options: SessionHostOptions) =
         let work () =
             let targetSpec = Prelude.specOfRequest request
 
+            let invalidWorkingDirectory =
+                String.IsNullOrWhiteSpace request.WorkingDirectory
+                || not (Directory.Exists request.WorkingDirectory)
+
             let outcome =
                 try
-                    if timeoutMs = 0 && processState.IsNestedConflict(request.WorkingDirectory, request.Environment) then
+                    if invalidWorkingDirectory then
+                        errorOutcome (
+                            "fsion: working directory not found: "
+                            + request.WorkingDirectory
+                            + Environment.NewLine
+                        )
+                    elif timeoutMs = 0 && processState.IsNestedConflict(request.WorkingDirectory, request.Environment) then
                         errorOutcome (
                             "fsion: nested invocation targeting the same daemon endpoint with a different working directory or environment would deadlock; pass --no-daemon, a distinct --pipe, or --timeout"
                             + Environment.NewLine
@@ -464,8 +477,9 @@ type SessionHost(options: SessionHostOptions) =
 
                             try
                                 runInSession claimed true false ignore (fun active -> removeOwnedHandlers active |> ignore)
-                            with :? OperationCanceledException ->
-                                canceledOutcome ()
+                            with
+                            | :? OperationCanceledException -> canceledOutcome ()
+                            | :? InvalidWorkingDirectoryException as ex -> invalidWorkingDirectoryOutcome ex
                         | Some sessionId ->
                             if namedStore.IsGenerationLostBeforeAcquire(sessionId, request.Reset) then
                                 errorOutcome (namedStore.GenerationLostMessage sessionId)
@@ -527,15 +541,18 @@ type SessionHost(options: SessionHostOptions) =
                                                             with _ ->
                                                                 if entry.SavedHandlers.IsNone then
                                                                     entry.SavedHandlers <- previousSaved)
-                                                with :? OperationCanceledException ->
-                                                    canceledOutcome ()
+                                                with
+                                                | :? OperationCanceledException -> canceledOutcome ()
+                                                | :? InvalidWorkingDirectoryException as ex ->
+                                                    invalidWorkingDirectoryOutcome ex
 
                                             entry.LastUsedMs <- Environment.TickCount64
                                             outcome
                                     finally
                                         entry.Gate.Release() |> ignore
-                with :? OperationCanceledException ->
-                    canceledOutcome ()
+                with
+                | :? OperationCanceledException -> canceledOutcome ()
+                | :? InvalidWorkingDirectoryException as ex -> invalidWorkingDirectoryOutcome ex
 
             match capturedExit with
             | Some (code, marker) -> exitOutcome code marker

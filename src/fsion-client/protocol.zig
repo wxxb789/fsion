@@ -78,6 +78,12 @@ pub fn buildStdinChunkFrame(data: []const u8, eof: bool) Buf {
     return b;
 }
 
+fn utf8Field(body: []const u8, off: *usize) ?[]const u8 {
+    const value = common.rdStr(body, off) orelse return null;
+    if (!std.unicode.utf8ValidateSlice(value)) return null;
+    return value;
+}
+
 /// Parses a protocol response payload (slices reference `body`; diagnostics array is heap-allocated if non-empty).
 pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
     diag_alloc_out.* = &.{};
@@ -88,11 +94,11 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
     // Control and error frames are decoded regardless of wire version (parity with Fsion.Protocol.parseResponse).
     if (kind == 12) {
         const pid = common.rdI32(body, &off) orelse return .invalid;
-        const endpoint = common.rdStr(body, &off) orelse return .invalid;
+        const endpoint = utf8Field(body, &off) orelse return .invalid;
         const uptime_ms = common.rdI64(body, &off) orelse return .invalid;
         const idle_ms = common.rdI64(body, &off) orelse return .invalid;
         const executed = common.rdI32(body, &off) orelse return .invalid;
-        const warm_b = common.rdU8(body, &off) orelse return .invalid;
+        const warm = common.rdBool(body, &off) orelse return .invalid;
         var proto_ver: i32 = ver;
         var tfm: []const u8 = "";
         var fp: []const u8 = "";
@@ -102,22 +108,23 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
         var gen_id: []const u8 = "";
         if (off < body.len) {
             proto_ver = common.rdI32(body, &off) orelse return .invalid;
-            tfm = common.rdStr(body, &off) orelse return .invalid;
-            fp = common.rdStr(body, &off) orelse return .invalid;
+            tfm = utf8Field(body, &off) orelse return .invalid;
+            fp = utf8Field(body, &off) orelse return .invalid;
             pool_size = common.rdI32(body, &off) orelse return .invalid;
             idle_ttl = common.rdF64(body, &off) orelse return .invalid;
             session_ttl = common.rdF64(body, &off) orelse return .invalid;
             if (off < body.len) {
-                gen_id = common.rdStr(body, &off) orelse return .invalid;
+                gen_id = utf8Field(body, &off) orelse return .invalid;
             }
         }
+        if (off != body.len) return .invalid;
         return .{ .status = .{
             .pid = pid,
             .endpoint = endpoint,
             .uptime_ms = uptime_ms,
             .idle_ms = idle_ms,
             .executed = executed,
-            .warm = warm_b != 0,
+            .warm = warm,
             .protocol_version = proto_ver,
             .target_framework = tfm,
             .build_fingerprint = fp,
@@ -127,26 +134,34 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
             .generation_id = gen_id,
         } };
     }
-    if (kind == 13) return .shutting_down;
+    if (kind == 13) {
+        if (off != body.len) return .invalid;
+        return .shutting_down;
+    }
     if (kind == 15) {
-        const msg = common.rdStr(body, &off) orelse return .invalid;
+        const msg = utf8Field(body, &off) orelse return .invalid;
+        if (off != body.len) return .invalid;
         return .{ .failure = msg };
     }
 
     if (ver != common.PROTOCOL_VERSION) return .invalid;
 
-    if (kind == 14) return .pong;
+    if (kind == 14) {
+        if (off != body.len) return .invalid;
+        return .pong;
+    }
     if (kind == 17) {
-        const max_bytes = common.rdI32(body, &off) orelse 4096;
+        const max_bytes = common.rdI32(body, &off) orelse return .invalid;
+        if (off != body.len) return .invalid;
         return .{ .stdin_read_request = max_bytes };
     }
     if (kind == 11) {
         const exit_code = common.rdI32(body, &off) orelse return .invalid;
-        const stdout_s = common.rdStr(body, &off) orelse return .invalid;
-        const stderr_s = common.rdStr(body, &off) orelse return .invalid;
-        const timed_out_b = common.rdU8(body, &off) orelse return .invalid;
+        const stdout_s = utf8Field(body, &off) orelse return .invalid;
+        const stderr_s = utf8Field(body, &off) orelse return .invalid;
+        const timed_out = common.rdBool(body, &off) orelse return .invalid;
         const diag_count_i = common.rdI32(body, &off) orelse return .invalid;
-        if (diag_count_i < 0 or diag_count_i > 100000) return .invalid;
+        if (diag_count_i < 0 or diag_count_i > common.MAX_DIAGNOSTIC_COUNT) return .invalid;
         const diag_count: usize = @intCast(diag_count_i);
         var diags: []Diagnostic = &.{};
         if (diag_count > 0) {
@@ -154,7 +169,7 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
             const ptr: [*]Diagnostic = @ptrCast(@alignCast(raw.ptr));
             diags = ptr[0..diag_count];
             for (0..diag_count) |idx| {
-                const code = common.rdStr(body, &off) orelse {
+                const code = utf8Field(body, &off) orelse {
                     common.osFree(raw);
                     return .invalid;
                 };
@@ -162,15 +177,15 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
                     common.osFree(raw);
                     return .invalid;
                 };
-                const severity = common.rdStr(body, &off) orelse {
+                const severity = utf8Field(body, &off) orelse {
                     common.osFree(raw);
                     return .invalid;
                 };
-                const message = common.rdStr(body, &off) orelse {
+                const message = utf8Field(body, &off) orelse {
                     common.osFree(raw);
                     return .invalid;
                 };
-                const file = common.rdStr(body, &off) orelse {
+                const file = utf8Field(body, &off) orelse {
                     common.osFree(raw);
                     return .invalid;
                 };
@@ -204,11 +219,16 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
             }
             diag_alloc_out.* = diags;
         }
+        if (off != body.len) {
+            if (diags.len > 0) freeDiagnostics(diags);
+            diag_alloc_out.* = &.{};
+            return .invalid;
+        }
         return .{ .executed = .{
             .exit_code = exit_code,
             .stdout = stdout_s,
             .stderr = stderr_s,
-            .timed_out = timed_out_b != 0,
+            .timed_out = timed_out,
             .diagnostics = diags,
         } };
     }

@@ -303,6 +303,14 @@ pub fn fileExists(path: []const u8) bool {
     return (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
+pub fn dirExists(path: []const u8) bool {
+    const wsrc = utf8ToUtf16AllocZ(path) orelse return false;
+    defer freeUtf16Z(wsrc);
+    const attrs = GetFileAttributesW(wsrc.ptr);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+    return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
 pub fn getCwdUtf8() []u8 {
     const cwd_len = GetCurrentDirectoryW(0, null);
     if (cwd_len == 0) return &.{};
@@ -319,12 +327,39 @@ pub fn writeCwd(req: *Buf) void {
     common.osFree(u);
 }
 
+fn appendUtf16AsStr(req: *Buf, src: []const u16, scratch: []u8) void {
+    if (src.len == 0) {
+        req.varU32(0);
+        return;
+    }
+    const need = WideCharToMultiByte(CP_UTF8, 0, src.ptr, @intCast(src.len), null, 0, null, null);
+    if (need <= 0) {
+        req.varU32(0);
+        return;
+    }
+    const ulen: usize = @intCast(need);
+    if (ulen <= scratch.len) {
+        const got = WideCharToMultiByte(CP_UTF8, 0, src.ptr, @intCast(src.len), scratch.ptr, need, null, null);
+        if (got <= 0) {
+            req.varU32(0);
+            return;
+        }
+        req.varU32(@intCast(got));
+        req.bytes(scratch[0..@intCast(got)]);
+    } else {
+        const encoded = utf16ToUtf8(src);
+        defer common.osFree(encoded);
+        req.str(encoded);
+    }
+}
+
 pub fn writeEnv(req: *Buf) void {
     const block = GetEnvironmentStringsW() orelse {
         req.i32Le(0);
         return;
     };
     defer _ = FreeEnvironmentStringsW(block);
+    var scratch: [2048]u8 = undefined;
 
     var count: i32 = 0;
     var p: usize = 0;
@@ -343,12 +378,8 @@ pub fn writeEnv(req: *Buf) void {
         var eq: usize = 0;
         while (eq < entry_len and block[p + eq] != '=') eq += 1;
         if (eq > 0 and eq < entry_len) {
-            const k = utf16ToUtf8(block[p .. p + eq]);
-            const v = utf16ToUtf8(block[p + eq + 1 .. p + entry_len]);
-            req.str(k);
-            req.str(v);
-            common.osFree(k);
-            common.osFree(v);
+            appendUtf16AsStr(req, block[p .. p + eq], &scratch);
+            appendUtf16AsStr(req, block[p + eq + 1 .. p + entry_len], &scratch);
         }
         p += entry_len + 1;
     }
@@ -361,6 +392,23 @@ pub fn isDriveRelativePath(s: []const u8) bool {
     if (!is_alpha or s[1] != ':') return false;
     if (s.len == 2) return true;
     return s[2] != '\\' and s[2] != '/';
+}
+
+pub fn isAbsolutePath(s: []const u8) bool {
+    if (s.len >= 2) {
+        const c0 = s[0];
+        if ((c0 == '\\' or c0 == '/') and s[1] == c0) return true;
+    }
+    if (s.len >= 3) {
+        const c0 = s[0];
+        const is_alpha = (c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z');
+        if (is_alpha and s[1] == ':' and (s[2] == '\\' or s[2] == '/')) return true;
+    }
+    return false;
+}
+
+pub fn isRootRelativePath(s: []const u8) bool {
+    return s.len > 0 and (s[0] == '\\' or s[0] == '/') and !isAbsolutePath(s);
 }
 
 pub fn parseArgs() [][]const u8 {
@@ -784,7 +832,7 @@ pub fn readFramePipe(h: HANDLE, ev: HANDLE, out_buf: *[]u8, deadline_ns: ?i64) R
     const hst = readExactPipe(h, ev, &hdr, deadline_ns);
     if (hst != .ok) return hst;
     const plen = std.mem.readInt(i32, &hdr, .little);
-    if (plen <= 0 or plen > 64 * 1024 * 1024) return .eof;
+    if (plen <= 0 or plen > common.MAX_FRAME_LENGTH) return .eof;
     const ulen: usize = @intCast(plen);
     if (out_buf.len < ulen) {
         if (out_buf.len > 0) common.osFree(out_buf.*);

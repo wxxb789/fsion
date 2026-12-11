@@ -8,6 +8,7 @@ open System.Security.Cryptography
 open System.Text
 open System.Threading
 open FSharp.Compiler.Interactive.Shell
+open Fsion.Protocol
 open Fsiond.FsiEvaluator
 open Fsiond.GlobalHooks
 open Fsiond.HandleTracker
@@ -41,7 +42,8 @@ type SessionCleaner
     let mutable pendingUnloadPhase1 = 0
     let mutable pendingUnloadPhase2 = 0
     let mutable lastTrimmedExitTick = -1L
-    let trimIdleMs = if trimIdleMinutes > 0.0 then int64 (trimIdleMinutes * 60000.0) else 0L
+    let trimIdleMs =
+        if trimIdleMinutes > 0.0 then ttlMilliseconds trimIdleMinutes else 0L
 
     let drainReleasedSessions () =
         lock releasedGate (fun () ->
@@ -240,7 +242,8 @@ type NamedSessionStore
         onEvicted: unit -> unit,
         logError: string -> unit
     ) =
-    let sessionTtlMs = int64 (max 0.0 sessionTtlMinutes * 60000.0)
+    let sessionTtlMs =
+        if sessionTtlMinutes <= 0.0 then 0L else ttlMilliseconds sessionTtlMinutes
     let namedGate = obj ()
     let namedSessions = Dictionary<string, NamedSessionEntry>()
 

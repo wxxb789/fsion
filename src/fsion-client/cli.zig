@@ -95,8 +95,8 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             }
         } else if (std.mem.eql(u8, arg, "--idle-ttl") and index + 1 < argv.len) {
             if (common.parseF64(argv[index + 1])) |v| {
-                if (v > 0.0) {
-                    options.idle_ttl_minutes = v;
+                if (common.isValidTtlMinutes(v)) {
+                    options.idle_ttl_minutes = common.clampTtlMinutes(v);
                     index += 2;
                 } else {
                     outcome = .{ .err = concatErr("invalid --idle-ttl value: ", argv[index + 1]) };
@@ -117,8 +117,8 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             index += 1;
         } else if (std.mem.eql(u8, arg, "--session-ttl") and index + 1 < argv.len) {
             if (common.parseF64(argv[index + 1])) |v| {
-                if (v > 0.0) {
-                    options.session_ttl_minutes = v;
+                if (common.isValidTtlMinutes(v)) {
+                    options.session_ttl_minutes = common.clampTtlMinutes(v);
                     index += 2;
                 } else {
                     outcome = .{ .err = concatErr("invalid --session-ttl value: ", argv[index + 1]) };

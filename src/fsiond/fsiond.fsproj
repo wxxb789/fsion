@@ -9,6 +9,9 @@
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Fsion.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="Log.fs" />
     <Compile Include="Ambient.fs" />
     <Compile Include="Prelude.fs" />

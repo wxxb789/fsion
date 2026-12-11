@@ -240,6 +240,16 @@ let private isTrustedRuntimeAssemblyPath (fullPath: string) =
     (runtimeTrustedRoots |> Array.exists (fun root -> fullPath.StartsWith(root, pathComparison)))
     || bundledTrustedAssemblies.Contains fullPath
 
+let isTrustedRuntimeAssembly (assembly: Assembly) =
+    try
+        if assembly.IsDynamic then
+            false
+        else
+            let location = assembly.Location
+            not (String.IsNullOrEmpty location) && isTrustedRuntimeAssemblyPath (Path.GetFullPath location)
+    with _ ->
+        false
+
 let private tryDefaultAssemblyLocation (asm: Assembly) =
     if not asm.IsDynamic && Object.ReferenceEquals(AssemblyLoadContext.GetLoadContext asm, AssemblyLoadContext.Default) then
         let loc =
@@ -255,6 +265,73 @@ let private tryDefaultAssemblyLocation (asm: Assembly) =
             if isTrustedRuntimeAssemblyPath fullLoc then ValueSome fullLoc else ValueNone
     else
         ValueNone
+
+let private managedReferencePaths = HashSet<string>(pathComparer)
+
+let registerManagedReferencePaths (paths: string seq) =
+    lock baselineSync (fun () ->
+        for path in paths do
+            if not (String.IsNullOrWhiteSpace path) then
+                try
+                    managedReferencePaths.Add(Path.GetFullPath path) |> ignore
+                with _ ->
+                    ())
+
+let private taintTracking = ref 0
+let private taintFlag = ref 0
+
+let beginTaintTracking () =
+    Interlocked.Increment(&taintTracking.contents) |> ignore
+
+let endTaintTracking () =
+    Interlocked.Decrement(&taintTracking.contents) |> ignore
+
+let takeTaint () =
+    Interlocked.Exchange(&taintFlag.contents, 0) = 1
+
+let mutable private taintedAssembly = ""
+
+let taintedAssemblyDescription () =
+    lock baselineSync (fun () -> taintedAssembly)
+
+// An assembly loaded into the non-collectible default context outlives every script that can
+// reference it, so the only safe reactor response is retiring this generation after the run.
+let private noteAssemblyLoaded (assembly: Assembly) =
+    if Volatile.Read(&taintTracking.contents) > 0 then
+        try
+            if
+                Object.ReferenceEquals(AssemblyLoadContext.GetLoadContext assembly, AssemblyLoadContext.Default)
+                && not assembly.IsCollectible
+            then
+                let location =
+                    try
+                        assembly.Location
+                    with _ ->
+                        ""
+
+                let trusted =
+                    match tryDefaultAssemblyLocation assembly with
+                    | ValueSome _ -> true
+                    | ValueNone ->
+                        if String.IsNullOrEmpty location then
+                            false
+                        else
+                            let fullLocation = Path.GetFullPath location
+                            lock baselineSync (fun () -> managedReferencePaths.Contains fullLocation)
+
+                if not trusted then
+                    lock baselineSync (fun () ->
+                        let name =
+                            try
+                                assembly.GetName().Name
+                            with _ ->
+                                "<unknown>"
+
+                        taintedAssembly <- name + " @ " + location)
+
+                    Interlocked.Exchange(&taintFlag.contents, 1) |> ignore
+        with _ ->
+            ()
 
 // Track exact `(HandleValue, dwVolumeSerialNumber, FileIndex)` triples opened by CoreCLR when
 // loading trusted runtime/bundled assemblies so user handles on renamed/replaced files are never
@@ -409,6 +486,18 @@ let private recordPosixHandleForAssembly (asm: Assembly) =
             ()
 
 let initializeBaseline () =
+    lock baselineSync (fun () ->
+        if not assemblyLoadHooked then
+            assemblyLoadHooked <- true
+
+            AppDomain.CurrentDomain.AssemblyLoad.Add(fun args ->
+                noteAssemblyLoaded args.LoadedAssembly
+
+                if OperatingSystem.IsWindows() then
+                    recordHandleBaselineForAssembly args.LoadedAssembly
+                elif OperatingSystem.IsLinux() then
+                    recordPosixHandleForAssembly args.LoadedAssembly))
+
     if OperatingSystem.IsWindows() then
         lock baselineSync (fun () ->
             match listRegularDiskFiles () with
@@ -422,16 +511,7 @@ let initializeBaseline () =
                         hs.Add id |> ignore
 
                 baselineHandlesOpt <- ValueSome hs
-            | ValueNone -> ()
-
-            if not assemblyLoadHooked then
-                assemblyLoadHooked <- true
-                AppDomain.CurrentDomain.AssemblyLoad.Add(fun args -> recordHandleBaselineForAssembly args.LoadedAssembly))
-    elif OperatingSystem.IsLinux() then
-        lock baselineSync (fun () ->
-            if not assemblyLoadHooked then
-                assemblyLoadHooked <- true
-                AppDomain.CurrentDomain.AssemblyLoad.Add(fun args -> recordPosixHandleForAssembly args.LoadedAssembly))
+            | ValueNone -> ())
 
 let recordBuiltinWarmBaseline () =
     if OperatingSystem.IsWindows() then

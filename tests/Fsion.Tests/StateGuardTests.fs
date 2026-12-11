@@ -290,3 +290,119 @@ printfn "clean %.2f|%s" 1.5 (if isNull CultureInfo.DefaultThreadCurrentCulture t
             Assert.Equal("before" + Environment.NewLine, rCaughtTimeout.Stdout)
             Assert.DoesNotContain("@@FSION-EXIT", rCaughtTimeout.Stdout)
             Assert.DoesNotContain("@@FSION-EXIT", rCaughtTimeout.Stderr))
+
+    [<Fact>]
+    member _.``script handlers on every process hook are detached before the next run and never execute`` () =
+        withContext "global-hook-ownership" (fun context _ ->
+            let prime = context.Run([ "--pool-size"; "2"; "warmup" ], timeoutMs = 120000)
+            Assert.True(prime.ExitCode = 0, prime.Stderr)
+            let daemonPid = context.DaemonPid()
+            Assert.True(daemonPid.IsSome)
+
+            let attach =
+                String.concat
+                    "\n"
+                    [ "let payload = Array.zeroCreate<byte> (4 * 1024 * 1024)"
+                      "let marker (tag: string) = System.Console.Error.WriteLine(\"LEAK:\" + tag + \":\" + string payload.Length)"
+                      "let flags = System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.Static ||| System.Reflection.BindingFlags.Instance"
+                      "let add (t: System.Type) (target: obj) (name: string) (d: System.Delegate) ="
+                      "    t.GetEvent(name, flags).AddEventHandler(target, d)"
+                      "let domain = box System.AppDomain.CurrentDomain"
+                      "add typeof<System.AppDomain> domain \"ProcessExit\" (System.EventHandler(fun _ _ -> marker \"process-exit\"))"
+                      "add typeof<System.AppDomain> domain \"DomainUnload\" (System.EventHandler(fun _ _ -> marker \"domain-unload\"))"
+                      "add typeof<System.AppDomain> domain \"FirstChanceException\" (System.EventHandler<System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs>(fun _ _ -> marker \"first-chance\"))"
+                      "add typeof<System.AppDomain> domain \"UnhandledException\" (System.UnhandledExceptionEventHandler(fun _ _ -> marker \"unhandled\"))"
+                      "add typeof<System.AppDomain> domain \"AssemblyResolve\" (System.ResolveEventHandler(fun _ _ -> marker \"assembly-resolve\"; null))"
+                      "add typeof<System.AppDomain> domain \"TypeResolve\" (System.ResolveEventHandler(fun _ _ -> marker \"type-resolve\"; null))"
+                      "add typeof<System.AppDomain> domain \"ResourceResolve\" (System.ResolveEventHandler(fun _ _ -> marker \"resource-resolve\"; null))"
+                      "add typeof<System.Threading.Tasks.TaskScheduler> null \"UnobservedTaskException\" (System.EventHandler<System.Threading.Tasks.UnobservedTaskExceptionEventArgs>(fun _ _ -> marker \"unobserved\"))"
+                      "add typeof<System.Console> null \"CancelKeyPress\" (System.ConsoleCancelEventHandler(fun _ _ -> marker \"cancel\"))"
+                      "add typeof<System.Runtime.Loader.AssemblyLoadContext> (box System.Runtime.Loader.AssemblyLoadContext.Default) \"Resolving\" (System.Func<System.Runtime.Loader.AssemblyLoadContext, System.Reflection.AssemblyName, System.Reflection.Assembly>(fun _ _ -> marker \"resolving\"; null))"
+                      "add typeof<System.Runtime.Loader.AssemblyLoadContext> (box System.Runtime.Loader.AssemblyLoadContext.Default) \"ResolvingUnmanagedDll\" (System.Func<System.Reflection.Assembly, string, nativeint>(fun _ _ -> marker \"resolving-unmanaged\"; 0n))"
+                      "printfn \"attached\"" ]
+
+            let attached = context.Run([ "-e"; attach ], timeoutMs = 60000)
+            Assert.True(attached.ExitCode = 0, attached.Stderr)
+            Assert.Contains("attached", attached.Stdout)
+
+            let trigger =
+                String.concat
+                    "\n"
+                    [ "try failwith \"first-chance-trigger\" with _ -> ()"
+                      "try System.Reflection.Assembly.Load(\"MissingAsm_6c232aa4\") |> ignore with _ -> ()"
+                      "try System.Type.GetType(\"MissingAsm_6c232aa4.T, MissingAsm_6c232aa4\") |> ignore with _ -> ()"
+                      "System.Threading.Tasks.Task.Run(fun () -> failwith \"unobserved-trigger\") |> ignore"
+                      "System.Threading.Tasks.Task.Delay(50).Wait()"
+                      "System.GC.Collect()"
+                      "System.GC.WaitForPendingFinalizers()"
+                      "System.Console.Write(\"victim-ok\")" ]
+
+            let victim = context.Run([ "-e"; trigger ], timeoutMs = 60000)
+            Assert.True(victim.ExitCode = 0, victim.Stderr)
+            Assert.Equal("victim-ok", victim.Stdout)
+            Assert.DoesNotContain("LEAK:", victim.Stdout)
+            Assert.DoesNotContain("LEAK:", victim.Stderr)
+            Assert.Equal(daemonPid, context.DaemonPid())
+
+            let metrics = context.MetricsOrFail()
+            Assert.Equal(0, metrics.AliveDisposedSessions)
+            Assert.True(
+                metrics.ScriptAssemblies <= metrics.PoolTarget,
+                $"retired script assemblies stayed loaded: {metrics.ScriptAssemblies} > {metrics.PoolTarget}"
+            ))
+
+    [<Fact>]
+    member _.``named session handlers are suspended outside the session and dropped by reset`` () =
+        withContext "named-hook-suspension" (fun context _ ->
+            let attach =
+                String.concat
+                    "\n"
+                    [ "let add (t: System.Type) (target: obj) (name: string) (d: System.Delegate) ="
+                      "    t.GetEvent(name, System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.Static ||| System.Reflection.BindingFlags.Instance).AddEventHandler(target, d)"
+                      "add typeof<System.AppDomain> (box System.AppDomain.CurrentDomain) \"AssemblyResolve\" (System.ResolveEventHandler(fun _ _ -> System.Console.Error.WriteLine(\"NAMED-HANDLER\"); null))"
+                      "System.Console.Write(\"attached\")" ]
+            let first = context.Run([ "--session"; "hooks"; "-e"; attach ], timeoutMs = 120000)
+            Assert.True(first.ExitCode = 0, first.Stderr)
+            Assert.Equal("attached", first.Stdout)
+
+            let trigger =
+                "try System.Reflection.Assembly.Load(\"MissingNamed_6c232aa4\") |> ignore with _ -> ()\nSystem.Console.Write(\"triggered\")"
+
+            let stateless = context.Run([ "-e"; trigger ], timeoutMs = 60000)
+            Assert.True(stateless.ExitCode = 0, stateless.Stderr)
+            Assert.DoesNotContain("NAMED-HANDLER", stateless.Stderr)
+
+            let sameSession = context.Run([ "--session"; "hooks"; "-e"; trigger ], timeoutMs = 60000)
+            Assert.True(sameSession.ExitCode = 0, sameSession.Stderr)
+            Assert.Contains("NAMED-HANDLER", sameSession.Stderr)
+
+            let afterReset =
+                context.Run([ "--session"; "hooks"; "--reset"; "-e"; trigger ], timeoutMs = 60000)
+            Assert.True(afterReset.ExitCode = 0, afterReset.Stderr)
+            Assert.DoesNotContain("NAMED-HANDLER", afterReset.Stderr))
+
+    [<Fact>]
+    member _.``an untrusted assembly in the default context retires the generation and the next run succeeds`` () =
+        withContext "taint-default-alc" (fun context directory ->
+            let prime = context.Run([ "--pool-size"; "2"; "warmup" ], timeoutMs = 120000)
+            Assert.True(prime.ExitCode = 0, prime.Stderr)
+            let oldPid = context.DaemonPid()
+            Assert.True(oldPid.IsSome)
+
+            let userAssembly = Path.Combine(directory, "user-" + Guid.NewGuid().ToString("N") + ".dll")
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Fsion.Tests.dll"), userAssembly)
+
+            let loadCode =
+                "let loaded = System.Reflection.Assembly.LoadFrom(@\""
+                + userAssembly
+                + "\")\nSystem.Console.Write(loaded.GetName().Name)"
+            let loaded = context.Run([ "-e"; loadCode ], timeoutMs = 60000)
+            Assert.True(loaded.ExitCode = 0, loaded.Stderr)
+            Assert.Equal("Fsion.Tests", loaded.Stdout)
+
+            let after = context.Run([ "-e"; "printfn \"after-taint\"" ], timeoutMs = 120000)
+            Assert.True(after.ExitCode = 0, after.Stderr)
+            Assert.Equal("after-taint" + Environment.NewLine, after.Stdout)
+            let newPid = context.DaemonPid()
+            Assert.True(newPid.IsSome)
+            Assert.NotEqual(oldPid, newPid))

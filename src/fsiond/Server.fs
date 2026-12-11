@@ -29,6 +29,7 @@ type [<NoEquality; NoComparison>] private Hooks =
       Metrics: unit -> MetricsInfo
       Retire: unit -> unit
       Respawn: unit -> unit
+      ClearTombstones: unit -> unit
       Stop: unit -> unit }
 
 // Pull-on-read Stream backed by IPC StdinReadRequest / StdinChunk frames.
@@ -147,13 +148,15 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
                          + string report.Outcome.TimedOut
                          + " wedged="
                          + string report.Wedged
+                         + " tainted="
+                         + string report.Tainted
                          + (if options.Oneshot then " totalExecuted=" + string (hooks.Status().Executed) else "")
                          + " daemonMs="
                          + daemonMs.ToString("F3", CultureInfo.InvariantCulture)
                          + " elapsedMs="
                          + string (int daemonMs))
 
-                if report.Wedged then
+                if report.Wedged || report.Tainted then
                     hooks.Retire ()
                     hooks.Respawn ()
 
@@ -173,7 +176,7 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
 
                 logExecuted ()
 
-                if options.Oneshot && not report.Wedged then
+                if options.Oneshot && not report.Wedged && not report.Tainted then
                     hooks.Stop ()
             | Ping (preludePath, noPrelude, workingDirectory, environment) ->
                 let spec =
@@ -191,6 +194,7 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
             | GetMetrics -> sendResponse connection (Metrics(hooks.Metrics ()))
             | Shutdown ->
                 sendResponseWithVersion requestVersion connection ShuttingDown
+                hooks.ClearTombstones ()
                 hooks.Stop ()
             | StdinChunk _ -> ()
     with ex ->
@@ -316,6 +320,7 @@ let run (options: Options) (listener: IListener) (releaseOwnership: unit -> unit
           Metrics = fun () -> session.Metrics ()
           Retire = retire
           Respawn = respawn
+          ClearTombstones = session.ClearTombstones
           Stop = stop }
 
     let acceptLoop =

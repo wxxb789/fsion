@@ -25,7 +25,8 @@ type RunOutcome =
 
 type ExecutionReport =
     { Outcome: RunOutcome
-      Wedged: bool }
+      Wedged: bool
+      Tainted: bool }
 
 [<NoComparison>]
 type SessionHostOptions =
@@ -162,6 +163,7 @@ type private RunnerThreadPool() =
 
 type SessionHost(options: SessionHostOptions) =
     let runnerPool = RunnerThreadPool()
+    let () = initializeBaseline ()
     let daemonBaselineGlobalState = captureGlobalState ()
     let targetPoolSize = if options.Oneshot then 1 else max 0 options.PoolSize
     let claimWaiters = ref 0
@@ -204,7 +206,6 @@ type SessionHost(options: SessionHostOptions) =
         )
 
     do
-        initializeBaseline ()
         pool.StartBackgroundReplenisher()
 
         if not options.Oneshot && namedStore.TtlMs > 0L then
@@ -260,6 +261,7 @@ type SessionHost(options: SessionHostOptions) =
         let outWriter = new RunTextWriter()
         let errWriter = new RunTextWriter()
         let mutable capturedExit: (int * string) option = None
+        let handlerDrift = ref false
 
         let gateDeadline =
             if timeoutMs > 0 then
@@ -280,11 +282,33 @@ type SessionHost(options: SessionHostOptions) =
               Diagnostics = [||]
               TimedOut = false }
 
-        let runInSession (claimed: WarmSession) (stateless: bool) =
+        let runInSession
+            (claimed: WarmSession)
+            (stateless: bool)
+            (startHandlers: unit -> unit)
+            (finishHandlers: WarmSession -> unit)
+            =
             let started = Stopwatch.GetTimestamp()
             let mutable evaluateMs = 0.0
             let mutable handleBaseline = emptyBaseline
             let mutable entered = false
+            let mutable handlersStarted = false
+            let mutable handlersFinished = false
+
+            let closeHandlers () =
+                if handlersStarted && not handlersFinished then
+                    handlersFinished <- true
+                    finishHandlers claimed
+
+                    let unexpected = GlobalHooks.unexpectedHandlers daemonBaselineGlobalState.Hooks
+
+                    if not (unexpected |> Array.isEmpty) then
+                        handlerDrift.Value <- true
+
+                        unexpected
+                        |> Array.truncate 8
+                        |> Array.iter (fun (kind, handler) ->
+                            logDetail ("handler drift " + kind + " " + GlobalHooks.describe handler))
 
             try
                 let gateWaitMs = remainingGateMs ()
@@ -297,6 +321,8 @@ type SessionHost(options: SessionHostOptions) =
 
                     try
                         Ambient.set { Out = outWriter; Error = errWriter; In = runStdin }
+                        handlersStarted <- true
+                        startHandlers ()
 
                         try
                             claimed.BindExecutionContext(
@@ -331,8 +357,16 @@ type SessionHost(options: SessionHostOptions) =
                                     if stateless then
                                         handleBaseline <- captureBeforeRun ()
 
+                                    beginTaintTracking ()
+
                                     let evaluateStarted = Stopwatch.GetTimestamp()
-                                    let exitCode, diagnostics = evaluate claimed request prepared outWriter errWriter runCts.Token
+
+                                    let exitCode, diagnostics =
+                                        try
+                                            evaluate claimed request prepared outWriter errWriter runCts.Token
+                                        finally
+                                            endTaintTracking ()
+
                                     evaluateMs <- Stopwatch.GetElapsedTime(evaluateStarted).TotalMilliseconds
                                     Interlocked.Increment(&executed.contents) |> ignore
 
@@ -348,11 +382,14 @@ type SessionHost(options: SessionHostOptions) =
                         finally
                             Ambient.clear ()
                             restoreGlobalState daemonBaselineGlobalState
+                            closeHandlers ()
                     finally
                         if entered then
                             processState.Exit()
             finally
                 try
+                    closeHandlers ()
+
                     if stateless then
                         if entered then
                             cleaner.ReleaseAfterRun(handleBaseline, claimed)
@@ -396,7 +433,7 @@ type SessionHost(options: SessionHostOptions) =
                             let claimed = pool.Claim(targetSpec, disconnectToken)
 
                             try
-                                runInSession claimed true
+                                runInSession claimed true ignore (fun active -> removeOwnedHandlers active |> ignore)
                             with :? OperationCanceledException ->
                                 canceledOutcome ()
                         | Some sessionId ->
@@ -425,15 +462,26 @@ type SessionHost(options: SessionHostOptions) =
                                             | Some warm when warm.Prelude <> expectedTag ->
                                                 cleaner.Release warm
                                                 entry.Session <- None
+                                                entry.SavedHandlers <- None
                                             | _ -> ()
 
                                             if entry.Session.IsNone then
+                                                entry.SavedHandlers <- None
                                                 entry.Session <- Some(pool.Claim(targetSpec, disconnectToken))
                                                 namedStore.WriteTombstone sessionId
 
                                             let outcome =
                                                 try
-                                                    runInSession entry.Session.Value false
+                                                    runInSession
+                                                        entry.Session.Value
+                                                        false
+                                                        (fun () ->
+                                                            match entry.SavedHandlers with
+                                                            | Some saved ->
+                                                                GlobalHooks.add saved
+                                                                entry.SavedHandlers <- None
+                                                            | None -> ())
+                                                        (fun active -> entry.SavedHandlers <- Some(removeOwnedHandlers active))
                                                 with :? OperationCanceledException ->
                                                     canceledOutcome ()
 
@@ -456,9 +504,26 @@ type SessionHost(options: SessionHostOptions) =
         let worker = runnerPool.Run work
         let canceledFirst = Task.WaitAny(worker, canceledSignal.Task) = 1
 
+        let tainted () =
+            let drift = handlerDrift.Value
+            let loaded = takeTaint ()
+
+            if (drift || loaded) && options.LogPath.IsSome then
+                logDetail (
+                    "run taint drift="
+                    + string drift
+                    + " unmanagedAssemblyLoad="
+                    + string loaded
+                    + " assembly="
+                    + HandleTracker.taintedAssemblyDescription ()
+                )
+
+            drift || loaded
+
         if not canceledFirst then
             { Outcome = worker.GetAwaiter().GetResult()
-              Wedged = false }
+              Wedged = false
+              Tainted = tainted () }
         else
             let completedInGrace =
                 try
@@ -468,7 +533,8 @@ type SessionHost(options: SessionHostOptions) =
 
             if completedInGrace then
                 { Outcome = worker.GetAwaiter().GetResult()
-                  Wedged = false }
+                  Wedged = false
+                  Tainted = tainted () }
             else
                 let timedOut = Volatile.Read(&timeoutFired.contents) = 1
 
@@ -483,7 +549,8 @@ type SessionHost(options: SessionHostOptions) =
                     match capturedExit with
                     | Some (code, marker) ->
                         { Outcome = exitOutcome code marker
-                          Wedged = true }
+                          Wedged = true
+                          Tainted = true }
                     | None ->
                         { Outcome =
                             { ExitCode = TimeoutExitCode
@@ -491,7 +558,8 @@ type SessionHost(options: SessionHostOptions) =
                               StandardError = appendMessage (errWriter.SafeText()) message
                               Diagnostics = [||]
                               TimedOut = timedOut }
-                          Wedged = true }
+                          Wedged = true
+                          Tainted = true }
                 else
                     { Outcome =
                         { ExitCode = if timedOut then TimeoutExitCode else 1
@@ -499,7 +567,10 @@ type SessionHost(options: SessionHostOptions) =
                           StandardError = appendMessage (errWriter.SafeText()) message
                           Diagnostics = [||]
                           TimedOut = timedOut }
-                      Wedged = false }
+                      Wedged = false
+                      Tainted = tainted () }
+
+    member _.ClearTombstones() = namedStore.ClearEndpointTombstones ()
 
     member _.Metrics() : MetricsInfo =
         pool.AwaitAllPoolsWarm 30000L

@@ -13,6 +13,7 @@ open FSharp.Compiler.Interactive.Shell
 open FSharp.Compiler.Tokenization
 open Fsion.Protocol
 open Fsiond.Ambient
+open Fsiond.GlobalHooks
 open Fsiond.HandleTracker
 open Fsiond.RuntimeGuards
 
@@ -123,6 +124,7 @@ type WarmSession() =
     member val SetCompilerDirectory: (string -> unit) option = None with get, set
     member val PreludeTypes = HashSet<Type>() with get, set
     member val Handlers: SessionHandlers = emptySessionHandlers with get, set
+    member val HandlerRegistration = 0 with get, set
 
     member this.BindExecutionContext(runToken: CancellationToken, onExit: int -> string -> unit) =
         match this.CancellationTokenProperty, this.State with
@@ -154,7 +156,7 @@ type WarmSession() =
         | Some property, Some state -> property.SetValue(state, null)
         | _ -> ()
 
-    member this.DetachForCleanup() : FsiEvaluationSession option * SessionHandlers =
+    member this.DetachForCleanup() : FsiEvaluationSession option * SessionHandlers * int =
         match this.Session with
         | Some session -> clearScriptStatics this.PreludeTypes session.DynamicAssemblies
         | None -> ()
@@ -164,6 +166,7 @@ type WarmSession() =
 
         let session = this.Session
         let handlers = this.Handlers
+        let registration = this.HandlerRegistration
         this.Session <- None
         this.State <- None
         this.CommandLineArgsProperty <- None
@@ -173,7 +176,22 @@ type WarmSession() =
         this.ExitCallbackProperty <- None
         this.SetCompilerDirectory <- None
         this.Handlers <- emptySessionHandlers
-        session, handlers
+        this.HandlerRegistration <- 0
+        session, handlers, registration
+
+let removeOwnedHandlers (claimed: WarmSession) : HookSnapshot =
+    match claimed.Session with
+    | None -> emptySnapshot
+    | Some session ->
+        let assemblies =
+            try
+                session.DynamicAssemblies
+            with _ ->
+                [||]
+
+        let owned = ownedSubset assemblies (flatten claimed.Handlers.Hooks) (snapshot ())
+        remove owned
+        owned
 
 type PreparedSource =
     { SourceName: string
@@ -428,6 +446,7 @@ let private evaluateUserPrelude (session: FsiEvaluationSession) (logPath: string
 
             match NugetCache.prepare session.InteractiveChecker logPath text directory path with
             | Some plan ->
+                registerManagedReferencePaths plan.ReferencedAssemblies
                 session.EvalInteraction(NugetCache.referenceBlock plan, "fsion-prelude-refs.fsx")
                 session.EvalInteraction(plan.RewrittenSource, path)
             | None -> session.EvalInteraction(text, path)
@@ -439,7 +458,7 @@ let private evaluateUserPrelude (session: FsiEvaluationSession) (logPath: string
         with ex ->
             raise (PreludeEvaluationFailure(exactTag, ex))
 
-let createWarmSession
+let private createWarmSessionCore
     (ensureBaselineWhenIdle: bool -> unit)
     (onSessionCreated: unit -> unit)
     (failedWarmOut: WarmSession option ref)
@@ -539,11 +558,27 @@ let createWarmSession
             for assembly in session.DynamicAssemblies do
                 warm.PreludeTypes.UnionWith(assembly.GetTypes())
 
+        warm.Handlers <- diffSessionHandlers handlersBefore
+        warm.HandlerRegistration <- registerSessionHandlers warm.Handlers
         succeeded <- true
         warm
     finally
         if not succeeded then
             failedWarmOut.Value <- Some warm
+
+let createWarmSession
+    (ensureBaselineWhenIdle: bool -> unit)
+    (onSessionCreated: unit -> unit)
+    (failedWarmOut: WarmSession option ref)
+    (logPath: string option)
+    (spec: Prelude.Spec)
+    : WarmSession =
+    beginSessionCreation ()
+
+    try
+        createWarmSessionCore ensureBaselineWhenIdle onSessionCreated failedWarmOut logPath spec
+    finally
+        endSessionCreation ()
 
 let private stripLeadingBom (text: string) =
     if text.Length > 0 && text.[0] = '\uFEFF' then text.Substring 1 else text
@@ -585,7 +620,9 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
                 if request.Mode = "file" && sourceExists then sourcePath else sourceName
 
             NugetCache.prepare checker logPath text scriptDirectory directiveSource
-            |> Option.map (fun plan -> NugetCache.referenceBlock plan, plan.RewrittenSource)
+            |> Option.map (fun plan ->
+                registerManagedReferencePaths plan.ReferencedAssemblies
+                NugetCache.referenceBlock plan, plan.RewrittenSource)
         | _ -> None
 
     { SourceName = sourceName

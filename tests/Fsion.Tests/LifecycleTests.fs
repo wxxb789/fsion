@@ -290,3 +290,52 @@ let ``defaultEndpointName ignores USERNAME and USER environment overrides`` () =
         Assert.DoesNotContain("spoofed-beta", ep2)
     finally
         tryDeleteDirectory workingDirectory
+
+[<Fact>]
+let ``--no-daemon refuses an explicit shared --pipe endpoint without starting a daemon`` () =
+    withContext "oneshot-pipe-conflict" (fun context _ ->
+        let result = context.Run([ "--no-daemon"; "--pipe"; "shared-endpoint"; "-e"; "()" ], timeoutMs = 30000)
+        Assert.NotEqual(0, result.ExitCode)
+        Assert.Contains("--no-daemon", result.Stderr)
+        Assert.Contains("--pipe", result.Stderr)
+        Assert.True((context.DaemonPid()).IsNone, "a rejected one-shot started a daemon"))
+
+[<Fact>]
+let ``named session tombstones live under the private runtime directory and are removed on clean stop`` () =
+    withContext "tombstone-runtime-dir" (fun context _ ->
+        let legacyPattern = "fsion-sessions-" + Ipc.sanitizeName Environment.UserName + "-*"
+        let legacyBefore = Directory.GetDirectories(Path.GetTempPath(), legacyPattern)
+
+        let runtimeRoot = Ipc.runtimeStateDirectory ()
+        let generationFiles () =
+            if Directory.Exists runtimeRoot then
+                Directory.GetFiles(runtimeRoot, "*.gen", SearchOption.AllDirectories)
+            else
+                [||]
+
+        let before = generationFiles () |> Set.ofArray
+
+        let run = context.Run([ "--session"; "tombstone-probe"; "-e"; "printfn \"named\"" ], timeoutMs = 120000)
+        Assert.Equal(0, run.ExitCode)
+        Assert.Equal("named" + Environment.NewLine, run.Stdout)
+
+        Assert.True(
+            SpinWait.SpinUntil(
+                Func<bool>(fun () -> generationFiles () |> Array.exists (fun file -> not (before.Contains file))),
+                TimeSpan.FromSeconds 15.0
+            ),
+            "the named session tombstone was not written under the private runtime directory"
+        )
+
+        Assert.Empty(Directory.GetDirectories(Path.GetTempPath(), legacyPattern) |> Array.except legacyBefore)
+
+        let stop = context.Run([ "daemon"; "stop" ], timeoutMs = 30000)
+        Assert.Equal(0, stop.ExitCode)
+
+        Assert.True(
+            SpinWait.SpinUntil(
+                Func<bool>(fun () -> generationFiles () |> Array.forall (fun file -> before.Contains file)),
+                TimeSpan.FromSeconds 15.0
+            ),
+            "the endpoint tombstones survived an explicit daemon stop"
+        ))

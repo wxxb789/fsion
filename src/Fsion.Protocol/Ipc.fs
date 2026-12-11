@@ -171,6 +171,21 @@ let socketPath (endpoint: Endpoint) =
 
         Path.Combine(fallbackBase, "fsion-" + hash + ".sock")
 
+let runtimeStateDirectory () =
+    if isWindows then
+        let identity = sanitizeName (defaultUserIdentity ())
+
+        let baseDirectory =
+            match Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData with
+            | null | "" -> Path.Combine(Path.GetTempPath(), "fsion-" + identity)
+            | local -> Path.Combine(local, "fsion")
+
+        let directory = Path.Combine(baseDirectory, "sessions", identity)
+        Directory.CreateDirectory directory |> ignore
+        directory
+    else
+        ensurePrivatePosixDirectory (Path.Combine(posixSocketDirectory (), "sessions"))
+
 let tryAcquireUnixEndpointLock (endpoint: Endpoint) : (unit -> unit) option =
     if isWindows then
         Some ignore

@@ -565,4 +565,6 @@ let run (options: Options) (startListener: unit -> IListener) (releaseOwnership:
     while Volatile.Read(&activeRequests) > 0 && DateTime.UtcNow < drainDeadline do
         Thread.Sleep 50
     watchdog.Wait 1000 |> ignore
+    // Guarantee listener teardown runs before ownership release on every exit path.
+    stop ()
     0

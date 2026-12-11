@@ -408,22 +408,26 @@ type private WindowsListener(name: string) =
         }
 
     member _.Stop() =
-        let toDisposePending, toDisposeStandby =
+        let shouldStop, toDisposePending, toDisposeStandby =
             lock stopSync (fun () ->
-                stopped <- true
-                let current = pending
-                let next = standby
-                pending <- None
-                standby <- None
-                current, next)
-        cancellation.Cancel()
-        for item in [ toDisposePending; toDisposeStandby ] do
-            item
-            |> Option.iter (fun server ->
-                try
-                    server.Dispose()
-                with _ ->
-                    ())
+                if stopped then
+                    false, None, None
+                else
+                    stopped <- true
+                    let current = pending
+                    let next = standby
+                    pending <- None
+                    standby <- None
+                    true, current, next)
+        if shouldStop then
+            cancellation.Cancel()
+            for item in [ toDisposePending; toDisposeStandby ] do
+                item
+                |> Option.iter (fun server ->
+                    try
+                        server.Dispose()
+                    with _ ->
+                        ())
     interface IListener with
         member this.Accept() = this.Accept()
         member this.Stop() = this.Stop()
@@ -432,6 +436,7 @@ type private WindowsListener(name: string) =
 type private UnixListener(path: string) =
     let cancellation = new CancellationTokenSource()
     let socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+    let mutable stopped = 0
 
     do
         socket.Bind(UnixDomainSocketEndPoint path)
@@ -447,15 +452,18 @@ type private UnixListener(path: string) =
         }
 
     member _.Stop() =
-        cancellation.Cancel()
-        try
-            socket.Dispose()
-        with _ ->
-            ()
-        try
-            File.Delete path
-        with _ ->
-            ()
+        // Idempotent: a second Stop()/Dispose() after stop() already released endpoint
+        // ownership must never unlink a replacement daemon's newly bound socket at `path`.
+        if Interlocked.Exchange(&stopped, 1) = 0 then
+            cancellation.Cancel()
+            try
+                socket.Dispose()
+            with _ ->
+                ()
+            try
+                File.Delete path
+            with _ ->
+                ()
 
     interface IListener with
         member this.Accept() = this.Accept()

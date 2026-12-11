@@ -367,7 +367,7 @@ pub fn writeEnv(req: *Buf) void {
         const entry_len = wlen(block + p);
         var eq: usize = 0;
         while (eq < entry_len and block[p + eq] != '=') eq += 1;
-        if (eq > 0) count += 1;
+        if (eq > 0 and eq < entry_len) count += 1;
         p += entry_len + 1;
     }
 
@@ -377,13 +377,9 @@ pub fn writeEnv(req: *Buf) void {
         const entry_len = wlen(block + p);
         var eq: usize = 0;
         while (eq < entry_len and block[p + eq] != '=') eq += 1;
-        if (eq > 0) {
+        if (eq > 0 and eq < entry_len) {
             appendUtf16AsStr(req, block[p .. p + eq], &scratch);
-            if (eq < entry_len) {
-                appendUtf16AsStr(req, block[p + eq + 1 .. p + entry_len], &scratch);
-            } else {
-                appendUtf16AsStr(req, &.{}, &scratch);
-            }
+            appendUtf16AsStr(req, block[p + eq + 1 .. p + entry_len], &scratch);
         }
         p += entry_len + 1;
     }

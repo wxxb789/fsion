@@ -81,12 +81,12 @@ type internal PullStdinStream
     override _.Write(_, _, _) = raise (NotSupportedException())
 
     override _.Read(buffer: byte[], offset: int, count: int) : int =
-        if eof || count <= 0 then
+        if count <= 0 then
             0
         else
             let mutable written = 0
 
-            while written = 0 && (not eof || prefixOffset < prefixCount) do
+            while written = 0 && (not eof || prefixOffset < prefixCount || pendingOffset < pending.Length) do
                 if not bomChecked then
                     while not bomChecked && prefixCount < 3 do
                         if pendingOffset >= pending.Length then

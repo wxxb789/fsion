@@ -115,10 +115,9 @@ const PreludeResolve = union(enum) {
 
 fn resolvePreludeSelection(env_block: EnvSlice, options: cli.Options, honor_no_prelude: bool) PreludeResolve {
     if (honor_no_prelude and options.no_prelude) return .{ .ok = null };
-    const explicit: ?[]const u8 = options.prelude_path orelse blk: {
-        if (getEnvVal(env_block, "FSION_PRELUDE")) |v| break :blk v;
-        break :blk null;
-    };
+    const env_prelude: ?[]u8 = if (options.prelude_path == null) getEnvVal(env_block, "FSION_PRELUDE") else null;
+    defer if (env_prelude) |raw| common.osFree(raw);
+    const explicit: ?[]const u8 = options.prelude_path orelse (if (env_prelude) |raw| raw else null);
     if (explicit) |raw_path| {
         const full = getFullPath(raw_path) orelse {
             var b = Buf{};

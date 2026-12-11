@@ -33,7 +33,7 @@ let private writeRawFrame (stream: Stream) (payload: byte[]) =
     stream.Write(payload, 0, payload.Length)
     stream.Flush()
 
-let private readPullStream (chunks: (byte[] * bool) list) : byte[] =
+let private readPullStreamCount (count: int) (chunks: (byte[] * bool) list) : byte[] =
     let queue = Queue<byte[] * bool>(chunks)
     use connection = new MemoryStream()
 
@@ -43,15 +43,18 @@ let private readPullStream (chunks: (byte[] * bool) list) : byte[] =
     use stream = new PullStdinStream(connection, obj (), readChunk)
     let buffer = Array.zeroCreate<byte> 64
     let collected = List<byte>()
-    let mutable read = stream.Read(buffer, 0, buffer.Length)
+    let mutable read = stream.Read(buffer, 0, count)
 
     while read > 0 do
         for index in 0 .. read - 1 do
             collected.Add buffer.[index]
 
-        read <- stream.Read(buffer, 0, buffer.Length)
+        read <- stream.Read(buffer, 0, count)
 
     collected.ToArray()
+
+let private readPullStream (chunks: (byte[] * bool) list) : byte[] =
+    readPullStreamCount 64 chunks
 
 let private assertBytes (expected: byte[]) (actual: byte[]) =
     Assert.Equal(Convert.ToHexString expected, Convert.ToHexString actual)
@@ -388,6 +391,18 @@ let ``PullStdinStream strips one UTF-8 BOM across arbitrary chunk splits`` () =
 
     assertBytes [| 0xEFuy |] (readPullStream [ [| 0xEFuy |], true ])
     assertBytes [| 0xEFuy; 0xBBuy |] (readPullStream [ [| 0xEFuy; 0xBBuy |], true ])
+
+[<Fact>]
+let ``PullStdinStream drains buffered prefix and pending bytes after EOF when reads are one byte`` () =
+    let eof = Array.empty<byte>
+
+    assertBytes
+        [| 0xEFuy; 0xBBuy |]
+        (readPullStreamCount 1 [ [| 0xEFuy; 0xBBuy |], false; eof, true ])
+
+    assertBytes
+        [| 0xEFuy; 0xBBuy; 0x00uy; 0x41uy |]
+        (readPullStreamCount 1 [ [| 0xEFuy; 0xBBuy; 0x00uy; 0x41uy |], false; eof, true ])
 
 [<Fact>]
 let ``invalid TTL flags fail before starting a daemon and excessive values clamp across the wire`` () =

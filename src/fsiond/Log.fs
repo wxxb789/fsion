@@ -87,6 +87,16 @@ let private append (path: string) (line: string) =
         finally
             gate.ReleaseMutex()
 
+// Bound once from the OS stderr handle so daemon diagnostics can never reach the
+// per-run `Ambient` writers that `Console.SetError` installs.
+let private daemonStderr : TextWriter =
+    try
+        new StreamWriter(Console.OpenStandardError(), UTF8Encoding(false), AutoFlush = true) :> TextWriter
+    with _ ->
+        TextWriter.Null
+
+let initialize () = daemonStderr.Flush()
+
 let private write (logPath: string option) (level: string) (message: string) =
     let line = DateTime.UtcNow.ToString("o") + " [" + level + "] " + message + Environment.NewLine
     match logPath with
@@ -97,8 +107,8 @@ let private write (logPath: string option) (level: string) (message: string) =
             ()
     | None ->
         try
-            Console.Error.Write line
-            Console.Error.Flush()
+            daemonStderr.Write line
+            daemonStderr.Flush()
         with _ ->
             ()
 

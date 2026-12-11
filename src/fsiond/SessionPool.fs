@@ -46,6 +46,7 @@ type SessionPool
                 let created = Interlocked.Increment(&sessionsCreated)
                 logDetail ("session-created total=" + string created))
             failedWarmOut
+            logPath
             spec
 
     let clearPool (slot: PreludePool) =

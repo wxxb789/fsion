@@ -1,6 +1,7 @@
 module Fsion.Tests.ParityTests
 
 open System
+open System.IO
 open Xunit
 open Fsion.Tests.TestInfra
 
@@ -206,3 +207,76 @@ let ``unicode output matches dotnet fsi`` () =
         let expected = runFsi directory [ "unicode.fsx" ] None
         let actual = context.Run [ "unicode.fsx" ]
         assertSameOutput expected actual)
+
+[<Fact>]
+let ``indented scripts with col-0 comments and string interiors match dotnet fsi`` () =
+    withContext "parity-indented" (fun context directory ->
+        writeFile directory "indented_comment.fsx" "// header\n    let x = 42\n    printfn \"%d\" x\n"
+        let expectedComment = runFsi directory [ "indented_comment.fsx" ] None
+        let actualComment = context.Run [ "indented_comment.fsx" ]
+        assertSameOutput expectedComment actualComment
+
+        writeFile
+            directory
+            "indented_triple.fsx"
+            "    let text = \"\"\"\ncol-0 interior line\n\"\"\"\n    printfn \"len=%d trim=%s\" text.Length (text.Trim())\n"
+
+        let expectedTriple = runFsi directory [ "indented_triple.fsx" ] None
+        let actualTriple = context.Run [ "indented_triple.fsx" ]
+        assertSameOutput expectedTriple actualTriple
+
+        writeFile directory "trailing_exit.fsx" "printfn \"before\"\nexit 42\n"
+        let expectedExit = runFsi directory [ "trailing_exit.fsx" ] None
+        let actualExit = context.Run [ "trailing_exit.fsx" ]
+        assertSameOutput expectedExit actualExit
+
+        writeFile directory "bare_failwith.fsx" "printfn \"before\"\nfailwith \"boom\"\n"
+        let expectedFailwith = runFsi directory [ "bare_failwith.fsx" ] None
+        let actualFailwith = context.Run [ "bare_failwith.fsx" ]
+        assertSameOutput expectedFailwith actualFailwith)
+
+[<Fact>]
+let ``an indented user prelude with col-0 string interiors evaluates like the flat prelude`` () =
+    withContext "parity-indented-prelude" (fun context directory ->
+        let flatPrelude =
+            String.concat
+                "\n"
+                [ "let indentedPreludeGreeting = \"\"\""
+                  "col-0 prelude interior"
+                  "\"\"\""
+                  "let indentedPreludeHello () = \"hello-\" + indentedPreludeGreeting.Trim()"
+                  "ignore (indentedPreludeHello())" ]
+
+        let indentedPrelude =
+            String.concat
+                "\n"
+                [ "// prelude header"
+                  "    let indentedPreludeGreeting = \"\"\""
+                  "col-0 prelude interior"
+                  "\"\"\""
+                  "    let indentedPreludeHello () = \"hello-\" + indentedPreludeGreeting.Trim()"
+                  "    ignore (indentedPreludeHello())" ]
+
+        writeFile directory "flat-prelude.fsx" (flatPrelude + "\n")
+        writeFile directory "indented-prelude.fsx" (indentedPrelude + "\n")
+
+        let code = "printfn \"%s|%d\" (indentedPreludeHello()) (indentedPreludeGreeting.Trim().Length)"
+        writeFile directory "oracle.fsx" (flatPrelude + "\n" + code + "\n")
+
+        let expected = runFsi directory [ "oracle.fsx" ] None
+
+        let indented =
+            context.Run(
+                [ "--prelude"; Path.Combine(directory, "indented-prelude.fsx"); "-e"; code ],
+                timeoutMs = 120000
+            )
+
+        assertSameOutput expected indented
+
+        let flat =
+            context.Run(
+                [ "--prelude"; Path.Combine(directory, "flat-prelude.fsx"); "-e"; code ],
+                timeoutMs = 120000
+            )
+
+        assertSameOutput expected flat)

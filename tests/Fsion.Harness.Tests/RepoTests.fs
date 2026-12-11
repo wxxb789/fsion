@@ -13,6 +13,20 @@ let private assertHelpFrom (workingDirectory: string) : unit =
     Assert.True(result.ExitCode = 0, "build.fsx -- --help failed: " + result.Stderr)
     Assert.Contains("dotnet fsi build.fsx -- gate", result.Stdout)
 
+let private createDirLinkOrJunction (linkPath: string) (targetDir: string) : unit =
+    let created =
+        try
+            Directory.CreateSymbolicLink(linkPath, targetDir) |> ignore
+            true
+        with
+        | :? UnauthorizedAccessException -> false
+        | :? IOException -> false
+
+    if not created then
+        let parent = Path.GetDirectoryName linkPath
+        let mklink = Support.run parent "cmd.exe" [ "/c"; "mklink"; "/J"; linkPath; targetDir ]
+        Assert.True(mklink.ExitCode = 0, mklink.Stderr)
+
 type RootResolutionTests() =
     [<Fact>]
     member _.RepositoryRootHoldsTheSolutionMarker() =
@@ -58,6 +72,57 @@ type RootResolutionTests() =
     member _.TemporaryDirectoryIsOutsideAnyRepository() =
         let temporary = Path.Combine(Path.GetTempPath(), "fsion-harness-absent-" + Guid.NewGuid().ToString("N"))
         Assert.Equal<string option>(None, Repo.tryFindRootFrom temporary)
+
+    [<Fact>]
+    member _.CanonicalPathResolvesNestedSymlinksIdempotentlyAndPreservesContainment() =
+        use temp = new TempDirectory()
+        let realBase = Path.Combine(temp.Path, "real-base")
+        let realRepo = Path.Combine(realBase, "real-repo")
+        Directory.CreateDirectory realRepo |> ignore
+        Support.writeText (Path.Combine(realRepo, "hello.txt")) "clean\n"
+
+        // Mimic macOS `/var -> /private/var`: baseAlias -> realBase, and
+        // repoAlias -> baseAlias/real-repo (target itself passes through symlinked ancestor).
+        let baseAlias = Path.Combine(temp.Path, "base-alias")
+        createDirLinkOrJunction baseAlias realBase
+        let repoAlias = Path.Combine(temp.Path, "repo-alias")
+        createDirLinkOrJunction repoAlias (Path.Combine(baseAlias, "real-repo"))
+
+        let expectedCanonical = Repo.canonicalPath realRepo
+        let resolvedOnce = Repo.canonicalPath repoAlias
+        let resolvedTwice = Repo.canonicalPath resolvedOnce
+
+        assertSamePath expectedCanonical resolvedOnce
+        Assert.Equal(resolvedOnce, resolvedTwice)
+
+        match Secrets.tryResolveContainedRegularFile repoAlias "hello.txt" with
+        | Ok(Some resolvedFile) -> assertSamePath (Path.Combine(realRepo, "hello.txt")) resolvedFile
+        | other -> failwithf "expected contained regular file through nested symlink root, got %A" other
+
+        let stageDir = Path.Combine(temp.Path, "stage")
+
+        match Secrets.stageFiles repoAlias [ "hello.txt" ] stageDir with
+        | Ok count -> Assert.Equal(1, count)
+        | Error err -> failwithf "expected staging through nested symlink root to succeed, got %s" err
+
+    [<Fact>]
+    member _.CanonicalPathFailsClosedOnSymlinkLoop() =
+        use temp = new TempDirectory()
+        let linkA = Path.Combine(temp.Path, "loop-a")
+        let linkB = Path.Combine(temp.Path, "loop-b")
+
+        let created =
+            try
+                Directory.CreateSymbolicLink(linkA, linkB) |> ignore
+                Directory.CreateSymbolicLink(linkB, linkA) |> ignore
+                true
+            with
+            | :? UnauthorizedAccessException -> false
+            | :? IOException -> false
+
+        if created then
+            let ex = Assert.Throws<Exception>(fun () -> Repo.canonicalPath linkA |> ignore)
+            Assert.Contains("symlink resolution exceeded max depth", ex.Message)
 
     [<Fact>]
     member _.BuildScriptKeepsTheThinDispatcherShape() =

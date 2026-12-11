@@ -15,6 +15,9 @@ module Repo =
     [<Literal>]
     let SolutionFileName = "fsion.slnx"
 
+    [<Literal>]
+    let MaxSymlinkDepth = 32
+
     [<DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)>]
     extern uint32 GetLongPathNameW(string shortPath, StringBuilder longPath, uint32 bufferLength)
 
@@ -39,42 +42,57 @@ module Repo =
             let info: FileSystemInfo =
                 if Directory.Exists path then
                     DirectoryInfo path :> FileSystemInfo
-                elif File.Exists path then
-                    FileInfo path :> FileSystemInfo
                 else
                     FileInfo path :> FileSystemInfo
 
-            match info.ResolveLinkTarget(true) with
+            match info.ResolveLinkTarget(false) with
             | null -> None
             | target -> Some(Path.GetFullPath target.FullName)
         with _ ->
             None
 
-    /// Resolve symlink/reparse hops across existing ancestor segments and the
-    /// path itself (cross-platform, handling macOS `/var -> /private/var`,
-    /// symlinked roots, and non-existent leaf paths under symlinked parents).
-    let private resolveRealPath (fullPath: string) : string =
-        let root = Path.GetPathRoot fullPath
+    /// Recursively resolve symlink/reparse hops across every ancestor segment
+    /// and inside each resolved target (with a hop-depth guard), so symlinked
+    /// ancestors inside link targets (e.g. macOS `/var -> /private/var`) are
+    /// canonicalized and `canonicalPath` is strictly idempotent.
+    let private resolveRealPath (originalPath: string) : string =
+        let mutable hopsRemaining = MaxSymlinkDepth
 
-        if String.IsNullOrEmpty root then
-            fullPath
-        else
-            let relative = fullPath.Substring root.Length
+        let rec walk (inputPath: string) : string =
+            let fullPath = Path.GetFullPath inputPath
+            let root = Path.GetPathRoot fullPath
 
-            let segments =
-                relative.Split([| Path.DirectorySeparatorChar; Path.AltDirectorySeparatorChar |], StringSplitOptions.RemoveEmptyEntries)
+            if String.IsNullOrEmpty root then
+                fullPath
+            else
+                let relative = fullPath.Substring root.Length
 
-            let mutable current = root
+                let segments =
+                    relative.Split(
+                        [| Path.DirectorySeparatorChar; Path.AltDirectorySeparatorChar |],
+                        StringSplitOptions.RemoveEmptyEntries
+                    )
 
-            for segment in segments do
-                let combined = Path.Combine(current, segment)
+                let mutable current = root
 
-                current <-
+                for segment in segments do
+                    let combined = Path.Combine(current, segment)
+
                     match tryResolveLink combined with
-                    | Some resolved -> resolved
-                    | None -> combined
+                    | Some target ->
+                        if hopsRemaining <= 0 then
+                            failwithf
+                                "symlink resolution exceeded max depth (%d) for '%s'"
+                                MaxSymlinkDepth
+                                originalPath
 
-            Path.GetFullPath current
+                        hopsRemaining <- hopsRemaining - 1
+                        current <- walk target
+                    | None -> current <- combined
+
+                Path.GetFullPath current
+
+        walk originalPath
 
     /// Absolute path with symlinks resolved cross-platform and Windows 8.3 short
     /// segments expanded to their long form.

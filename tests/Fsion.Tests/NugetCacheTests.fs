@@ -332,3 +332,99 @@ type NugetCacheTests() =
                 purgeDependencyManagerCache packageId
                 tryDeleteDirectory emptyFeed
                 tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
+    member _.``an uppercase #R nuget directive stays a compiler warning and is not intercepted`` () =
+        withContext "nuget-uppercase-directive" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-uppercase-cache"
+            let packageId = uniquePackageId "fsionuppercase"
+            let packagesDirectory = Path.Combine(directory, "packages")
+
+            try
+                let feed = createTinyPackage directory packageId
+                writeNugetConfig directory feed
+                writeFile directory "uppercase.fsx" ("#R \"nuget: " + packageId + ", 1.0.0\"\nprintfn \"ok\"\n")
+
+                let result =
+                    context.Run(
+                        [ "uppercase.fsx" ],
+                        timeoutMs = 180000,
+                        extraEnv = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", packagesDirectory ])
+
+                let expected = runFsi directory [ "uppercase.fsx" ] None
+                Assert.Equal(0, result.ExitCode)
+                Assert.Equal("ok" + Environment.NewLine, result.Stdout)
+                Assert.Contains("warning FS3353", result.Stderr)
+                Assert.Equal(expected.Stderr, result.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+                Assert.False(Directory.Exists packagesDirectory, "an uppercase #R directive was intercepted")
+            finally
+                purgeDependencyManagerCache packageId
+                tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
+    member _.``a mixed-case nuget package key is left to the compiler's own dependency manager`` () =
+        withContext "nuget-mixedcase-key" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-mixedcase-cache"
+            let packageId = uniquePackageId "fsionmixedcase"
+            let packagesDirectory = Path.Combine(directory, "packages")
+
+            try
+                let feed = createTinyPackage directory packageId
+                writeNugetConfig directory feed
+                writeFile directory "mixedcase.fsx" ("#r \"NuGet: " + packageId + ", 1.0.0\"\nprintfn \"ok\"\n")
+
+                let result =
+                    context.Run(
+                        [ "mixedcase.fsx" ],
+                        timeoutMs = 180000,
+                        extraEnv = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", packagesDirectory ])
+
+                Assert.Equal(1, result.ExitCode)
+                Assert.Equal("", result.Stdout)
+                Assert.Contains("FS0998", result.Stderr)
+                Assert.Contains("NuGet", result.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+                Assert.False(Directory.Exists packagesDirectory, "a mixed-case package key was intercepted")
+            finally
+                purgeDependencyManagerCache packageId
+                tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
+    member _.``a nuget directive inside a named module is not intercepted and keeps its error line`` () =
+        withContext "nuget-named-module" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-module-cache"
+            let packageId = uniquePackageId "fsionmodule"
+            let packagesDirectory = Path.Combine(directory, "packages")
+
+            try
+                let feed = createTinyPackage directory packageId
+                writeNugetConfig directory feed
+
+                writeFile
+                    directory
+                    "named_module.fsx"
+                    ("module M\n#r \"nuget: " + packageId + ", 1.0.0\"\nprintfn \"ok\"\n")
+
+                let environment = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", packagesDirectory ]
+                let result = context.Run([ "named_module.fsx" ], timeoutMs = 180000, extraEnv = environment)
+                let expected = runFsi directory [ "named_module.fsx" ] None
+
+                Assert.Equal(1, result.ExitCode)
+                Assert.Contains("named_module.fsx(2,1): error FS0010", result.Stderr)
+                Assert.Equal(expected.Stderr, result.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+                Assert.False(Directory.Exists packagesDirectory, "a nuget directive inside a named module was intercepted")
+
+                let json = context.Run([ "--json"; "named_module.fsx" ], timeoutMs = 120000, extraEnv = environment)
+                Assert.Equal(1, json.ExitCode)
+                use document = JsonDocument.Parse json.Stdout
+                let diagnostics = document.RootElement.GetProperty("diagnostics")
+                Assert.True(diagnostics.GetArrayLength() > 0, "the named-module error produced no diagnostics")
+                let diagnostic = diagnostics.[0]
+                Assert.Equal("FS0010", diagnostic.GetProperty("code").GetString())
+                Assert.Equal(2, diagnostic.GetProperty("startLine").GetInt32())
+                Assert.Equal(0, diagnostic.GetProperty("startColumn").GetInt32())
+            finally
+                purgeDependencyManagerCache packageId
+                tryDeleteDirectory cacheDirectory)

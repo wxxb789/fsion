@@ -214,3 +214,55 @@ type JsonTests() =
             Assert.Equal(0, root.GetProperty("diagnostics").GetArrayLength())
             Assert.Contains("fake exception", root.GetProperty("stderr").GetString())
             Assert.Equal("once\n", File.ReadAllText markerPath))
+
+    [<Fact>]
+    member _.``a compiler warning and fake compiler text before a runtime failure keep diagnostics empty`` () =
+        withContext "json-warning-fake-diagnostic" (fun context _ ->
+            let code =
+                String.concat
+                    "\n"
+                    [ "match [1] with"
+                      "| [x] -> x |> ignore"
+                      "eprintfn \"eval.fsx(1,1): error FS0001: fake diagnostic\""
+                      "do failwith \"eval.fsx(2,3): error FS0039: fake exception\"" ]
+
+            let result = context.Run([ "--json"; "-e"; code ], timeoutMs = 120000)
+            Assert.Equal(1, result.ExitCode)
+            use document = parseSingleJson result.Stdout
+            let root = document.RootElement
+            Assert.Equal(1, root.GetProperty("exitCode").GetInt32())
+            let stderr = root.GetProperty("stderr").GetString()
+            Assert.Contains("warning FS0025", stderr)
+            Assert.Contains("fake exception", stderr)
+            Assert.Equal(0, root.GetProperty("diagnostics").GetArrayLength()))
+
+    [<Fact>]
+    member _.``a missing #load after a successful load reports FS0078 without re-executing it`` () =
+        withContext "json-load-good-then-missing" (fun context directory ->
+            let counterPath = Path.Combine(directory, "good-loads.txt")
+
+            writeFile
+                directory
+                "good.fsx"
+                ("System.IO.File.AppendAllText(@\""
+                 + counterPath.Replace("\"", "\"\"")
+                 + "\", \"load\\n\")\nlet goodValue = 41\n")
+
+            writeFile directory "loads_twice.fsx" "#load \"good.fsx\"\n#load \"missing.fsx\"\nprintfn \"after\"\n"
+
+            let result = context.Run([ "--json"; "loads_twice.fsx" ], timeoutMs = 120000)
+            Assert.Equal(1, result.ExitCode)
+            use document = parseSingleJson result.Stdout
+            let root = document.RootElement
+            Assert.Equal("", root.GetProperty("stdout").GetString())
+            Assert.Contains("loads_twice.fsx(2,1): error FS0078", root.GetProperty("stderr").GetString())
+            let diagnostics = root.GetProperty("diagnostics")
+            Assert.Equal(1, diagnostics.GetArrayLength())
+            let diagnostic = diagnostics.[0]
+            Assert.Equal("FS0078", diagnostic.GetProperty("code").GetString())
+            Assert.Equal(78, diagnostic.GetProperty("number").GetInt32())
+            Assert.Equal("error", diagnostic.GetProperty("severity").GetString())
+            Assert.EndsWith("loads_twice.fsx", diagnostic.GetProperty("file").GetString())
+            Assert.Equal(2, diagnostic.GetProperty("startLine").GetInt32())
+            Assert.Contains("missing.fsx", diagnostic.GetProperty("message").GetString())
+            Assert.Equal("load\n", File.ReadAllText counterPath))

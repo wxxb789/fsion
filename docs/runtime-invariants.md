@@ -35,7 +35,7 @@ For physical constraints and explicit non-goals, see [docs/core-design.md](core-
 - **File-mode evaluation (`src/fsiond/FsiEvaluator.fs`)**:
   - Reads UTF-8 source directly and evaluates through `EvalInteraction(chunk, sourcePath)` using FCS `FSharpSourceTokenizer` to split top-level `;;` interactions with exact line/column preservation and Windows `file.fsx(line,col): ` diagnostic-header normalization (avoiding `EvalScript`'s ~25–30 ms synthetic `#load` wrapper).
   - User source is never rewritten: no synthetic `()` suffix, no compiler-directive pre-pass. A trailing `exit <n>` typechecks because the prelude `exit` unifies with `Microsoft.FSharp.Core.Operators.exit` (`DefaultsTo(0, obj)`).
-  - `--json` diagnostics come from one non-throwing pass when the failing chunk emitted no CLR types; when a `#load` already executed, `ParseAndCheckInteraction` re-checks the outer chunk instead of re-running it. Missing top-level files and `#load` targets therefore report `FS0078` exactly once.
+  - `--json` diagnostics come from one non-throwing pass when the failing chunk emitted no CLR types; when a `#load` already executed, the checker re-checks the outer chunk instead of re-running it and only error diagnostics are reported (a runtime failure typechecks cleanly, and the checker's missing-`#load` `FS0079` is renumbered to `FS0078`). Missing top-level files and `#load` targets therefore report `FS0078` exactly once.
   - `Settings` disables `ShowDeclarationValues`, `ShowIEnumerable`, and `ShowProperties` (skipping per-binding reflection formatting).
   - `CompilerDirectory` skips redundant `#cd` interactions (invalidated on `#cd`/`#silentCd`/`#load`).
 - **Warm pool replenishment & oneshot (`src/fsiond/SessionPool.fs`, `src/fsiond/SessionHost.fs`)**:
@@ -95,7 +95,7 @@ For physical constraints and explicit non-goals, see [docs/core-design.md](core-
   - `--no-prelude` evaluates only the infrastructure prelude.
   - A user `prelude.fsx` is evaluated as an interaction from its own directory after the built-in module (FSI `EvalScript` bindings do not survive into later interactions).
 - **NuGet directive cache (`src/fsiond/NugetCache.fs`)**:
-  - Extracts active top-level `#r "nuget: ..."` directives from the official FCS syntax tree (`FSharpChecker.ParseFile` with `INTERACTIVE` defines) and only rewrites a leading, unconditional run of them; every other case is left to FSI's own resolution rather than a private scanner.
+  - Extracts active top-level `#r "nuget: ..."` directives (case-sensitive `#r`, anonymous module only) from the official FCS syntax tree (`FSharpChecker.ParseFile` with `INTERACTIVE` defines) and only rewrites a leading, unconditional run of them; every other case is left to FSI's own resolution rather than a private scanner.
   - Keys a JSON cache under `FSION_CACHE_DIR` (default `%LOCALAPPDATA%/fsion/nuget-cache`, `$XDG_CACHE_HOME/fsion/nuget-cache` elsewhere) by `(TFM, RID, normalized directives, nuget.config fingerprint)`.
   - Resolves misses via `FSharp.Compiler.DependencyManager.DependencyProvider`; feeds hits as `#r`/`#I` lines and blanks each matched directive range in place with spaces (newlines and columns preserved). User preludes go through the same path during session creation.
   - Known limit: native library probing on cache hits is registered as `#I` directories; a package with native assets is code-reviewed, not black-box tested.

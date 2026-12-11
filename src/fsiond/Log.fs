@@ -91,7 +91,9 @@ let private append (path: string) (line: string) =
 // per-run `Ambient` writers that `Console.SetError` installs.
 let private daemonStderr : TextWriter =
     try
-        new StreamWriter(Console.OpenStandardError(), UTF8Encoding(false), AutoFlush = true) :> TextWriter
+        TextWriter.Synchronized(
+            new StreamWriter(Console.OpenStandardError(), UTF8Encoding(false), AutoFlush = true) :> TextWriter
+        )
     with _ ->
         TextWriter.Null
 

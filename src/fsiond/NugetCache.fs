@@ -52,23 +52,26 @@ let private leadingPackageDirectives (checker: FSharpChecker) (scriptName: strin
             let mutable leading = true
 
             for moduleOrNamespace in contents do
-                let (SynModuleOrNamespace(_, _, _, declarations, _, _, _, _, _)) = moduleOrNamespace
+                let (SynModuleOrNamespace(_, _, kind, declarations, _, _, _, _, _)) = moduleOrNamespace
 
-                for declaration in declarations do
-                    match declaration with
-                    | SynModuleDecl.HashDirective(ParsedHashDirective(ident, [ ParsedHashDirectiveArgument.String(value, _, _) ], range), _) when
-                        String.Equals(ident, "r", StringComparison.OrdinalIgnoreCase)
-                        && value.StartsWith("nuget:", StringComparison.OrdinalIgnoreCase)
-                        ->
-                        if leading then
-                            let package = value.Substring("nuget:".Length).Trim()
+                // Named modules cannot contain top-level directives: hoisting or blanking
+                // there would move the compiler's own diagnostic line.
+                if kind = SynModuleOrNamespaceKind.AnonModule then
+                    for declaration in declarations do
+                        match declaration with
+                        | SynModuleDecl.HashDirective(ParsedHashDirective(ident, [ ParsedHashDirectiveArgument.String(value, _, _) ], range), _) when
+                            String.Equals(ident, "r", StringComparison.Ordinal)
+                            && value.StartsWith("nuget:", StringComparison.Ordinal)
+                            ->
+                            if leading then
+                                let package = value.Substring("nuget:".Length).Trim()
 
-                            if package.Length > 0 then
-                                directives.Add
-                                    { Package = package
-                                      Normalized = normalizePackage package
-                                      Range = range }
-                    | _ -> leading <- false
+                                if package.Length > 0 then
+                                    directives.Add
+                                        { Package = package
+                                          Normalized = normalizePackage package
+                                          Range = range }
+                        | _ -> leading <- false
 
             if directives.Count > 0 then Some(List.ofSeq directives) else None
         | _ -> None

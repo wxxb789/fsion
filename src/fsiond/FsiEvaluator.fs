@@ -705,9 +705,14 @@ let evaluate
                 evalCode (defaultArg prepared.LoadedText "") prepared.SourceName false
 
     // Throwing Eval* APIs print diagnostics to the error writer but construct FsiCompilationException
-    // with ErrorInfos = None; only non-throwing APIs return structured diagnostics. The failing chunk
-    // is re-evaluated only when it emitted no types (nothing executed); once a `#load` ran, ask the
-    // checker for the outer chunk instead of executing it a second time.
+    // with ErrorInfos = None; only non-throwing APIs return structured diagnostics.
+    //
+    // A runtime failure throws the same exception type as a compile error, so the classifier is CLR
+    // type emission: no types means the failing interaction never executed (re-evaluating it non-throwing
+    // is side-effect free and yields FCS's exact diagnostics, FS0078 included). Once a `#load` or other
+    // IL ran, only the checker may be consulted; a runtime failure typechecks cleanly, so its warnings
+    // are not diagnostics. The checker spells a failed `#load` FS0079 while the evaluator (and stderr)
+    // report FS0078, so that one diagnostic is renumbered.
     let compileDiagnostics () =
         if not checkedSource then
             [||]
@@ -720,7 +725,6 @@ let evaluate
             )
 
             let missingTopLevelFile = request.Mode = "file" && not prepared.SourceExists
-            let hasOuterCompileError = errWriter.SafeText().IndexOf("): error FS", StringComparison.Ordinal) >= 0
 
             // Route "Stopped due to error" from the non-throwing pass to TextWriter.Null so
             // stderr stays byte-identical to the throwing pass.
@@ -737,19 +741,29 @@ let evaluate
                             { mapped with StartLine = 0; EndLine = 0 }
                         else
                             mapped)
-                elif hasOuterCompileError then
+                else
                     let _, _, check = session.ParseAndCheckInteraction attemptedCode
 
-                    check.Diagnostics
-                    |> Array.map (fun diagnostic ->
-                        let mapped = scriptDiagnostic diagnostic
+                    if
+                        check.Diagnostics
+                        |> Array.exists (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error)
+                    then
+                        check.Diagnostics
+                        |> Array.map (fun diagnostic ->
+                            let mapped = scriptDiagnostic diagnostic
 
-                        if mapped.File.EndsWith("stdin.fsx", StringComparison.OrdinalIgnoreCase) then
-                            { mapped with File = attemptedScriptName }
-                        else
-                            mapped)
-                else
-                    [||]
+                            let mapped =
+                                if mapped.File.EndsWith("stdin.fsx", StringComparison.OrdinalIgnoreCase) then
+                                    { mapped with File = attemptedScriptName }
+                                else
+                                    mapped
+
+                            if mapped.Number = 79 then
+                                { mapped with Code = "FS0078"; Number = 78 }
+                            else
+                                mapped)
+                    else
+                        [||]
             finally
                 match saved with
                 | Some s -> Ambient.set s

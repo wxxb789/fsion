@@ -18,6 +18,20 @@ let private syntheticToken () =
     // Assembled dynamically so the test file itself does not match secret rules.
     "ghp" + "_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 
+let private createDirLinkOrJunction (linkPath: string) (targetDir: string) : unit =
+    let created =
+        try
+            Directory.CreateSymbolicLink(linkPath, targetDir) |> ignore
+            true
+        with
+        | :? UnauthorizedAccessException -> false
+        | :? IOException -> false
+
+    if not created then
+        let parent = Path.GetDirectoryName linkPath
+        let mklink = Support.run parent "cmd.exe" [ "/c"; "mklink"; "/J"; linkPath; targetDir ]
+        Assert.True(mklink.ExitCode = 0, mklink.Stderr)
+
 type SecretsStagingTests() =
     [<Fact>]
     member _.MissingGitleaksConfigFailsClosed() =
@@ -122,3 +136,48 @@ type SecretsStagingTests() =
         | Secrets.Pass _ -> ()
         | Secrets.Skip _ -> ()
         | Secrets.Fail(detail, lines) -> failwithf "repository secret scan failed: %s\n%s" detail (String.concat "\n" lines)
+    [<Fact>]
+    member _.DirectorySymlinkEntryItselfIsRejectedBeforeDirectoryExistsSkip() =
+        use temp = new TempDirectory()
+        let repoDir = Path.Combine(temp.Path, "repo")
+        let outsideDir = Path.Combine(temp.Path, "outside-dir")
+        let stageDir = Path.Combine(temp.Path, "stage")
+        Directory.CreateDirectory repoDir |> ignore
+        Directory.CreateDirectory outsideDir |> ignore
+        Support.writeText (Path.Combine(outsideDir, "secret.txt")) "outside"
+        let dirLink = Path.Combine(repoDir, "linked-dir")
+        createDirLinkOrJunction dirLink outsideDir
+
+        // Even when git reports the directory-link path itself (not a file inside it),
+        // symlink/reparse detection must fire before Directory.Exists returns Ok None.
+        match Secrets.tryResolveContainedRegularFile repoDir "linked-dir" with
+        | Error err -> Assert.Contains("symlink or reparse point rejected", err)
+        | Ok other -> failwithf "expected directory symlink rejection, got Ok %A" other
+
+        match Secrets.stageFiles repoDir [ "linked-dir" ] stageDir with
+        | Error err -> Assert.Contains("symlink or reparse point rejected", err)
+        | Ok count -> failwithf "expected directory symlink staging rejection, got Ok %d" count
+
+    [<Fact>]
+    member _.SymlinkedRepoRootAndSymlinkedStageDirCanonicalizeCleanly() =
+        use temp = new TempDirectory()
+        let realRepo = Path.Combine(temp.Path, "real-repo")
+        let realStageParent = Path.Combine(temp.Path, "real-stage-parent")
+        Directory.CreateDirectory realRepo |> ignore
+        Directory.CreateDirectory realStageParent |> ignore
+        Support.writeText (Path.Combine(realRepo, "hello.txt")) "clean\n"
+
+        let repoAlias = Path.Combine(temp.Path, "repo-alias")
+        let stageAliasParent = Path.Combine(temp.Path, "stage-alias")
+        createDirLinkOrJunction repoAlias realRepo
+        createDirLinkOrJunction stageAliasParent realStageParent
+
+        assertSamePath realRepo (Repo.canonicalPath repoAlias)
+        let stageThroughAlias = Path.Combine(stageAliasParent, "nested-stage")
+
+        match Secrets.stageFiles repoAlias [ "hello.txt" ] stageThroughAlias with
+        | Ok count ->
+            Assert.Equal(1, count)
+            Assert.True(File.Exists(Path.Combine(realStageParent, "nested-stage", "hello.txt")))
+        | Error err -> failwithf "expected symlinked root/stage staging to succeed, got %s" err
+

@@ -252,7 +252,7 @@ module Gate =
           Ms = sw.ElapsedMilliseconds
           Lines = lines }
 
-    let private executeCheck
+    let executeCheck
         (repoRoot: string)
         (framework: string)
         (filter: string)
@@ -274,7 +274,7 @@ module Gate =
 
                 for targetFramework in targetFrameworks do
                     let publishDirectory = Path.Combine(repoRoot, "artifacts", "publish", "fsion", targetFramework)
-                    let nativePath = Client.buildClient repoRoot publishDirectory "" targetFramework None
+                    let nativePath = Client.buildClientWithOptions quiet repoRoot publishDirectory "" targetFramework None
                     built.Add(sprintf "%s:%s" targetFramework (Path.GetFileName nativePath))
 
                 Pass, String.concat ", " built, []

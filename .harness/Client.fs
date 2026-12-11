@@ -166,7 +166,8 @@ module Client =
                     framework
                     framework
 
-    let buildClient
+    let buildClientWithOptions
+        (quiet: bool)
         (repoRoot: string)
         (outputDirectory: string)
         (runtimeIdentifier: string)
@@ -205,18 +206,34 @@ module Client =
               sprintf "-femit-bin=%s" clientPath ]
             @ (if spec.LinkLibc then [ "-lc" ] else [])
 
-        let exitCode =
+        let exitCode, failureDetail =
             try
-                Proc.runStreaming repoRoot zig zigArguments
+                if quiet then
+                    let res = Proc.runCapture repoRoot [] (Some(TimeSpan.FromMinutes 5.0)) zig zigArguments
+                    let detail = Proc.combined res
+                    res.ExitCode, detail
+                else
+                    Proc.runStreaming repoRoot zig zigArguments, ""
             finally
                 try if File.Exists buildInfoPath then File.Delete buildInfoPath with _ -> ()
 
         if exitCode <> 0 then
-            failwithf "zig build-exe failed with exit code %d" exitCode
+            let suffix = if String.IsNullOrWhiteSpace failureDetail then "" else ": " + failureDetail
+            failwithf "zig build-exe failed with exit code %d%s" exitCode suffix
 
         if not (File.Exists clientPath) then
             failwithf "Zig client output missing: %s" clientPath
 
         let size = FileInfo(clientPath).Length
-        printfn "zig client ready: %s (%d bytes; zero fallback)" clientPath size
+        if not quiet then
+            printfn "zig client ready: %s (%d bytes; zero fallback)" clientPath size
         clientPath
+
+    let buildClient
+        (repoRoot: string)
+        (outputDirectory: string)
+        (runtimeIdentifier: string)
+        (framework: string)
+        (protocolAssembly: string option)
+        : string =
+        buildClientWithOptions false repoRoot outputDirectory runtimeIdentifier framework protocolAssembly

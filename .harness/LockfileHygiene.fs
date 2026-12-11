@@ -27,7 +27,12 @@ module LockfileHygiene =
               "pyproject.toml"
               "package.json"
               "cargo.toml"
-              "requirements.txt" ]
+              "requirements.txt"
+              ".npmrc"
+              ".yarnrc"
+              ".yarnrc.yml"
+              "pip.conf"
+              "uv.toml" ]
 
     let private allowedPublicNugetHosts =
         Set.ofList [ "api.nuget.org"; "www.nuget.org"; "nuget.org" ]
@@ -44,12 +49,19 @@ module LockfileHygiene =
     let private urlPattern =
         Regex(@"https?://[^\s""'<>]+", RegexOptions.Compiled ||| RegexOptions.IgnoreCase)
 
+    let private manifestRegistryContextPattern =
+        Regex(
+            @"(?i)(?:index-url|extra-index-url|registry|index\s*=|url\s*=|source\s*=|tarball|resolved|npmRegistryServer|--index-url|--extra-index-url)",
+            RegexOptions.Compiled
+        )
+
     let private allowedPublicRegistryHosts =
         Set.ofList
             [ "api.nuget.org"
               "www.nuget.org"
               "nuget.org"
               "registry.npmjs.org"
+              "registry.yarnpkg.com"
               "pypi.org"
               "files.pythonhosted.org"
               "crates.io"
@@ -70,34 +82,73 @@ module LockfileHygiene =
         let lower = host.ToLowerInvariant()
         allowed.Contains lower
 
+    let private lineNumberOf (el: XElement) : int =
+        let lineInfo = el :> System.Xml.IXmlLineInfo
+        if lineInfo.HasLineInfo() then lineInfo.LineNumber else 1
+
     let private scanNugetConfig (relativePath: string) (content: string) : string list =
         let findings = ResizeArray<string>()
 
         try
             let doc = XDocument.Parse(content, LoadOptions.SetLineInfo)
-            let packageSources = doc.Descendants() |> Seq.filter (fun el -> String.Equals(el.Name.LocalName, "packageSources", StringComparison.OrdinalIgnoreCase))
+
+            let packageSources =
+                doc.Descendants()
+                |> Seq.filter (fun el -> String.Equals(el.Name.LocalName, "packageSources", StringComparison.OrdinalIgnoreCase))
+                |> Seq.toList
 
             for sources in packageSources do
-                for addEl in sources.Elements() do
-                    if String.Equals(addEl.Name.LocalName, "add", StringComparison.OrdinalIgnoreCase) then
+                let mutable hasClear = false
+                let mutable activeAddCount = 0
+
+                for child in sources.Elements() do
+                    let localName = child.Name.LocalName
+
+                    if String.Equals(localName, "clear", StringComparison.OrdinalIgnoreCase) then
+                        hasClear <- true
+                        activeAddCount <- 0
+                    elif String.Equals(localName, "add", StringComparison.OrdinalIgnoreCase) then
+                        activeAddCount <- activeAddCount + 1
+
                         let valueAttr =
-                            addEl.Attributes()
+                            child.Attributes()
                             |> Seq.tryFind (fun a -> String.Equals(a.Name.LocalName, "value", StringComparison.OrdinalIgnoreCase))
 
+                        let lineNo = lineNumberOf child
+
                         match valueAttr with
+                        | None ->
+                            findings.Add(sprintf "%s:%d: NuGet packageSource <add> is missing value attribute" relativePath lineNo)
                         | Some attr ->
                             let value = attr.Value.Trim()
-                            let lineInfo = addEl :> System.Xml.IXmlLineInfo
-                            let lineNo = if lineInfo.HasLineInfo() then lineInfo.LineNumber else 1
 
-                            match Uri.TryCreate(value, UriKind.Absolute) with
-                            | true, uri when uri.Scheme = "http" || uri.Scheme = "https" ->
-                                if not (isAllowedPublicHost uri.Host allowedPublicNugetHosts) then
-                                    findings.Add(sprintf "%s:%d: non-public NuGet package source '%s'" relativePath lineNo value)
-                            | _ ->
-                                if not (String.IsNullOrEmpty value) then
+                            if String.IsNullOrEmpty value then
+                                findings.Add(sprintf "%s:%d: NuGet packageSource <add> has empty value" relativePath lineNo)
+                            else
+                                match Uri.TryCreate(value, UriKind.Absolute) with
+                                | true, uri when uri.Scheme = "http" || uri.Scheme = "https" ->
+                                    if not (isAllowedPublicHost uri.Host allowedPublicNugetHosts) then
+                                        findings.Add(sprintf "%s:%d: non-public NuGet package source '%s'" relativePath lineNo value)
+                                    elif uri.Scheme = "http" then
+                                        findings.Add(sprintf "%s:%d: insecure HTTP NuGet package source '%s'" relativePath lineNo value)
+                                | _ ->
                                     findings.Add(sprintf "%s:%d: non-public local/UNC NuGet package source '%s'" relativePath lineNo value)
-                        | None -> ()
+
+                if not hasClear then
+                    findings.Add(
+                        sprintf
+                            "%s:%d: <packageSources> is missing <clear /> (machine-level corporate feeds would be inherited)"
+                            relativePath
+                            (lineNumberOf sources)
+                    )
+
+                if activeAddCount = 0 then
+                    findings.Add(
+                        sprintf
+                            "%s:%d: <packageSources> declares no active public NuGet source after <clear />"
+                            relativePath
+                            (lineNumberOf sources)
+                    )
         with ex ->
             findings.Add(sprintf "%s:1: failed to parse NuGet.config XML: %s" relativePath ex.Message)
 
@@ -108,6 +159,8 @@ module LockfileHygiene =
     let scanContent (relativePath: string) (content: string) : string list =
         let fileName = Path.GetFileName relativePath
         let isLockfile = isTargetLockfile fileName
+        let isNuget = isNugetConfig fileName
+        let isOtherManifest = isTargetManifest fileName && not isNuget
         let findings = ResizeArray<string>()
         let normalized = content.Replace("\r\n", "\n").Replace("\r", "\n")
         let lines = normalized.Split '\n'
@@ -119,17 +172,18 @@ module LockfileHygiene =
             for m in corporateHostPattern.Matches line do
                 findings.Add(sprintf "%s:%d: corporate mirror host '%s'" relativePath lineNo m.Value)
 
-            if isLockfile then
+            if isLockfile || isOtherManifest then
                 for m in sha1Pattern.Matches line do
                     findings.Add(sprintf "%s:%d: legacy SHA-1 integrity '%s'" relativePath lineNo m.Value)
 
+            if isLockfile || (isOtherManifest && manifestRegistryContextPattern.IsMatch line) then
                 for m in urlPattern.Matches line do
                     match Uri.TryCreate(m.Value.TrimEnd([| ','; ';'; ')'; ']'; '}' |]), UriKind.Absolute) with
                     | true, uri when not (isAllowedPublicHost uri.Host allowedPublicRegistryHosts) ->
                         findings.Add(sprintf "%s:%d: non-public registry URL '%s'" relativePath lineNo uri.Host)
                     | _ -> ()
 
-        if isNugetConfig fileName then
+        if isNuget then
             for finding in scanNugetConfig relativePath content do
                 findings.Add finding
 

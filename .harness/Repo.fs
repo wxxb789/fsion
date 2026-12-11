@@ -34,10 +34,54 @@ module Repo =
         with _ ->
             path
 
-    /// Absolute path with Windows 8.3 short segments expanded to their long form.
+    let private tryResolveLink (path: string) : string option =
+        try
+            let info: FileSystemInfo =
+                if Directory.Exists path then
+                    DirectoryInfo path :> FileSystemInfo
+                elif File.Exists path then
+                    FileInfo path :> FileSystemInfo
+                else
+                    FileInfo path :> FileSystemInfo
+
+            match info.ResolveLinkTarget(true) with
+            | null -> None
+            | target -> Some(Path.GetFullPath target.FullName)
+        with _ ->
+            None
+
+    /// Resolve symlink/reparse hops across existing ancestor segments and the
+    /// path itself (cross-platform, handling macOS `/var -> /private/var`,
+    /// symlinked roots, and non-existent leaf paths under symlinked parents).
+    let private resolveRealPath (fullPath: string) : string =
+        let root = Path.GetPathRoot fullPath
+
+        if String.IsNullOrEmpty root then
+            fullPath
+        else
+            let relative = fullPath.Substring root.Length
+
+            let segments =
+                relative.Split([| Path.DirectorySeparatorChar; Path.AltDirectorySeparatorChar |], StringSplitOptions.RemoveEmptyEntries)
+
+            let mutable current = root
+
+            for segment in segments do
+                let combined = Path.Combine(current, segment)
+
+                current <-
+                    match tryResolveLink combined with
+                    | Some resolved -> resolved
+                    | None -> combined
+
+            Path.GetFullPath current
+
+    /// Absolute path with symlinks resolved cross-platform and Windows 8.3 short
+    /// segments expanded to their long form.
     let canonicalPath (path: string) : string =
         let full = Path.GetFullPath path
-        if OperatingSystem.IsWindows() then windowsLongPath full else full
+        let resolved = resolveRealPath full
+        if OperatingSystem.IsWindows() then windowsLongPath resolved else resolved
 
     let tryFindRootFrom (startDirectory: string) : string option =
         let rec walk (directory: string) =

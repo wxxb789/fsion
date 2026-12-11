@@ -198,6 +198,18 @@ let private restatedChecks (root: YamlNode) : string list =
                       yield sprintf "job '%s' step '%s' restates '%s'" jobName (stepLabel stepMap) fragment
           | None -> () ]
 
+let private workflowFilesIn (directory: string) : string list =
+    [ yield! Directory.GetFiles(directory, "*.yml")
+      yield! Directory.GetFiles(directory, "*.yaml") ]
+    |> List.distinct
+    |> List.sort
+
+let private unpinnedViolationsInDirectory (directory: string) : string list =
+    [ for file in workflowFilesIn directory do
+          let root = parseDocument (File.ReadAllText file)
+          for issue in unpinnedActionUses root do
+              yield sprintf "%s: %s" (Path.GetFileName file) issue ]
+
 type CiWorkflowParityTests() =
     [<Fact>]
     member _.WorkflowDeclaresOneGateJob() =
@@ -241,16 +253,44 @@ type CiWorkflowParityTests() =
 
     [<Fact>]
     member _.AllWorkflowActionsAreShaPinned() =
-        let workflowFiles = Directory.GetFiles(workflowsDirectory, "*.yml")
+        let workflowFiles = workflowFilesIn workflowsDirectory
         Assert.NotEmpty workflowFiles
+        Assert.Empty(unpinnedViolationsInDirectory workflowsDirectory)
 
-        let violations =
-            [ for file in workflowFiles do
-                  let root = parseDocument (File.ReadAllText file)
-                  for issue in unpinnedActionUses root do
-                      yield sprintf "%s: %s" (Path.GetFileName file) issue ]
+    [<Fact>]
+    member _.WorkflowScannerCoversBothYmlAndYamlExtensions() =
+        use temp = new TempDirectory()
 
-        Assert.Empty violations
+        let unpinnedYaml =
+            String.concat
+                "\n"
+                [ "name: yaml-unpinned"
+                  "on:"
+                  "  pull_request:"
+                  "jobs:"
+                  "  check:"
+                  "    runs-on: ubuntu-latest"
+                  "    steps:"
+                  "      - uses: actions/checkout@v7" ]
+
+        let pinnedYml =
+            String.concat
+                "\n"
+                [ "name: yml-pinned"
+                  "on:"
+                  "  pull_request:"
+                  "jobs:"
+                  "  check:"
+                  "    runs-on: ubuntu-latest"
+                  "    steps:"
+                  "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" ]
+
+        Support.writeText (Path.Combine(temp.Path, "a.yml")) pinnedYml
+        Support.writeText (Path.Combine(temp.Path, "b.yaml")) unpinnedYaml
+        let violations = unpinnedViolationsInDirectory temp.Path
+        Assert.Single violations |> ignore
+        Assert.Contains("b.yaml", violations.Head)
+        Assert.Contains("actions/checkout@v7", violations.Head)
 
     [<Fact>]
     member _.CiWorkflowInstallsGitleaksAction() =

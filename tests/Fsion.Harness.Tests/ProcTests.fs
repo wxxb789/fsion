@@ -58,15 +58,45 @@ type BoundedCaptureTests() =
             + "pathlib.Path(sys.argv[1]).write_text(str(p.pid), encoding='utf-8')\n"
             + "time.sleep(60)\n"
 
+        let timedResult =
+            Proc.tryRunCaptureBounded
+                Proc.MaxCaptureBytes
+                temp.Path
+                []
+                (Some(TimeSpan.FromSeconds 1.5))
+                python
+                [ "-c"; script; childPidFile ]
+
+        Assert.True timedResult.TimedOut
+        Assert.Equal(-1, timedResult.ExitCode)
+
+        if File.Exists childPidFile then
+            let grandchildPid = int (File.ReadAllText(childPidFile).Trim())
+            let deadline = DateTime.UtcNow.AddSeconds 5.0
+            let mutable stillAlive = true
+
+            while stillAlive && DateTime.UtcNow < deadline do
+                try
+                    use p = Process.GetProcessById grandchildPid
+                    stillAlive <- not p.HasExited
+                    if stillAlive then System.Threading.Thread.Sleep 50
+                with
+                | :? ArgumentException -> stillAlive <- false
+                | :? InvalidOperationException -> stillAlive <- false
+
+            Assert.False(stillAlive, sprintf "grandchild process %d survived tryRunCaptureBounded timeout kill" grandchildPid)
+
+        let childPidFile2 = Path.Combine(temp.Path, "grandchild2.pid")
+
         let ex =
             Assert.Throws<Exception>(fun () ->
-                Proc.runCapture temp.Path [] (Some(TimeSpan.FromSeconds 1.5)) python [ "-c"; script; childPidFile ]
+                Proc.runCapture temp.Path [] (Some(TimeSpan.FromSeconds 1.5)) python [ "-c"; script; childPidFile2 ]
                 |> ignore)
 
         Assert.Contains("timed out", ex.Message)
 
-        if File.Exists childPidFile then
-            let grandchildPid = int (File.ReadAllText(childPidFile).Trim())
+        if File.Exists childPidFile2 then
+            let grandchildPid = int (File.ReadAllText(childPidFile2).Trim())
             let deadline = DateTime.UtcNow.AddSeconds 5.0
             let mutable stillAlive = true
 

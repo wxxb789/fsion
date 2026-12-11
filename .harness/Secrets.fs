@@ -26,9 +26,18 @@ module Secrets =
     let private isReparseOrLink (path: string) : bool =
         try
             let attrs = File.GetAttributes path
-            (attrs &&& FileAttributes.ReparsePoint) <> enum 0
+
+            if (attrs &&& FileAttributes.ReparsePoint) <> enum 0 then
+                true
+            else
+                let fi = FileInfo path
+                not (isNull fi.LinkTarget)
         with _ ->
-            false
+            try
+                let di = DirectoryInfo path
+                not (isNull di.LinkTarget)
+            with _ ->
+                false
 
     let private isInsideRoot (canonicalRoot: string) (candidate: string) : bool =
         let rootWithSep =
@@ -52,14 +61,10 @@ module Secrets =
 
             if not (isInsideRoot canonicalRoot candidate) then
                 Error(sprintf "staged path escapes repository root: %s" relativePath)
-            elif not (File.Exists candidate) then
-                if Directory.Exists candidate then
-                    Ok None
-                elif isReparseOrLink candidate then
-                    Error(sprintf "symlink or reparse point rejected in secret scan: %s" relativePath)
-                else
-                    Ok None
             else
+                // Walk every path segment under canonicalRoot FIRST so symlinked
+                // directories, NTFS junctions, and dangling links are caught before
+                // any File.Exists / Directory.Exists classification.
                 let segments =
                     relativePath.Split([| '/'; '\\' |], StringSplitOptions.RemoveEmptyEntries)
 
@@ -78,19 +83,26 @@ module Secrets =
                 match linkProblem with
                 | Some err -> Error err
                 | None ->
-                    let canonicalCandidate = Repo.canonicalPath candidate
-
-                    if not (isInsideRoot canonicalRoot canonicalCandidate) then
-                        Error(sprintf "canonical path escapes repository root: %s" relativePath)
+                    if isReparseOrLink candidate then
+                        Error(sprintf "symlink or reparse point rejected in secret scan: %s" relativePath)
+                    elif Directory.Exists candidate then
+                        Ok None
+                    elif not (File.Exists candidate) then
+                        Ok None
                     else
-                        let info = FileInfo canonicalCandidate
+                        let canonicalCandidate = Repo.canonicalPath candidate
 
-                        if not (isNull info.LinkTarget) then
-                            Error(sprintf "symlink rejected in secret scan: %s" relativePath)
-                        elif (info.Attributes &&& FileAttributes.Directory) <> enum 0 then
-                            Ok None
+                        if not (isInsideRoot canonicalRoot canonicalCandidate) then
+                            Error(sprintf "canonical path escapes repository root: %s" relativePath)
                         else
-                            Ok(Some canonicalCandidate)
+                            let info = FileInfo canonicalCandidate
+
+                            if not (isNull info.LinkTarget) || (info.Attributes &&& FileAttributes.ReparsePoint) <> enum 0 then
+                                Error(sprintf "symlink rejected in secret scan: %s" relativePath)
+                            elif (info.Attributes &&& FileAttributes.Directory) <> enum 0 then
+                                Ok None
+                            else
+                                Ok(Some canonicalCandidate)
 
     let listWorkingTreeFiles (repoRoot: string) : Result<string list, string> =
         let result =
@@ -107,8 +119,8 @@ module Secrets =
 
     /// Stage regular working-tree files into `stageDir` with path-escape and symlink guards.
     let stageFiles (repoRoot: string) (relativePaths: string list) (stageDir: string) : Result<int, string> =
-        let canonicalStage = Repo.canonicalPath stageDir
-        Directory.CreateDirectory canonicalStage |> ignore
+        Directory.CreateDirectory stageDir |> ignore
+        let canonicalStageRoot = Repo.canonicalPath stageDir
         let mutable count = 0
         let mutable failure: string option = None
 
@@ -118,9 +130,9 @@ module Secrets =
                 | Error err -> failure <- Some err
                 | Ok None -> ()
                 | Ok(Some sourcePath) ->
-                    let destination = Path.GetFullPath(Path.Combine(canonicalStage, relativePath))
+                    let destination = Path.GetFullPath(Path.Combine(canonicalStageRoot, relativePath))
 
-                    if not (isInsideRoot canonicalStage destination) then
+                    if not (isInsideRoot canonicalStageRoot destination) then
                         failure <- Some(sprintf "staged destination escapes temp root: %s" relativePath)
                     else
                         let parent = Path.GetDirectoryName destination
@@ -206,9 +218,11 @@ module Secrets =
                         match stageFiles repoRoot relativePaths stageDir with
                         | Error err -> Fail(err, [])
                         | Ok stagedCount ->
+                            let canonicalStage = Repo.canonicalPath stageDir
+
                             let args =
                                 [ "dir"
-                                  stageDir
+                                  canonicalStage
                                   "--config"
                                   configPath
                                   "-v"

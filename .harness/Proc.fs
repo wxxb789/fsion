@@ -11,6 +11,7 @@ module Proc =
     open System.Diagnostics
     open System.IO
     open System.Text
+    open System.Threading
     open System.Threading.Tasks
 
     [<Literal>]
@@ -149,9 +150,31 @@ module Proc =
         proc.WaitForExit()
         proc.ExitCode
 
-    /// Run a child with bounded async stdout/stderr capture. On timeout, kills
-    /// the entire process tree and drains pipes with a hard bound.
-    let runCaptureBounded
+    let private waitForExitResponsive (proc: Process) (timeout: TimeSpan option) : bool =
+        match timeout with
+        | None ->
+            proc.WaitForExitAsync().GetAwaiter().GetResult()
+            true
+        | Some limit ->
+            let effective = if limit <= TimeSpan.Zero then TimeSpan.FromMilliseconds 1.0 else limit
+            use cts = new CancellationTokenSource(effective)
+
+            try
+                proc.WaitForExitAsync(cts.Token).GetAwaiter().GetResult()
+                true
+            with
+            | :? OperationCanceledException -> proc.HasExited
+
+    let private drainCaptured (task: Task<string * bool>) : string * bool =
+        if task.IsCompletedSuccessfully then
+            task.GetAwaiter().GetResult()
+        else
+            "", false
+
+    /// Run a child with bounded async stdout/stderr capture, returning a structured
+    /// ProcessResult (including `TimedOut = true` when the deadline expires and
+    /// the entire process tree is killed).
+    let tryRunCaptureBounded
         (maxCaptureBytes: int)
         (workingDirectory: string)
         (environment: (string * string option) list)
@@ -165,43 +188,56 @@ module Proc =
         if not (proc.Start()) then failwithf "failed to start %s" executable
         let stdoutTask = readBoundedStreamAsync maxCaptureBytes proc.StandardOutput.BaseStream
         let stderrTask = readBoundedStreamAsync maxCaptureBytes proc.StandardError.BaseStream
+        let exitedInTime = waitForExitResponsive proc timeout
 
-        let outcome =
-            match timeout with
-            | None ->
-                proc.WaitForExit()
-                Ok()
-            | Some limit ->
-                let waitMs = max 1 (int limit.TotalMilliseconds)
+        if not exitedInTime then
+            try proc.Kill true with _ -> ()
+            try Task.WaitAll([| stdoutTask :> Task; stderrTask :> Task |], pipeDrainTimeout) |> ignore with _ -> ()
+            try proc.WaitForExit 5000 |> ignore with _ -> ()
+            let stdout, outTrunc = drainCaptured stdoutTask
+            let stderr, errTrunc = drainCaptured stderrTask
 
-                if proc.WaitForExit waitMs then
-                    Ok()
-                else
-                    try proc.Kill true with _ -> ()
-                    try Task.WaitAll([| stdoutTask :> Task; stderrTask :> Task |], pipeDrainTimeout) |> ignore with _ -> ()
-                    try proc.WaitForExit 5000 |> ignore with _ -> ()
-                    Error limit
+            { ExitCode = -1
+              Stdout = stdout
+              Stderr = stderr
+              TimedOut = true
+              Truncated = outTrunc || errTrunc }
+        else
+            let drained =
+                try Task.WaitAll([| stdoutTask :> Task; stderrTask :> Task |], pipeDrainTimeout)
+                with _ -> false
 
-        match outcome with
-        | Error limit ->
-            let partial =
-                if stdoutTask.IsCompletedSuccessfully then
-                    (fst stdoutTask.Result).Trim()
-                else
-                    ""
+            if not drained then
+                try proc.Kill true with _ -> ()
 
-            let suffix = if String.IsNullOrEmpty partial then "" else ": " + partial
-            failwithf "%s timed out after %.1f seconds%s" executable limit.TotalSeconds suffix
-        | Ok() ->
-            Task.WaitAll([| stdoutTask :> Task; stderrTask :> Task |])
-            let stdout, outTrunc = stdoutTask.GetAwaiter().GetResult()
-            let stderr, errTrunc = stderrTask.GetAwaiter().GetResult()
+            let stdout, outTrunc = drainCaptured stdoutTask
+            let stderr, errTrunc = drainCaptured stderrTask
 
             { ExitCode = proc.ExitCode
               Stdout = stdout
               Stderr = stderr
               TimedOut = false
               Truncated = outTrunc || errTrunc }
+
+    /// Run a child with bounded async stdout/stderr capture. On timeout, kills
+    /// the entire process tree, drains pipes with a hard bound, and throws.
+    let runCaptureBounded
+        (maxCaptureBytes: int)
+        (workingDirectory: string)
+        (environment: (string * string option) list)
+        (timeout: TimeSpan option)
+        (executable: string)
+        (arguments: string list)
+        : ProcessResult =
+        let result = tryRunCaptureBounded maxCaptureBytes workingDirectory environment timeout executable arguments
+
+        if result.TimedOut then
+            let secs = timeout |> Option.map (fun t -> t.TotalSeconds) |> Option.defaultValue 0.0
+            let partial = result.Stdout.Trim()
+            let suffix = if String.IsNullOrEmpty partial then "" else ": " + partial
+            failwithf "%s timed out after %.1f seconds%s" executable secs suffix
+        else
+            result
 
     /// Run a child with stdout and stderr captured up to MaxCaptureBytes per stream.
     let runCapture

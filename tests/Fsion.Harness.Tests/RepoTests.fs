@@ -138,3 +138,46 @@ type RootResolutionTests() =
 
         let badRes = Support.run temp.Path "dotnet" [ "fsi"; script; "--"; "gate"; "--bogus-flag" ]
         Assert.Equal(2, badRes.ExitCode)
+
+    [<Fact>]
+    member _.QuietClientBuildAndJsonGateEmitPureStdout() =
+        let protocolDll =
+            Path.Combine(repositoryRoot, "src", "Fsion.Protocol", "bin", "Release", "net10.0", "Fsion.Protocol.dll")
+
+        if File.Exists protocolDll then
+            use temp = new TempDirectory()
+            let probeScript = Path.Combine(temp.Path, "probe_json_client.fsx")
+            let outDir = Path.Combine(temp.Path, "client-out")
+
+            let scriptBody =
+                String.concat
+                    "\n"
+                    [ sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "Output.fs").Replace("\\", "\\\\"))
+                      sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "MsBuild.fs").Replace("\\", "\\\\"))
+                      sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "Proc.fs").Replace("\\", "\\\\"))
+                      sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "Repo.fs").Replace("\\", "\\\\"))
+                      sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "Host.fs").Replace("\\", "\\\\"))
+                      sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "Client.fs").Replace("\\", "\\\\"))
+                      sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "LineEndings.fs").Replace("\\", "\\\\"))
+                      sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "Secrets.fs").Replace("\\", "\\\\"))
+                      sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "LockfileHygiene.fs").Replace("\\", "\\\\"))
+                      sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "Test.fs").Replace("\\", "\\\\"))
+                      sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "Gate.fs").Replace("\\", "\\\\"))
+                      "open Fsion.Harness"
+                      sprintf
+                          "let built = Client.buildClientWithOptions true \"%s\" \"%s\" \"\" \"net10.0\" (Some \"%s\")"
+                          (repositoryRoot.Replace("\\", "\\\\"))
+                          (outDir.Replace("\\", "\\\\"))
+                          (protocolDll.Replace("\\", "\\\\"))
+                      "let spec : Gate.CheckSpec = { Id = \"zig-client\"; Title = \"Build unified Zig native client\"; Group = \"build\"; Required = true }"
+                      "let outcome : Gate.CheckOutcome = { Id = spec.Id; Title = spec.Title; Status = Gate.Pass; Detail = built; Ms = 1L; Lines = [] }"
+                      "let report = Gate.buildReport false [ spec ] [ outcome ]"
+                      "System.Console.Out.WriteLine(Gate.formatJson report)" ]
+
+            Support.writeText probeScript scriptBody
+            let res = Support.run temp.Path "dotnet" [ "fsi"; probeScript ]
+            Assert.True(res.ExitCode = 0, Proc.combined res)
+            Assert.DoesNotContain("zig client ready:", res.Stdout)
+            use doc = JsonDocument.Parse res.Stdout
+            Assert.Equal(1, doc.RootElement.GetProperty("schema_version").GetInt32())
+            Assert.True(doc.RootElement.GetProperty("ok").GetBoolean())

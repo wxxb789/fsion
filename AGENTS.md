@@ -35,6 +35,8 @@ Fast, Windows-first F# script execution (`fsion` zero-CRT Zig thin CLI + `fsiond
   `dotnet fsi build.fsx -- package [--framework net10.0|net11.0] [--runtime <rid>]`
 - **Benchmark** (run separately from builds/tests; keep repo-local `bench/.work/` carrier because `%TEMP%` on this host makes `bun` ~2x slower):
   `python bench/run-bench.py`
+- **Formal verification** (dev-only; pinned `@informalsystems/quint` + Temurin/OpenJDK 25 LTS, never 21; not part of the `gate` matrix):
+  `dotnet fsi build.fsx -- formal` (TLC model check, ITF reachability traces, mutation witnesses, conformance replay)
 
 ## Non-Negotiable Cross-Cutting Invariants
 

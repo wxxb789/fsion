@@ -65,6 +65,9 @@ For physical constraints and explicit non-goals, see [docs/core-design.md](core-
   - Re-hashes non-full, failed, and `WarmupWaiters > 0` retained pools outside `creationGate` (auto-recovering fixed preludes in the background), then rechecks the 250 ms quiet window.
   - File-prelude creation serializes exclusively through `ProcessStateGate` (`activeRuns = 0 && activeFilePreludes = 0`; `TryEnterFilePrelude` on background refill; cold claims release `creationGate` before `EnterFilePreludeBlocking`; restores `daemonDirectory` + `daemonBaseline` before every file prelude and verifies live `Directory.GetCurrentDirectory()` in `Enter`).
   - `--pool-size 0` `warmup` probes and failed prelude creations in `claimSession`, `replenish`, and `EnsureWarm` release both `creationGate` and `ExitFilePrelude` before calling `releaseSession` / `enqueueCleanupAndDrainIfCapped`. Creation failures bind to the exact evaluated `Tag` (`PreludeEvaluationFailure`).
+- **Executable admission model (`specs/quint/reactor.qnt`)**:
+  - Hook isolation, `ProcessStateGate` epochs/FIFO/file-prelude/TOCTOU, `SessionPool` publication and retention, and named-session turn ownership are checked by `dotnet fsi build.fsx -- formal` (`quint verify --backend=tlc`, pinned `@informalsystems/quint` + Temurin/OpenJDK 25 LTS). `FormalTraceReplayTests` replays real `quint run --out-itf` states against `ProcessStateGate`, `NamedSessionEntry` and `SessionPool`.
+  - Development-time only: no shipping binary, gate leg or hot path loads Quint, Node or a JVM.
 
 ## 3. Handle Release, Cleanup & Memory Hygiene
 
@@ -142,3 +145,4 @@ For physical constraints and explicit non-goals, see [docs/core-design.md](core-
   - Historical baseline (`docs/evidence/0005-benchmark-report.md`, `0005-benchmark-results.json`, `0006-evidence.md`): keep historical `0005` records unchanged (except owner-authorized privacy/security redaction preserving benchmark numbers verbatim).
 - **CI (`.github/workflows/ci.yml`)**:
   - Runs 3-OS (`windows-latest`, `macos-latest`, `ubuntu-latest`) x 2-TFM (`net10.0`, `net11.0`) gate (`--filter "Category!=Perf"`) + `net10.0` host packaging + artifact upload, installing `10.0.x` + `11.0.x` .NET SDKs and Zig `0.17.1`.
+  - A separate `ubuntu-latest` `formal` job installs the pinned Quint and Temurin JDK 25 LTS and runs `dotnet fsi build.fsx -- formal`; it is intentionally outside the 3-OS x 2-TFM matrix.

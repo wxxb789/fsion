@@ -395,6 +395,9 @@ type SessionPool
     member _.PoolCount() =
         lock poolGate (fun () -> pools |> Seq.sumBy (fun slot -> slot.Warm.Count))
 
+    /// Retained pool slots (the `pools` list length); testable view of trimExcessPools.
+    member _.RetainedSlotCount = lock poolGate (fun () -> pools.Count)
+
     member _.IsWarm =
         lock poolGate (fun () ->
             match pools |> Seq.tryFind (fun slot -> slot.Spec = desiredSpec) with

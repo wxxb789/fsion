@@ -15,6 +15,7 @@ open Fsion.Harness.Tests.Support
 let private workflowPath = Path.Combine(repositoryRoot, ".github", "workflows", "ci.yml")
 let private workflowsDirectory = Path.Combine(repositoryRoot, ".github", "workflows")
 let private gateJobName = "build-test-package"
+let private formalJobName = "formal"
 let private shaPinRegex = Regex(@"^[^@]+@[0-9a-f]{40}$", RegexOptions.Compiled)
 
 let private parseDocument (text: string) : YamlNode =
@@ -255,8 +256,8 @@ let private unpinnedViolationsInDirectory (directory: string) : string list =
 
 type CiWorkflowParityTests() =
     [<Fact>]
-    member _.WorkflowDeclaresOneGateJob() =
-        Assert.Equal<string list>([ gateJobName ], jobNames (workflow ()))
+    member _.WorkflowDeclaresTheGateAndFormalJobs() =
+        Assert.Equal<string list>([ gateJobName; formalJobName ], jobNames (workflow ()))
 
     [<Fact>]
     member _.MatrixCoversThreeOperatingSystemsAndTwoFrameworks() =
@@ -338,12 +339,119 @@ type CiWorkflowParityTests() =
     [<Fact>]
     member _.GateStepCallsTheRepositoryGateWithTheMatrixFramework() =
         let calls = harnessCalls (workflow ())
-        Assert.Equal(2, List.length calls)
+        Assert.Equal(3, List.length calls)
         let gateCalls = calls |> List.filter (fun text -> text.Contains(" -- gate ", StringComparison.Ordinal))
         Assert.Equal(1, List.length gateCalls)
         let gate = List.head gateCalls
         Assert.Contains("--framework ${{ matrix.tfm }}", gate)
         Assert.Contains("--filter \"Category!=Perf\"", gate)
+
+    [<Fact>]
+    member _.FormalJobPinsQuintAndJdk25OutsideTheGateMatrix() =
+        let root = workflow ()
+        let formal = jobNode root formalJobName
+        Assert.Equal("ubuntu-latest", formal |> requiredChild "runs-on" |> scalar)
+        Assert.Equal(45, formal |> requiredChild "timeout-minutes" |> scalar |> int)
+        Assert.True((child "strategy" formal).IsNone, "the formal job must not join the gate matrix")
+
+        let calls =
+            harnessCalls root
+            |> List.filter (fun text -> text.Contains(" -- formal", StringComparison.Ordinal))
+
+        Assert.Equal(1, List.length calls)
+        Assert.Equal("dotnet fsi build.fsx -- formal", List.head calls |> fun text -> text.Trim())
+
+        let steps =
+            match child "steps" formal with
+            | Some node -> sequenceOf node |> List.map mapping
+            | None -> failwith "the formal job has no steps"
+
+        let usesOf (name: string) =
+            steps |> List.filter (fun step -> child "uses" step |> Option.map scalar = Some name)
+
+        let setupJava = usesOf "actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880"
+        Assert.Equal(1, List.length setupJava)
+
+        let javaWith =
+            match child "with" (List.head setupJava) with
+            | Some node -> mapping node
+            | None -> failwith "setup-java has no inputs"
+
+        Assert.Equal("temurin", javaWith |> requiredChild "distribution" |> scalar)
+        Assert.Equal(Fsion.Harness.Formal.JavaMajor, javaWith |> requiredChild "java-version" |> scalar)
+
+        let node = usesOf "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
+        Assert.Equal(1, List.length node)
+
+        let expectedQuintPin = "@informalsystems/quint@" + Fsion.Harness.Formal.QuintVersion
+
+        let quintInstalls =
+            steps
+            |> List.filter (fun step ->
+                child "run" step
+                |> Option.map (scalar >> fun text -> text.Contains(expectedQuintPin, StringComparison.Ordinal))
+                |> Option.defaultValue false)
+
+        Assert.Equal(1, List.length quintInstalls)
+
+        let jdk21 =
+            steps
+            |> List.filter (fun step ->
+                child "with" step
+                |> Option.map (mapping >> child "java-version" >> Option.map scalar)
+                |> Option.flatten
+                |> Option.exists (fun version -> version.Trim([| '\''; '"' |]) = "21"))
+
+        Assert.Empty jdk21
+
+        let gateSteps =
+            match child "steps" (jobNode root gateJobName) with
+            | Some node -> sequenceOf node |> List.map mapping
+            | None -> failwith "the gate job has no steps"
+
+        let gateFormalTools =
+            gateSteps
+            |> List.filter (fun step ->
+                let uses = child "uses" step |> Option.map scalar |> Option.defaultValue ""
+                let run = child "run" step |> Option.map scalar |> Option.defaultValue ""
+
+                uses.Contains("setup-java", StringComparison.Ordinal)
+                || uses.Contains("setup-node", StringComparison.Ordinal)
+                || run.Contains("quint", StringComparison.Ordinal))
+
+        Assert.Empty gateFormalTools
+
+        // The formal job builds and tests both target frameworks, so its setup-dotnet inputs
+        // must match the gate job exactly (10.0.x + 11.0.x, no extra knobs).
+        let dotnetSha = "actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73"
+
+        let setupDotnetOf (jobSteps: YamlMappingNode list) =
+            let matches =
+                jobSteps
+                |> List.filter (fun step -> child "uses" step |> Option.map scalar = Some dotnetSha)
+
+            match matches with
+            | [ step ] ->
+                match child "with" step with
+                | Some node ->
+                    (mapping node).Children
+                    |> Seq.map (fun pair -> scalar pair.Key, scalar pair.Value)
+                    |> Seq.sortBy fst
+                    |> List.ofSeq
+                | None -> failwith "setup-dotnet has no inputs"
+            | other -> failwithf "expected one setup-dotnet step, found %d" other.Length
+
+        let formalDotnet = setupDotnetOf steps
+        let gateDotnet = setupDotnetOf gateSteps
+
+        Assert.True(
+            (gateDotnet = formalDotnet),
+            sprintf "formal setup-dotnet must match the gate job: gate=%A formal=%A" gateDotnet formalDotnet
+        )
+
+        let versions = formalDotnet |> List.find (fun (key, _) -> key = "dotnet-version") |> snd
+        Assert.Contains("10.0.x", versions)
+        Assert.Contains("11.0.x", versions)
 
     [<Fact>]
     member _.PackageStepCallsThePackageCommandOnNet10() =

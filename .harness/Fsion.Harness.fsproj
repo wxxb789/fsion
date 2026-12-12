@@ -18,6 +18,7 @@
     <Compile Include="LockfileHygiene.fs" />
     <Compile Include="Test.fs" />
     <Compile Include="Gate.fs" />
+    <Compile Include="Formal.fs" />
     <Compile Include="Package.fs" />
     <Compile Include="Cli.fs" />
   </ItemGroup>

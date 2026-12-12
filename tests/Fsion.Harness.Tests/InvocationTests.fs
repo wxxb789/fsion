@@ -191,3 +191,40 @@ type CliParseTests() =
         match Cli.parse [| "package" |] with
         | Cli.Parsed(Cli.PackageCommand("net10.0", "", "", false)) -> ()
         | other -> failwithf "unexpected parse result: %A" other
+
+    [<Fact>]
+    member _.FormalCommandAcceptsNoOptions() =
+        match Cli.parse [| "formal" |] with
+        | Cli.Parsed Cli.FormalCommand -> ()
+        | other -> failwithf "unexpected parse result: %A" other
+
+        match Cli.parse [| "formal"; "--framework"; "net10.0" |] with
+        | Cli.UsageError(Some message) -> Assert.Contains("formal", message)
+        | other -> failwithf "unexpected parse result: %A" other
+
+type FormalHarnessTests() =
+    [<Fact>]
+    member _.QuintVersionPinRequiresExactMatch() =
+        Assert.True(Formal.isExpectedQuintVersion "0.35.0")
+        Assert.True(Formal.isExpectedQuintVersion " 0.35.0\n")
+        Assert.False(Formal.isExpectedQuintVersion "0.35.0-beta.1")
+        Assert.False(Formal.isExpectedQuintVersion "10.35.0")
+
+    [<Fact>]
+    member _.JavaMajorParserRequiresMajor25() =
+        Assert.Equal(Some "25", Formal.parseJavaMajor "openjdk version \"25.0.5.1\" 2026-11-17 LTS")
+        Assert.Equal(Some "21", Formal.parseJavaMajor "openjdk version \"21.0.5\" 2024-10-15 LTS")
+        Assert.Equal(None, Formal.parseJavaMajor "no version here")
+
+    [<Fact>]
+    member _.ApplyMutationFailsClosedOnMissingOrDuplicateAnchors() =
+        let spec = "  x == 0, // mutant:demo\n  y == 1,\n"
+        let mutated = Formal.applyMutation spec "demo" "true, // mutant:demo"
+        Assert.Equal("  true, // mutant:demo\n  y == 1,\n", mutated)
+
+        Assert.Throws<Exception>(fun () -> Formal.applyMutation spec "missing" "true" |> ignore)
+        |> ignore
+
+        let dup = spec + spec
+        Assert.Throws<Exception>(fun () -> Formal.applyMutation dup "demo" "true" |> ignore)
+        |> ignore

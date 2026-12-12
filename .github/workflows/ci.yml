@@ -76,3 +76,33 @@ jobs:
             artifacts/package/*.tar.gz
           if-no-files-found: error
           retention-days: 7
+
+  formal:
+    name: formal (quint + tlc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Install pinned Quint
+        shell: bash
+        run: npm install --global @informalsystems/quint@0.35.0
+
+      - name: Formal verification (TLC model check, ITF traces, mutation witnesses)
+        shell: bash
+        run: dotnet fsi build.fsx -- formal

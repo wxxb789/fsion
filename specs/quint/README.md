@@ -19,10 +19,10 @@ FCS, filesystem hashing, NuGet resolution or script effects.
 | Turns | `3` (`t0`, `t1`, `t2`) | two concurrent turns share an epoch; one carries the named session; one is nested |
 | Epochs | `A` (`t0`, `t1`), `B` (`t2`) | compatible same-epoch overlap and incompatible-epoch serialization are both reachable |
 | Named session | `t1`, script owns one handler | first turn saves handlers, the next turn re-attaches them under exclusive isolation |
-| Timeout | `t0` | queued timeout and hook-wait timeout; `--timeout` also bounds a nested call through the same queue path |
-| Nested call | `t2`, no timeout | rejected before waiting when a conflicting epoch is already active |
+| Timeout | `t0` | shared `remainingGateMs`: hook-wait timeout vs queued timeout, only while the gate blocks |
+| Nested call | `t2`, with or without timeout | fast-rejected before claiming when no timeout and a conflicting epoch is active; with `--timeout` it queues and can time out |
 | File prelude | one | cold-claim and replenisher entry paths, exclusive against runs |
-| Pool | target `2`, one retained slot | `Publishing`, claim accounting, two-retained eviction protection, tag supersession |
+| Pool | target `2`, up to three slots | claims are coupled to turn statuses, `Publishing` handoff, claim-protected two-slot trim, tag supersession |
 
 Cancellation (disconnect), timeout and `AbortWedged` are adversarial transitions, not clocks: a
 waiter may be canceled or timed out at any point and an admitted run may always exit. No liveness
@@ -36,7 +36,8 @@ claim beyond TLC's finite state space is made.
 | read/write token | `GlobalHooks.tryEnterHookIsolation` / `hookIsolationGate` (`ReaderWriterLockSlim`) |
 | `activeRuns`, `filePrelude`, `queue` | `ProcessStateGate.activeRuns`, `activeFilePreludes`, `waiters` |
 | `RELEASE_*` statuses | the in-between state after `ProcessStateGate.Exit` and before `exitHookIsolation` |
-| `creationGate`, `publishing`, `claimers`, `warm`, `discarded`, `retained`, `poolTag` | `SessionPool.creationGate`, `slot.Publishing`, `slot.Claimers`, `slot.Warm`, discarded sessions, pool trimming, `Prelude.Tag` |
+| `creationGate`, `publishing`, `replenisher`, `claimers`, `warm`, `sessionsCreated`, `slots`, `claimedSlotPresent`, `poolTag` | `SessionPool.creationGate`, `slot.Publishing`, replenisher claimer, `slot.Claimers`, `slot.Warm`, created sessions, `pools` list trimming, claim pinning, `Prelude.Tag` |
+| `budget` | the shared `remainingGateMs` budget across the hook wait and `ProcessStateGate.Enter` |
 | `namedGate`, `namedSaved`, `attached` | `NamedSessionEntry.Gate`, `entry.SavedHandlers`, `GlobalHooks.add` during the admitted turn |
 | `ensureState`, `demandedTag` | `EnsureWarm` / `waitForWarm` supersession |
 | TOCTOU `RELEASE_INVALID_CWD` | `applyRunEnvironment` raising `InvalidWorkingDirectoryException` after dequeue |
@@ -54,12 +55,17 @@ claim beyond TLC's finite state space is made.
   a failed `applyRunEnvironment`, and terminal turns hold no gate claim.
 - `namedOwnership` — `SavedHandlers` are attached only while that named session's own turn is
   admitted under the exclusive hook lock and its own turn gate.
-- `poolAccounting`, `claimAccounting` — `Publishing` handoff neither loses nor duplicates a claim;
-  `creationGate` and `Publishing` require a claimant; `creationGate` is released before hashing.
-- `retentionProtectsClaimers` — no pool with `Claimers > 0` is evicted.
+- `poolAccounting`, `claimAccounting` — a claim is exactly a stateless turn's claim, a retained
+  named-session claim or the replenisher; `Publishing` hands its created session to the pool
+  without losing it, and `sessionsCreated >= warm + claimers` bounds the pool accounting.
+- `retentionProtectsClaimers` — a claimed slot is never trimmed: `evict` requires `claimers == 0`
+  and the desired slot stays pinned (`claimedSlotPresent`) while claims exist.
 - `ensureTagSound` — a completed `EnsureWarm` observed the demanded tag (tag changes reset it).
 - `nestedRejectBeforeWait` — a rejected nested call never acquired a hook token or a queue slot.
-- `wedgedNoWaiters`, `wedgedStopsAdmission` — `AbortWedged` drains waiters and stops admission.
+- `budgetAccounting` — the shared `remainingGateMs` budget is spent once: `BUDGET_FULL` only before
+  the gate wait, `BUDGET_SHARED` only after it, and a queue timeout is only reachable while blocked.
+- `wedgedNoWaiters`, `wedgedStopsAdmission`, `wedgeDrainSound` — `AbortWedged` aborts the queue
+  (including a blocked file-prelude claimer) and stops admission while admitted runs drain.
 
 `stutter` is enabled only in the all-terminal state, so TLC reports a deadlock anywhere else.
 
@@ -73,12 +79,14 @@ also a non-vacuity witness:
 | `epoch-overlap` | `activeRuns == 2` (same-epoch read overlap) |
 | `file-prelude` | `filePrelude == 1 && activeRuns == 0` |
 | `named-handlers` | `attached == 1 && hookWriter == 1` |
-| `abort-drain` | `wedged == 1 && activeRuns == 0 && all turns done` |
+| `abort-drain` | wedge landed with an admitted run (`abortDrain == 1 && activeRuns > 0`), then drained to all-terminal |
 | `nested-reject` | nested turn `DONE_NESTED` |
 | `publishing` | `publishing == 1 && claimers == 1` |
-| `timeout-queue` | timed-out turn with an empty queue |
+| `timeout-queue` | a blocked queued waiter leaves through `timeoutQueued` (`RELEASE_TIMEOUT`) |
 | `fifo-queue` | queue head is a waiting turn |
 | `toctou-balance` | `DONE_INVALID_CWD` with `activeRuns == 0` |
+| `retention` | `slots == 3 && claimers > 0` (a claim blocks the two-slot trim) |
+| `ensure-warm` | `ensureState == 2 && warm == 2` (`EnsureWarm` completed) |
 
 ## Mutation witnesses
 
@@ -90,11 +98,11 @@ mutation passes):
 | --- | --- | --- |
 | `file-prelude-exclusive` | file prelude may enter while runs are active | `filePreludeExclusive` |
 | `epoch-consistency` | an incompatible epoch may overlap | `epochAccounting` |
-| `hook-exclusive` | a reader may enter while the writer holds | `hookMutualExclusion` |
+| `hook-exclusive` | writing the exclusive side also registers a reader | `hookMutualExclusion` |
 | `named-handlers` | the named turn may take the read side while handlers are saved | `namedOwnership` |
-| `claim-accounting` | a landing does not count its session | `poolAccounting` |
-| `ensure-tag` | superseded warmup reports success | `ensureTagSound` |
-| `retention` | a pool with claimants may be evicted | `retentionProtectsClaimers` |
+| `claim-accounting` | a landing does not release the relying claimer | `poolAccounting` |
+| `ensure-tag` | `EnsureWarm` may succeed on an undemanded tag | `ensureTagSound` |
+| `retention` | a pool with claimants may be trimmed | `retentionProtectsClaimers` |
 | `stale-wakeup` | a canceled waiter stays queued | `queueAccounting` |
 | `toctou-claim` | a failed cwd change still claims a run | `epochAccounting` |
 
@@ -116,4 +124,6 @@ QUINT_BIN=/path/to/@informalsystems/quint/dist/src/cli.js dotnet fsi build.fsx -
 ```
 
 Every Quint call runs with `artifacts/formal/work` as its working directory so the TLC backend's
-`_apalache-out/` never lands in the repository; the `hygiene` step fails if it does.
+`_apalache-out/` never lands in the repository; the `hygiene` step fails if it does. Trace
+`#meta.source` is normalized to `specs/quint/reactor.qnt` after generation, and a guard test
+rejects any absolute host path in the checked-in fixtures.

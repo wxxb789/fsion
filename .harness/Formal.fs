@@ -9,6 +9,8 @@ module Formal =
     open System.Diagnostics
     open System.IO
     open System.Text
+    open System.Text.Json
+    open System.Text.Json.Nodes
     open System.Text.RegularExpressions
 
     [<Literal>]
@@ -21,25 +23,25 @@ module Formal =
     let SpecPath = "specs/quint/reactor.qnt"
 
     [<Literal>]
-    let MaxSteps = 18
-
-    [<Literal>]
     let MaxSamples = 20000
 
     [<Literal>]
-    let MutationSteps = 30
+    let MutationSteps = 80
 
     [<Literal>]
     let MutationSeed = "11"
 
     [<Literal>]
-    let TlcTimeoutSeconds = 600.0
+    let TlcTimeoutSeconds = 1800.0
 
     [<Literal>]
     let RunTimeoutSeconds = 180.0
 
     [<Literal>]
     let ConformanceTimeoutSeconds = 1800.0
+
+    [<Literal>]
+    let RelativeSpecPath = "specs/quint/reactor.qnt"
 
     let private javaVersionPattern = Regex("version \"(\\d+)", RegexOptions.Compiled)
 
@@ -52,15 +54,19 @@ module Formal =
     // Each observation is a reachability witness: `quint run` fails when the definition is never
     // reached, so a satisfiable-but-unreached state cannot silently pass.
     let observations =
-        [ "epoch-overlap", "observeSameEpochOverlap", "5"
-          "file-prelude", "observeFilePrelude", "7"
-          "named-handlers", "observeNamedHandlers", "13"
-          "abort-drain", "observeAbortDrain", "17"
-          "nested-reject", "observeNestedReject", "19"
-          "publishing", "observePublishing", "23"
-          "timeout-queue", "observeQueueTimeout", "29"
-          "fifo-queue", "observeFifoQueue", "31"
-          "toctou-balance", "observeToctouBalance", "37" ]
+        // (fixture, observation, seed, max-steps): the simulator's search is seed *and* bound
+        // sensitive, so every witness pins both instead of sharing one global step cap.
+        [ "epoch-overlap", "observeSameEpochOverlap", "5", 30
+          "file-prelude", "observeFilePrelude", "7", 30
+          "named-handlers", "observeNamedHandlers", "1", 40
+          "abort-drain", "observeAbortDrain", "17", 30
+          "nested-reject", "observeNestedReject", "19", 30
+          "publishing", "observePublishing", "23", 30
+          "timeout-queue", "observeQueueTimeout", "1", 30
+          "fifo-queue", "observeFifoQueue", "31", 30
+          "toctou-balance", "observeToctouBalance", "37", 30
+          "retention", "observeRetention", "41", 30
+          "ensure-warm", "observeEnsureWarm", "43", 30 ]
 
     // One deliberately broken rule per safety property. The spec marks the replaced line with
     // `// mutant:<id>`; a missing or duplicated anchor fails closed.
@@ -69,13 +75,15 @@ module Formal =
           "epoch-consistency",
           "st.filePrelude == 0 and st.activeRuns < 2   // mutant:epoch-consistency",
           "epochAccounting"
-          "hook-exclusive", "true,   // mutant:hook-exclusive", "hookMutualExclusion"
+          "hook-exclusive",
+          "st' = st.with(\"token\", st.token.set(NAMED_TURN, WRITE_TOKEN)).with(\"hookWriter\", 1).with(\"hookReaders\", st.hookReaders + 1),   // mutant:hook-exclusive",
+          "hookMutualExclusion"
           "named-handlers", "true,   // mutant:named-handlers", "namedOwnership"
           "claim-accounting",
-          ".with(\"sessionsCreated\", st.sessionsCreated)   // mutant:claim-accounting",
+          ".with(\"claimers\", st.claimers),   // mutant:claim-accounting",
           "poolAccounting"
           "ensure-tag",
-          "st' = st.with(\"ensureState\", 2),   // mutant:ensure-tag",
+          "true,   // mutant:ensure-tag",
           "ensureTagSound"
           "retention", "true,   // mutant:retention", "retentionProtectsClaimers"
           "stale-wakeup", ".with(\"queue\", st.queue),   // mutant:stale-wakeup", "queueAccounting"
@@ -113,14 +121,9 @@ module Formal =
             let last = states.[states.Count - 1]
             let depthText = if depth.Success then ", depth " + depth.Groups.[1].Value else ""
 
-            sprintf
-                "safety holds, %s generated / %s distinct states%s, max-steps=%d"
-                last.Groups.[1].Value
-                last.Groups.[2].Value
-                depthText
-                MaxSteps
+            sprintf "safety holds, %s generated / %s distinct states%s" last.Groups.[1].Value last.Groups.[2].Value depthText
         else
-            sprintf "safety holds, max-steps=%d" MaxSteps
+            "safety holds"
 
     /// Verify that `reported` matches the pinned QuintVersion (exact token, not substring).
     let isExpectedQuintVersion (reported: string) : bool =
@@ -174,15 +177,13 @@ module Formal =
         "specs/quint/reactor.qnt typechecks"
 
     let private verifyModel (workDirectory: string) (quint: Tool) (specPath: string) =
+        // TLC is exhaustive: no --max-steps here, or the reported depth and the explored graph
+        // could disagree (the summary below reports the depth TLC actually reached).
         let result =
             runTool
                 workDirectory
                 quint
-                [ "verify"
-                  "--backend=tlc"
-                  "--invariant=safety"
-                  sprintf "--max-steps=%d" MaxSteps
-                  specPath ]
+                [ "verify"; "--backend=tlc"; "--invariant=safety"; specPath ]
                 (TimeSpan.FromSeconds TlcTimeoutSeconds)
 
         let text = Proc.combined result
@@ -200,7 +201,15 @@ module Formal =
     let private generateTraces (workDirectory: string) (quint: Tool) (specPath: string) (traceDirectory: string) : string * string list =
         let lines = ResizeArray<string>()
 
-        for name, observation, seed in observations do
+        // quint records the spec path it was given in `#meta.source`; the checked-in fixtures
+        // must stay repo-relative and host independent (Q:\... paths must never be committed).
+        let normalizeSource (path: string) =
+            let text = File.ReadAllText(path, Encoding.UTF8)
+            let root = (JsonNode.Parse text).AsObject()
+            root.["#meta"].AsObject().["source"] <- JsonValue.Create(RelativeSpecPath)
+            File.WriteAllText(path, root.ToJsonString(), UTF8Encoding(false))
+
+        for name, observation, seed, maxSteps in observations do
             let target = Path.Combine(traceDirectory, name + ".itf.json")
 
             let result =
@@ -212,7 +221,7 @@ module Formal =
                       sprintf "--out-itf=%s" target
                       sprintf "--seed=%s" seed
                       sprintf "--max-samples=%d" MaxSamples
-                      sprintf "--max-steps=%d" MaxSteps
+                      sprintf "--max-steps=%d" maxSteps
                       specPath ]
                     (TimeSpan.FromSeconds RunTimeoutSeconds)
 
@@ -222,6 +231,7 @@ module Formal =
             if not (File.Exists target) || (FileInfo target).Length = 0L then
                 failwithf "observation %s produced no ITF trace at %s" observation target
 
+            normalizeSource target
             lines.Add(sprintf "%s -> %s" observation (Path.GetFileName target))
 
         sprintf "%d reachability witnesses" observations.Length, List.ofSeq lines
@@ -278,14 +288,9 @@ module Formal =
         sprintf "%d counterexample witnesses" mutations.Length, List.ofSeq lines
 
     let private replayConformance (repoRoot: string) (traceDirectory: string) : string * string list =
-        let buildArgs =
-            [ "build"
-              Test.Project
-              "-c"
-              "Release"
-              "-p:TargetFrameworks=net10.0"
-              "-f"
-              "net10.0" ]
+        // The repository ships net10.0 and net11.0; replay the traces on both so the conformance
+        // proof is never silently narrowed to one target framework.
+        let buildArgs = [ "build"; Test.Project; "-c"; "Release" ]
 
         let buildResult =
             Proc.runCapture
@@ -298,22 +303,25 @@ module Formal =
         if buildResult.ExitCode <> 0 then
             failwithf "building %s failed: %s" Test.Project (String.Join(" | ", tailOf (Proc.combined buildResult) 6))
 
-        let testArgs = Test.arguments Test.Project "net10.0" "Category=Formal"
+        let mutable lines = []
 
-        let result =
-            Proc.runCapture
-                repoRoot
-                [ ("FSION_FORMAL_TRACE_DIR", Some traceDirectory) ]
-                (Some(TimeSpan.FromSeconds ConformanceTimeoutSeconds))
-                "dotnet"
-                testArgs
+        for framework in [ "net10.0"; "net11.0" ] do
+            let result =
+                Proc.runCapture
+                    repoRoot
+                    [ ("FSION_FORMAL_TRACE_DIR", Some traceDirectory) ]
+                    (Some(TimeSpan.FromSeconds ConformanceTimeoutSeconds))
+                    "dotnet"
+                    (Test.arguments Test.Project framework "Category=Formal")
 
-        let text = Proc.combined result
+            let text = Proc.combined result
 
-        if result.ExitCode <> 0 then
-            failwithf "ITF conformance replay failed: %s" (String.Join(" | ", tailOf text 6))
+            if result.ExitCode <> 0 then
+                failwithf "ITF conformance replay failed on %s: %s" framework (String.Join(" | ", tailOf text 6))
 
-        "FormalTraceReplayTests passed against the generated traces", (tailOf text 4)
+            lines <- lines @ [ framework + ": " + (tailOf text 3 |> List.head) ]
+
+        "FormalTraceReplayTests passed against the generated traces on net10.0 and net11.0", lines
 
     let private formatOutcome (outcome: Outcome) =
         let secs = float outcome.Ms / 1000.0

@@ -377,16 +377,18 @@ type CiWorkflowParityTests() =
             | None -> failwith "setup-java has no inputs"
 
         Assert.Equal("temurin", javaWith |> requiredChild "distribution" |> scalar)
-        Assert.Equal("25", javaWith |> requiredChild "java-version" |> scalar)
+        Assert.Equal(Fsion.Harness.Formal.JavaMajor, javaWith |> requiredChild "java-version" |> scalar)
 
         let node = usesOf "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
         Assert.Equal(1, List.length node)
+
+        let expectedQuintPin = "@informalsystems/quint@" + Fsion.Harness.Formal.QuintVersion
 
         let quintInstalls =
             steps
             |> List.filter (fun step ->
                 child "run" step
-                |> Option.map (scalar >> fun text -> text.Contains("@informalsystems/quint@0.35.0", StringComparison.Ordinal))
+                |> Option.map (scalar >> fun text -> text.Contains(expectedQuintPin, StringComparison.Ordinal))
                 |> Option.defaultValue false)
 
         Assert.Equal(1, List.length quintInstalls)
@@ -400,6 +402,23 @@ type CiWorkflowParityTests() =
                 |> Option.exists (fun version -> version.Trim([| '\''; '"' |]) = "21"))
 
         Assert.Empty jdk21
+
+        let gateSteps =
+            match child "steps" (jobNode root gateJobName) with
+            | Some node -> sequenceOf node |> List.map mapping
+            | None -> failwith "the gate job has no steps"
+
+        let gateFormalTools =
+            gateSteps
+            |> List.filter (fun step ->
+                let uses = child "uses" step |> Option.map scalar |> Option.defaultValue ""
+                let run = child "run" step |> Option.map scalar |> Option.defaultValue ""
+
+                uses.Contains("setup-java", StringComparison.Ordinal)
+                || uses.Contains("setup-node", StringComparison.Ordinal)
+                || run.Contains("quint", StringComparison.Ordinal))
+
+        Assert.Empty gateFormalTools
 
     [<Fact>]
     member _.PackageStepCallsThePackageCommandOnNet10() =

@@ -35,8 +35,8 @@ are development-time dependencies only: `fsion` and `fsiond` never load them, an
 
 `quint verify --backend=tlc --invariant=safety --max-steps=18`:
 
-- **16,610,896 states generated, 2,254,743 distinct states found**, complete state graph,
-  search depth `33`, **no violation** (`[ok] No violation found`, 36.5 s harness step time including JVM/Apalache startup on the local Windows host).
+- **17,022,088 states generated, 2,278,746 distinct states found**, complete state graph,
+  search depth `33`, **no violation** (`[ok] No violation found`, 33.8 s harness step time including JVM/Apalache startup on the local Windows host).
 - TLC reported a fingerprint collision probability of `5.2e-9` (85-bit fingerprints), the expected
   residual risk of the disk-backed state set; the search completed without error.
 - `safety` conjoins `hookMutualExclusion`, `hookAccounting`, `epochAccounting`,
@@ -86,7 +86,7 @@ harness fails closed when an anchor is missing or the mutant passes:
 `dotnet fsi build.fsx -- formal` against freshly generated traces):
 
 1. `Model safety invariants hold on every generated ITF state` — parses 9 real
-   `quint run --out-itf` traces (137 states), recomputes every model invariant from the ITF state,
+   `quint run --out-itf` traces (104 states), recomputes every model invariant from the ITF state,
    asserts each trace reaches its registered observation, then replays distinct configurations
    against the real types: `ProcessStateGate.Enter`/`TryEnterFilePrelude`/`Exit`,
    `IsNestedConflict`, `IsQuiet`, `GlobalHooks.tryEnterHookIsolation` reader/writer exclusion,

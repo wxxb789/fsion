@@ -118,7 +118,14 @@ module private FormalModel =
                     | Int key, Int value -> int key, int value
                     | _ -> failwithf "ITF field %s is not an int -> int map" name)
                 |> List.sortBy fst
-                |> List.map snd
+                |> fun sorted ->
+                    let expectedKeys = [ 0 .. TurnCount - 1 ]
+                    let actualKeys = sorted |> List.map fst
+
+                    if actualKeys <> expectedKeys then
+                        failwithf "ITF field %s has keys %A, expected %A" name actualKeys expectedKeys
+
+                    sorted |> List.map snd
             | Some other -> failwithf "ITF field %s is not a map: %A" name other
             | None -> failwithf "ITF state is missing the field %s" name
 
@@ -428,7 +435,7 @@ module private FormalModel =
             Assert.True(entry.Gate.Wait 0, context + ": an idle named session admits its turn")
             entry.Gate.Release() |> ignore
 
-    let traceDirectory =
+    let traceDirectory () =
         match Environment.GetEnvironmentVariable "FSION_FORMAL_TRACE_DIR" |> Option.ofObj with
         | Some directory when directory.Length > 0 -> directory
         | _ -> Path.Combine(repoRoot, "specs", "quint", "traces")
@@ -478,22 +485,24 @@ module private FormalModel =
         require (path + ": empty trace") (not parsed.IsEmpty)
         parsed
 
-[<Xunit.Collection("Serial")>]
+[<Collection("Serial")>]
 type FormalTraceReplayTests() =
 
     [<Fact>]
     [<Trait("Category", "Formal")>]
     member _.``Model safety invariants hold on every generated ITF state``() =
-        let traces = Directory.GetFiles(FormalModel.traceDirectory, "*.itf.json") |> Array.sort
+        let traces = Directory.GetFiles(FormalModel.traceDirectory (), "*.itf.json") |> Array.sort
         Assert.NotEmpty traces
         let probedGate = HashSet<string>()
         let probedHooks = HashSet<string>()
         let probedNamed = HashSet<string>()
         let uniqueStates = HashSet<string>()
         let mutable states = 0
+        let seenNames = HashSet<string>(StringComparer.Ordinal)
 
         for path in traces do
             let name = Path.GetFileName(path).Replace(".itf.json", String.Empty)
+            seenNames.Add name |> ignore
             let trace = FormalModel.loadTrace path
 
             match FormalModel.expectations.TryFind name with
@@ -530,6 +539,9 @@ type FormalTraceReplayTests() =
 
         Assert.True(states >= 100, sprintf "the trace corpus only holds %d states" states)
         Assert.True(uniqueStates.Count >= 50, sprintf "the trace corpus only holds %d distinct states" uniqueStates.Count)
+
+        for KeyValue(expectedName, _) in FormalModel.expectations do
+            Assert.True(seenNames.Contains expectedName, sprintf "missing expected ITF trace %s.itf.json" expectedName)
 
     [<Fact>]
     [<Trait("Category", "Formal")>]
@@ -590,7 +602,8 @@ type FormalTraceReplayTests() =
         use cancellation = new CancellationTokenSource()
         use enqueued = new ManualResetEventSlim(false)
         let enteredB = ref false
-        let mutable claims = 0
+        let mutable a1Held = false
+        let mutable a2Held = false
 
         let waiterB =
             Task.Run(fun () ->
@@ -604,15 +617,14 @@ type FormalTraceReplayTests() =
                     ())
 
         let mutable queued = None
+        let mutable a2Released = false
 
         try
-            // Epoch A owns the gate before the incompatible waiter exists, so B must queue.
             Assert.True(gate.Enter(directory, environmentA, true, 500, CancellationToken.None))
-            claims <- claims + 1
+            a1Held <- true
             FormalModel.require "the incompatible waiter must start" (enqueued.Wait 5000)
             Thread.Sleep 750
 
-            // A same-epoch caller must not jump the queued incompatible waiter (FIFO).
             let a2 = Task.Run(fun () -> gate.Enter(directory, environmentA, true, 5000, CancellationToken.None))
             queued <- Some a2
             Thread.Sleep 300
@@ -622,12 +634,13 @@ type FormalTraceReplayTests() =
             FormalModel.require "the canceled queued waiter must finish" (waiterB.Wait 5000)
             Assert.False(enteredB.Value, "a canceled waiter must never be admitted")
             Assert.True(a2.Result, "the queued same-epoch caller must proceed after the incompatible waiter is canceled")
-            claims <- claims + 1
+            a2Held <- true
 
-            for _ in 1 .. claims do
-                gate.Exit()
-
-            claims <- 0
+            a2Held <- false
+            a2Released <- true
+            gate.Exit()
+            a1Held <- false
+            gate.Exit()
             Assert.True(gate.Enter(directory, environmentB, true, 500, CancellationToken.None))
             gate.Exit()
             Assert.True(gate.IsQuiet 0L)
@@ -637,12 +650,16 @@ type FormalTraceReplayTests() =
             match queued with
             | Some task ->
                 try
-                    task.Wait 5000 |> ignore
+                    if task.Wait 5000 && task.IsCompletedSuccessfully && task.Result && not a2Held && not a2Released then
+                        a2Held <- true
                 with _ ->
                     ()
             | None -> ()
 
-            for _ in 1 .. claims do
+            if a2Held then
+                gate.Exit()
+
+            if a1Held then
                 gate.Exit()
 
             waiterB.Wait 5000 |> ignore

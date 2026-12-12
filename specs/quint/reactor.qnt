@@ -294,13 +294,25 @@ module reactor {
     st.token.get(t) != NO_TOKEN,
     st.activeRuns == 0,
     st.filePrelude == 0,
-    queueEmpty or headIs(t),
-    // applyRunEnvironment raised InvalidWorkingDirectoryException after dequeue, before a claim.
+    queueEmpty,
     st' =
       st
         .with("activeRuns", st.activeRuns)   // mutant:toctou-claim
+        .with("status", st.status.set(t, RELEASE_INVALID_CWD)),
+  }
+
+  action pathInvalidCwdQueued(t: int): bool = all {
+    st.finished == 0,
+    st.wedged == 0,
+    st.status.get(t) == EPOCH_WAIT,
+    st.activeRuns == 0,
+    st.filePrelude == 0,
+    headIs(t),
+    st' =
+      st
+        .with("activeRuns", st.activeRuns)
         .with("status", st.status.set(t, RELEASE_INVALID_CWD))
-        .with("queue", if (headIs(t)) st.queue.tail() else st.queue),
+        .with("queue", st.queue.tail()),
   }
 
   action cancelQueued(t: int): bool = all {
@@ -593,6 +605,7 @@ module reactor {
     enqueue(0), enqueue(1), enqueue(2),
     enterEpochQueued(0), enterEpochQueued(1), enterEpochQueued(2),
     pathInvalidCwd(0), pathInvalidCwd(1), pathInvalidCwd(2),
+    pathInvalidCwdQueued(0), pathInvalidCwdQueued(1), pathInvalidCwdQueued(2),
     cancelQueued(0), cancelQueued(1), cancelQueued(2),
     timeoutQueued(0), timeoutQueued(1), timeoutQueued(2),
     exitEpoch(0), exitEpoch(1), exitEpoch(2),
@@ -741,8 +754,4 @@ module reactor {
     st.wedged == 1 and st.activeRuns == 0 and doneTurns.size() == TURN_COUNT
 
   val observeFifoQueue: bool = st.queue.length() >= 2 and st.status.get(st.queue.head()) == EPOCH_WAIT
-
-  val observeRetainedClaimers: bool = st.claimers == 1 and st.retained == 1
-
-  val observeWarmLanding: bool = st.warm == 2 and st.claimers == 0
 }

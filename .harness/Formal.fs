@@ -9,6 +9,7 @@ module Formal =
     open System.Diagnostics
     open System.IO
     open System.Text
+    open System.Text.RegularExpressions
 
     [<Literal>]
     let QuintVersion = "0.35.0"
@@ -26,7 +27,7 @@ module Formal =
     let MaxSamples = 20000
 
     [<Literal>]
-    let MutationSteps = 24
+    let MutationSteps = 30
 
     [<Literal>]
     let MutationSeed = "11"
@@ -39,6 +40,14 @@ module Formal =
 
     [<Literal>]
     let ConformanceTimeoutSeconds = 1800.0
+
+    let private javaVersionPattern = Regex("version \"(\\d+)", RegexOptions.Compiled)
+
+    let private tlcStatesPattern =
+        Regex("([\\d,]+) states generated, ([\\d,]+) distinct states found", RegexOptions.Compiled)
+
+    let private tlcDepthPattern =
+        Regex("depth of the complete state graph search is ([\\d,]+)", RegexOptions.Compiled)
 
     // Each observation is a reachability witness: `quint run` fails when the definition is never
     // reached, so a satisfiable-but-unreached state cannot silently pass.
@@ -84,8 +93,8 @@ module Formal =
     let private tailOf (text: string) (count: int) =
         Output.nonEmptyLines text |> Array.rev |> Array.truncate count |> Array.rev |> Array.toList
 
-    let private quintTool () : Tool =
-        match Environment.GetEnvironmentVariable "QUINT_BIN" |> Option.ofObj with
+    let private quintTool (quintBinOverride: string option) : Tool =
+        match quintBinOverride |> Option.map (fun s -> s.Trim()) |> Option.filter (not << String.IsNullOrEmpty) with
         | Some path when path.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ->
             { Executable = "node"; Prefix = [ path ] }
         | Some path -> { Executable = path; Prefix = [] }
@@ -96,9 +105,33 @@ module Formal =
     let private runTool (workDirectory: string) (tool: Tool) (arguments: string list) (timeout: TimeSpan) =
         Proc.runCapture workDirectory [] (Some timeout) tool.Executable (tool.Prefix @ arguments)
 
-    let private toolchain (workDirectory: string) : string =
-        let quint = quintTool ()
+    let private tlcStateSummary (text: string) : string =
+        let states = tlcStatesPattern.Matches text
+        let depth = tlcDepthPattern.Match text
 
+        if states.Count > 0 then
+            let last = states.[states.Count - 1]
+            let depthText = if depth.Success then ", depth " + depth.Groups.[1].Value else ""
+
+            sprintf
+                "safety holds, %s generated / %s distinct states%s, max-steps=%d"
+                last.Groups.[1].Value
+                last.Groups.[2].Value
+                depthText
+                MaxSteps
+        else
+            sprintf "safety holds, max-steps=%d" MaxSteps
+
+    /// Verify that `reported` matches the pinned QuintVersion (exact token, not substring).
+    let isExpectedQuintVersion (reported: string) : bool =
+        String.Equals(reported.Trim(), QuintVersion, StringComparison.Ordinal)
+
+    /// Extract the Java major version from `java -version` output.
+    let parseJavaMajor (output: string) : string option =
+        let m = javaVersionPattern.Match output
+        if m.Success then Some m.Groups.[1].Value else None
+
+    let private toolchain (workDirectory: string) (quint: Tool) : string =
         let version =
             try
                 runTool workDirectory quint [ "--version" ] (TimeSpan.FromSeconds 120.0)
@@ -114,7 +147,7 @@ module Formal =
 
         let reported = (Proc.combined version).Trim()
 
-        if not (reported.Contains QuintVersion) then
+        if not (isExpectedQuintVersion reported) then
             failwithf "quint %s is required, found '%s' (pin @informalsystems/quint@%s)" QuintVersion reported QuintVersion
 
         let java =
@@ -124,31 +157,27 @@ module Formal =
                 failwithf "java is unavailable (%s). Install Temurin/OpenJDK %s LTS." ex.Message JavaMajor
 
         let javaText = Proc.combined java
-        let parsed = Text.RegularExpressions.Regex.Match(javaText, "version \"(\\d+)")
 
-        if java.ExitCode <> 0 || not parsed.Success then
+        match java.ExitCode, parseJavaMajor javaText with
+        | 0, Some major when major = JavaMajor -> sprintf "quint %s, OpenJDK %s" QuintVersion major
+        | 0, Some major ->
+            failwithf "java %s LTS is required, found major version %s: %s" JavaMajor major (firstLine javaText)
+        | _ ->
             failwithf "could not determine the java major version from '%s'" (firstLine javaText)
 
-        let major = parsed.Groups.[1].Value
-
-        if major <> JavaMajor then
-            failwithf "java %s LTS is required, found major version %s: %s" JavaMajor major (firstLine javaText)
-
-        sprintf "quint %s, OpenJDK %s" QuintVersion major
-
-    let private typecheck (workDirectory: string) (specPath: string) =
-        let result = runTool workDirectory (quintTool ()) [ "typecheck"; specPath ] (TimeSpan.FromSeconds 180.0)
+    let private typecheck (workDirectory: string) (quint: Tool) (specPath: string) =
+        let result = runTool workDirectory quint [ "typecheck"; specPath ] (TimeSpan.FromSeconds 180.0)
 
         if result.ExitCode <> 0 then
             failwithf "quint typecheck failed: %s" (firstLine (Proc.combined result))
 
         "specs/quint/reactor.qnt typechecks"
 
-    let private verifyModel (workDirectory: string) (specPath: string) =
+    let private verifyModel (workDirectory: string) (quint: Tool) (specPath: string) =
         let result =
             runTool
                 workDirectory
-                (quintTool ())
+                quint
                 [ "verify"
                   "--backend=tlc"
                   "--invariant=safety"
@@ -166,31 +195,9 @@ module Formal =
 
         // The captured output keeps progress lines plus the final summary; the last match is the
         // completed state graph, not an intermediate progress report.
-        let states =
-            Text.RegularExpressions.Regex.Matches(text, "([\\d,]+) states generated, ([\\d,]+) distinct states found")
+        tlcStateSummary text, tailOf text 3
 
-        let depth =
-            Text.RegularExpressions.Regex.Match(text, "depth of the complete state graph search is ([\\d,]+)")
-
-        let detail =
-            if states.Count > 0 then
-                let last = states.[states.Count - 1]
-
-                let depthText =
-                    if depth.Success then ", depth " + depth.Groups.[1].Value else ""
-
-                sprintf
-                    "safety holds, %s generated / %s distinct states%s, max-steps=%d"
-                    last.Groups.[1].Value
-                    last.Groups.[2].Value
-                    depthText
-                    MaxSteps
-            else
-                sprintf "safety holds, max-steps=%d" MaxSteps
-
-        detail, (tailOf text 3)
-
-    let private generateTraces (workDirectory: string) (specPath: string) (traceDirectory: string) : string * string list =
+    let private generateTraces (workDirectory: string) (quint: Tool) (specPath: string) (traceDirectory: string) : string * string list =
         let lines = ResizeArray<string>()
 
         for name, observation, seed in observations do
@@ -199,7 +206,7 @@ module Formal =
             let result =
                 runTool
                     workDirectory
-                    (quintTool ())
+                    quint
                     [ "run"
                       sprintf "--observation=%s" observation
                       sprintf "--out-itf=%s" target
@@ -219,7 +226,8 @@ module Formal =
 
         sprintf "%d reachability witnesses" observations.Length, List.ofSeq lines
 
-    let private applyMutation (spec: string) (id: string) (replacement: string) : string =
+    /// Replace the single line containing `// mutant:<id>` with `replacement`, preserving indentation.
+    let applyMutation (spec: string) (id: string) (replacement: string) : string =
         let marker = "// mutant:" + id
         let lines = spec.Replace("\r\n", "\n").Split '\n'
 
@@ -236,7 +244,7 @@ module Formal =
         lines.[index] <- indentation + replacement
         String.Join("\n", lines)
 
-    let private runMutations (workDirectory: string) (specPath: string) (mutantDirectory: string) : string * string list =
+    let private runMutations (workDirectory: string) (quint: Tool) (specPath: string) (mutantDirectory: string) : string * string list =
         let spec = File.ReadAllText(specPath, Encoding.UTF8)
         let lines = ResizeArray<string>()
 
@@ -248,7 +256,7 @@ module Formal =
             let result =
                 runTool
                     workDirectory
-                    (quintTool ())
+                    quint
                     [ "run"
                       sprintf "--invariant=%s" invariant
                       sprintf "--max-steps=%d" MutationSteps
@@ -270,16 +278,27 @@ module Formal =
         sprintf "%d counterexample witnesses" mutations.Length, List.ofSeq lines
 
     let private replayConformance (repoRoot: string) (traceDirectory: string) : string * string list =
-        let arguments =
-            [ "test"
-              "tests/Fsion.Tests/Fsion.Tests.fsproj"
+        let buildArgs =
+            [ "build"
+              Test.Project
               "-c"
               "Release"
               "-p:TargetFrameworks=net10.0"
               "-f"
-              "net10.0"
-              "--filter"
-              "Category=Formal" ]
+              "net10.0" ]
+
+        let buildResult =
+            Proc.runCapture
+                repoRoot
+                []
+                (Some(TimeSpan.FromSeconds ConformanceTimeoutSeconds))
+                "dotnet"
+                buildArgs
+
+        if buildResult.ExitCode <> 0 then
+            failwithf "building %s failed: %s" Test.Project (String.Join(" | ", tailOf (Proc.combined buildResult) 6))
+
+        let testArgs = Test.arguments Test.Project "net10.0" "Category=Formal"
 
         let result =
             Proc.runCapture
@@ -287,7 +306,7 @@ module Formal =
                 [ ("FSION_FORMAL_TRACE_DIR", Some traceDirectory) ]
                 (Some(TimeSpan.FromSeconds ConformanceTimeoutSeconds))
                 "dotnet"
-                arguments
+                testArgs
 
         let text = Proc.combined result
 
@@ -327,6 +346,7 @@ module Formal =
         let traceDirectory = Path.Combine(artifacts, "traces")
         let mutantDirectory = Path.Combine(artifacts, "mutants")
         let specPath = Path.Combine(repoRoot, SpecPath)
+        let quint = quintTool (Environment.GetEnvironmentVariable "QUINT_BIN" |> Option.ofObj)
 
         for directory in [ workDirectory; traceDirectory; mutantDirectory ] do
             if Directory.Exists directory then
@@ -344,13 +364,32 @@ module Formal =
             "no Apalache state in the repository", []
 
         let outcomes =
-            [ runStep "toolchain" (fun () -> toolchain workDirectory, [])
-              runStep "typecheck" (fun () -> typecheck workDirectory specPath, [])
-              runStep "tlc" (fun () -> verifyModel workDirectory specPath)
-              runStep "observations" (fun () -> generateTraces workDirectory specPath traceDirectory)
-              runStep "mutations" (fun () -> runMutations workDirectory specPath mutantDirectory)
-              runStep "conformance" (fun () -> replayConformance repoRoot traceDirectory)
-              runStep "hygiene" apalacheFree ]
+            let steps: (string * (unit -> string * string list)) list =
+                [ "toolchain", (fun () -> toolchain workDirectory quint, [])
+                  "typecheck", (fun () -> typecheck workDirectory quint specPath, [])
+                  "tlc", (fun () -> verifyModel workDirectory quint specPath)
+                  "observations", (fun () -> generateTraces workDirectory quint specPath traceDirectory)
+                  "mutations", (fun () -> runMutations workDirectory quint specPath mutantDirectory)
+                  "conformance", (fun () -> replayConformance repoRoot traceDirectory)
+                  "hygiene", apalacheFree ]
+
+            let results = ResizeArray<Outcome>()
+            let mutable failed = Set.empty<string>
+
+            for name, work in steps do
+                let blocked =
+                    failed.Contains "toolchain"
+                    || failed.Contains "typecheck"
+                    || (name = "conformance" && failed.Contains "observations")
+
+                if not blocked then
+                    let outcome = runStep name work
+                    results.Add outcome
+
+                    if not outcome.Ok then
+                        failed <- failed.Add name
+
+            List.ofSeq results
 
         let failures = outcomes |> List.filter (fun outcome -> not outcome.Ok)
 

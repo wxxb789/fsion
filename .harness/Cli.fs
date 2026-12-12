@@ -57,7 +57,6 @@ module Cli =
             else
                 let isGateLike = command = "gate" || command = "check"
                 let mutable framework = if isGateLike then "all" else "net10.0"
-                let mutable frameworkGiven = false
                 let mutable filter = ""
                 let mutable group: string option = None
                 let mutable asJson = false
@@ -75,7 +74,6 @@ module Cli =
                     | "--framework"
                     | "-f" when index + 1 < arguments.Length ->
                         framework <- arguments.[index + 1]
-                        frameworkGiven <- true
                         index <- index + 2
                     | "--filter" when index + 1 < arguments.Length ->
                         filter <- arguments.[index + 1]
@@ -148,17 +146,7 @@ module Cli =
                             else
                                 Parsed(PackageCommand(framework, runtime, outputDirectory, skipSmokeTest))
                         | "formal" ->
-                            if
-                                asJson
-                                || listOnly
-                                || group.IsSome
-                                || frameworkGiven
-                                || not (String.IsNullOrEmpty filter)
-                                || not (String.IsNullOrEmpty runtime)
-                                || not (String.IsNullOrEmpty outputDirectory)
-                                || protocolAssembly.IsSome
-                                || skipSmokeTest
-                            then
+                            if arguments.Length > 1 then
                                 UsageError(Some "formal does not accept options")
                             else
                                 Parsed FormalCommand

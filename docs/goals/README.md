@@ -6,20 +6,17 @@ Read [Core Design](../core-design.md) for enduring architectural invariants and 
 
 ## Lifecycle Convention
 
-- **Active queue**: Quint verification goals `0011`–`0015` (ready and provisional; see below).
+- **Active queue**: Quint verification goals `0011`–`0012` (ready and provisional; see below).
 - **Archive**: Once a goal's outcome is accepted, move the completed goal file into `docs/goals/archive/` (adjusting relative links for the `archive/` directory depth only). Never rewrite archived contracts (exceptions: owner-authorized privacy/security redaction or relative-link repair, preserving all scope, completion criteria, and measurements verbatim).
 
 ## Active Series
 
 | Goal | Status | Prerequisite | Intended Outcome |
 |---|---|---|---|
-| [0011-quint-process-state-isolation.md](0011-quint-process-state-isolation.md) | Ready | None | Executable Quint model and real-code conformance for ProcessStateGate epochs, admission, cwd validation, cancellation, prelude exclusivity and progress |
-| [0012-quint-daemon-generation-recovery.md](0012-quint-daemon-generation-recovery.md) | Ready | `0011` | Exclusive endpoint ownership, startup-lease handoff, wedge/taint retirement, timeout classification and non-collateral recovery |
-| [0013-quint-named-session-identity.md](0013-quint-named-session-identity.md) | Provisional | `0012` | Named-session exclusivity, saved handlers, `.gen` tombstone/reset/TTL and explicit generation-loss semantics |
-| [0014-quint-warm-pool-and-prelude.md](0014-quint-warm-pool-and-prelude.md) | Provisional | `0011` | Warm-session ownership, publication, retention, file-prelude gate and prelude freshness |
-| [0015-quint-session-retirement-and-cleanup.md](0015-quint-session-retirement-and-cleanup.md) | Provisional | `0013`, `0014` | Session retirement, handler detachment, bounded deferred cleanup and resource accounting |
+| [0011-quint-reactor-admission-and-pool.md](0011-quint-reactor-admission-and-pool.md) | Ready | None | Executable Quint model and thin ITF conformance for hook isolation, ProcessStateGate epochs, SessionPool publication/retention and named-session turn ownership |
+| [0012-quint-endpoint-lifecycle-and-ipc-recovery.md](0012-quint-endpoint-lifecycle-and-ipc-recovery.md) | Provisional | `0011` | Cross-process endpoint lifecycle and recovery: startup lease/`.busy`, endpoint teardown, `Wedged`/`Tainted` respawn, private tombstones, multiplexed IPC and batch reconnect |
 
-The Quint series uses numeric order by default, one ready goal per execution session. Refine provisional contracts against accepted evidence before activation; independent goals may be pursued earlier in separate sessions. The series is grounded in the [runtime invariants](../runtime-invariants.md) after the Seams A–D remediation, including ALC-scoped hook ownership, taint retirement, startup leases and multiplexed connections; recheck symbols and bounds there before activating a provisional goal. Goal number `0010` is reserved for the existing [unified Zig client benchmark evidence](../evidence/0010-benchmark-report.md); no missing historical goal contract is invented.
+The Quint series is deliberately contractive: `0011` covers in-process reactor admission and pool ownership, while `0012` covers cross-process endpoint, multiplexed IPC and generation recovery on the harness established by `0011`. Refine the provisional contract against accepted evidence before activation; do not add a third goal just to track implementation work. GC, weak-reference and handle cleanup remain covered by `SessionTests`, `IsolationTests` and `StateGuardTests` rather than a separate formal goal. The series is grounded in the [runtime invariants](../runtime-invariants.md) after the Seams A–D remediation, including ALC-scoped hook ownership, taint retirement, startup leases and multiplexed connections; recheck symbols and bounds there before activating `0012`. Goal number `0010` is reserved for the existing [unified Zig client benchmark evidence](../evidence/0010-benchmark-report.md); no missing historical goal contract is invented.
 
 ## Completed and Archived
 

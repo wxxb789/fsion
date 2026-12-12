@@ -143,7 +143,12 @@ type internal PullStdinStream
 
             written
 
-let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) =
+let private handleConnection
+    (options: Options)
+    (hooks: Hooks)
+    (shutdown: CancellationToken)
+    (stream: Stream)
+    =
     let connection = stream
     // One reader owns framing for the whole connection, so no blocked helper
     // can steal the next Execute frame, and EOF/disconnect is always observed.
@@ -273,61 +278,73 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
         try
             let started = Stopwatch.GetTimestamp()
             let report = hooks.Execute request disconnects.Token createStdinReader
-            let daemonMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds
+            if report.CanceledBeforeExecution then
+                true
+            else
+                let daemonMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds
 
-            let logExecuted () =
-                Log.info
-                    options.LogPath
-                    ("executed exit="
-                     + string report.Outcome.ExitCode
-                     + " timedOut="
-                     + string report.Outcome.TimedOut
-                     + " wedged="
-                     + string report.Wedged
-                     + " tainted="
-                     + string report.Tainted
-                     + (if options.Oneshot then " totalExecuted=" + string (hooks.Status().Executed) else "")
-                     + " daemonMs="
-                     + daemonMs.ToString("F3", CultureInfo.InvariantCulture)
-                     + " elapsedMs="
-                     + string (int daemonMs))
+                let logExecuted () =
+                    Log.info
+                        options.LogPath
+                        ("executed exit="
+                         + string report.Outcome.ExitCode
+                         + " timedOut="
+                         + string report.Outcome.TimedOut
+                         + " wedged="
+                         + string report.Wedged
+                         + " tainted="
+                         + string report.Tainted
+                         + (if options.Oneshot then " totalExecuted=" + string (hooks.Status().Executed) else "")
+                         + " daemonMs="
+                         + daemonMs.ToString("F3", CultureInfo.InvariantCulture)
+                         + " elapsedMs="
+                         + string (int daemonMs))
 
-            let retiring = report.Wedged || report.Tainted
+                let retiring = report.Wedged || report.Tainted
 
-            if retiring then
-                hooks.Retire ()
-                hooks.Respawn ()
+                if retiring then
+                    hooks.Retire ()
+                    hooks.Respawn ()
 
-            clearExecuteState ()
+                clearExecuteState ()
 
-            lock sendGate (fun () ->
-                sendResponse
-                    connection
-                    (Executed
-                        { ExitCode = report.Outcome.ExitCode
-                          StandardOut = report.Outcome.StandardOut
-                          StandardError = report.Outcome.StandardError
-                          Diagnostics = report.Outcome.Diagnostics
-                          TimedOut = report.Outcome.TimedOut }))
+                lock sendGate (fun () ->
+                    sendResponse
+                        connection
+                        (Executed
+                            { ExitCode = report.Outcome.ExitCode
+                              StandardOut = report.Outcome.StandardOut
+                              StandardError = report.Outcome.StandardError
+                              Diagnostics = report.Outcome.Diagnostics
+                              TimedOut = report.Outcome.TimedOut }))
 
-            logExecuted ()
+                logExecuted ()
 
-            if options.Oneshot && not retiring then
-                hooks.Stop ()
+                if options.Oneshot && not retiring then
+                    hooks.Stop ()
 
-            retiring || options.Oneshot
+                retiring || options.Oneshot
         finally
             clearExecuteState ()
 
     let mutable running = true
 
+    // Retirement/stop cancels `shutdown`; an idle keep-alive sibling then leaves the
+    // request loop and closes cleanly instead of holding the 60s drain open or
+    // admitting a follow-up Execute on the wedged generation.
+    let tryTakeRequest () =
+        try
+            if shutdown.IsCancellationRequested then
+                None
+            else
+                requests.Take shutdown
+        with
+        | :? OperationCanceledException -> None
+        | :? InvalidOperationException -> None
+
     try
         while running do
-            let next =
-                try
-                    requests.Take ()
-                with :? InvalidOperationException ->
-                    None
+            let next = tryTakeRequest ()
 
             match next with
             | None ->
@@ -341,6 +358,8 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
                          ()
                  | None -> ())
 
+                running <- false
+            | Some _ when shutdown.IsCancellationRequested ->
                 running <- false
             | Some(requestVersion, request) ->
                 try
@@ -461,8 +480,8 @@ let run (options: Options) (startListener: unit -> IListener) (releaseOwnership:
     let retire () =
         // Publish retired=1 BEFORE stop() unblocks acceptLoop so main thread always observes the 60s drain window.
         scheduleSelfTermination ()
-        session.AbortWedgedWaiters ()
         stop ()
+        session.AbortWedgedWaiters ()
     let respawn () =
         if not options.Oneshot && Interlocked.Exchange(&respawned, 1) = 0 then
             match Environment.ProcessPath with
@@ -525,13 +544,19 @@ let run (options: Options) (startListener: unit -> IListener) (releaseOwnership:
                 while Volatile.Read(&stopped) = 0 do
                     try
                         let stream = listener.Accept().GetAwaiter().GetResult()
-                        Interlocked.Increment(&activeRequests) |> ignore
-                        Task.Run(fun () ->
+                        if Volatile.Read(&stopped) <> 0 then
                             try
-                                handleConnection options hooks stream
-                            finally
-                                Interlocked.Decrement(&activeRequests) |> ignore)
-                        |> ignore
+                                stream.Dispose()
+                            with _ ->
+                                ()
+                        else
+                            Interlocked.Increment(&activeRequests) |> ignore
+                            Task.Run(fun () ->
+                                try
+                                    handleConnection options hooks stopToken.Token stream
+                                finally
+                                    Interlocked.Decrement(&activeRequests) |> ignore)
+                            |> ignore
                     with
                     | :? OperationCanceledException -> ()
                     | :? ObjectDisposedException -> ()

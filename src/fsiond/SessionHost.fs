@@ -27,7 +27,8 @@ type RunOutcome =
 type ExecutionReport =
     { Outcome: RunOutcome
       Wedged: bool
-      Tainted: bool }
+      Tainted: bool
+      CanceledBeforeExecution: bool }
 
 [<NoComparison>]
 type SessionHostOptions =
@@ -248,6 +249,7 @@ type SessionHost(options: SessionHostOptions) =
 
         let timeoutFired = ref 0
         let evaluationStarted = ref 0
+        let canceledBeforeExecution = ref 0
         let canceledSignal = new TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
         let signalSupervisorAndCancel () =
@@ -442,6 +444,7 @@ type SessionHost(options: SessionHostOptions) =
                     pool.SignalReplenish()
 
         let canceledOutcome () =
+            Interlocked.Increment(&canceledBeforeExecution.contents) |> ignore
             Interlocked.Increment(&executed.contents) |> ignore
 
             { ExitCode = 1
@@ -585,7 +588,8 @@ type SessionHost(options: SessionHostOptions) =
         if not canceledFirst then
             { Outcome = worker.GetAwaiter().GetResult()
               Wedged = false
-              Tainted = tainted () }
+              Tainted = tainted ()
+              CanceledBeforeExecution = Volatile.Read(&canceledBeforeExecution.contents) = 1 }
         else
             let completedInGrace =
                 try
@@ -596,7 +600,8 @@ type SessionHost(options: SessionHostOptions) =
             if completedInGrace then
                 { Outcome = worker.GetAwaiter().GetResult()
                   Wedged = false
-                  Tainted = tainted () }
+                  Tainted = tainted ()
+                  CanceledBeforeExecution = Volatile.Read(&canceledBeforeExecution.contents) = 1 }
             else
                 let timedOut = Volatile.Read(&timeoutFired.contents) = 1
 
@@ -612,7 +617,8 @@ type SessionHost(options: SessionHostOptions) =
                     | Some (code, marker) ->
                         { Outcome = exitOutcome code marker
                           Wedged = true
-                          Tainted = true }
+                          Tainted = true
+                          CanceledBeforeExecution = Volatile.Read(&canceledBeforeExecution.contents) = 1 }
                     | None ->
                         { Outcome =
                             { ExitCode = TimeoutExitCode
@@ -621,7 +627,8 @@ type SessionHost(options: SessionHostOptions) =
                               Diagnostics = [||]
                               TimedOut = timedOut }
                           Wedged = true
-                          Tainted = true }
+                          Tainted = true
+                          CanceledBeforeExecution = Volatile.Read(&canceledBeforeExecution.contents) = 1 }
                 else
                     { Outcome =
                         { ExitCode = if timedOut then TimeoutExitCode else 1
@@ -630,7 +637,8 @@ type SessionHost(options: SessionHostOptions) =
                           Diagnostics = [||]
                           TimedOut = timedOut }
                       Wedged = false
-                      Tainted = tainted () }
+                      Tainted = tainted ()
+                      CanceledBeforeExecution = Volatile.Read(&canceledBeforeExecution.contents) = 1 }
 
     member _.ClearTombstones() = namedStore.ClearEndpointTombstones ()
 

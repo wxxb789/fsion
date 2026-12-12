@@ -1,9 +1,6 @@
 name: Formal verification
 
 on:
-  push:
-    branches:
-      - wxxb789/fsion-0012
   workflow_dispatch:
   workflow_call:
     inputs:

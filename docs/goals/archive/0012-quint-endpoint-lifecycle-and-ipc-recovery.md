@@ -1,6 +1,6 @@
 # Goal 0012 — Cross-process endpoint lifecycle, multiplexed IPC and generation recovery
 
-Status: ready
+Status: Completed
 
 Prerequisite: Accepted goal 0011.
 
@@ -8,7 +8,7 @@ Prerequisite: Accepted goal 0011.
 
 Make fsion's cross-process endpoint ownership, multiplexed connection lifecycle and daemon-generation recovery verifiably safe under racing clients, wedged or tainted turns, and daemon replacement. One bad script must not corrupt ownership, strand a batch stream or silently continue a named session against lost state.
 
-Read [Core Design](../core-design.md), [Runtime Invariants](../runtime-invariants.md), [Converged Specification](../specs/2026-11-22-fsion-core-design.md), and the repository/goal agent instructions. The long-term intent is executable correctness evidence for fsion's high-risk coordination protocols, not a formal rewrite of fsion or a proof of arbitrary F# scripts. Quint is a development-time dependency only; preserve the zero-CRT Zig client, F# daemon, private IPC, hot-path performance, existing public semantics and repository gate. Keep archived contracts and historical evidence intact. The existing implementation is evidence, not the sole authority for the intended model.
+Read [Core Design](../../core-design.md), [Runtime Invariants](../../runtime-invariants.md), [Converged Specification](../../specs/2026-11-22-fsion-core-design.md), and the repository/goal agent instructions. The long-term intent is executable correctness evidence for fsion's high-risk coordination protocols, not a formal rewrite of fsion or a proof of arbitrary F# scripts. Quint is a development-time dependency only; preserve the zero-CRT Zig client, F# daemon, private IPC, hot-path performance, existing public semantics and repository gate. Keep archived contracts and historical evidence intact. The existing implementation is evidence, not the sole authority for the intended model.
 
 ## Scope
 
@@ -24,7 +24,7 @@ Model the client/daemon boundary for cold start, request service and replacement
 
 ## Boundary with Accepted Goal 0011
 
-Accepted Goal `0011` ([0011-quint-reactor-admission-and-pool.md](archive/0011-quint-reactor-admission-and-pool.md) and [0011-formal-verification.md](../evidence/0011-formal-verification.md)) already verified the **in-process** reactor admission path in `specs/quint/reactor.qnt` (15.7M distinct TLC states, depth 45): `GlobalHooks.hookIsolationGate`, `ProcessStateGate` epochs/FIFO/file-prelude/TOCTOU/nested-conflict/shared timeout budget, `SessionPool` claim/publish/ensure/retention, `AbortWedged` draining admitted turns while aborting waiters, and in-process `NamedSessionEntry.Gate` + `SavedHandlers` ownership.
+Accepted Goal `0011` ([0011-quint-reactor-admission-and-pool.md](0011-quint-reactor-admission-and-pool.md) and [0011-formal-verification.md](../../evidence/0011-formal-verification.md)) already verified the **in-process** reactor admission path in `specs/quint/reactor.qnt` (15.7M distinct TLC states, depth 45): `GlobalHooks.hookIsolationGate`, `ProcessStateGate` epochs/FIFO/file-prelude/TOCTOU/nested-conflict/shared timeout budget, `SessionPool` claim/publish/ensure/retention, `AbortWedged` draining admitted turns while aborting waiters, and in-process `NamedSessionEntry.Gate` + `SavedHandlers` ownership.
 
 Goal `0012` does **not** re-model `ProcessStateGate` epochs, hook RW locks, `SessionPool` slot retention, or `SavedHandlers`. Instead, `0012` treats single-daemon in-process execution as an abstract turn (healthy, cooperative timeout, wedged, tainted, or named-session claim/reset/expire) and verifies the **cross-process** layer above it: client/daemon startup leases and `.busy` probing, Windows/POSIX endpoint ownership and socket-unlink safety, generation handoff (`Wedged`/`Tainted` vs `Shutdown`/idle/crash), `--no-daemon` isolation, cross-generation `.gen` tombstones (note: `0011` verified single-generation `NamedSessionEntry.Gate` serialization only; cross-generation tombstone persistence, `deleteTombstoneIfCurrentGen`, `ClearEndpointTombstones`, startup pruning, and `IsGenerationLostBeforeAcquire`/`AfterAcquire` races were not modeled in `0011` and belong strictly to `0012`), multiplexed connection framing/`PullStdinStream` detachment, and `fsion batch` keep-alive reconnection.
 
@@ -64,3 +64,16 @@ Model Windows and POSIX ownership at an explicit abstract boundary; do not claim
 Use the repository-owned `formal` entry point and record the Quint and backend versions, model parameters, assumptions, explored bounds or completeness status, property results and any counterexamples. Distinguish simulation from exhaustive TLC checking, bounded safety from unbounded guarantees, and model results from implementation conformance. Ensure the intended competing actions and failure paths are reachable; demonstrate non-vacuity with a deliberately broken rule. Model-to-implementation evidence must exercise real fsion code, not a shadow model. Retain useful failing traces as reproducible regressions where feasible. A model that passes while a known in-scope implementation violation remains unresolved is not completion.
 
 Stop and report immediately if user-only information is missing at the start; otherwise choose and report reversible defaults. Stop rather than weaken a contract, hide a counterexample, or make an irreversible or out-of-scope decision. If a contradiction or resource limit prevents acceptance, report the exact blocked property and evidence instead of claiming success. End with an evidence-to-criterion mapping and explicit residual gaps. Preserve existing relevant tests and run the applicable repository gate; do not claim results on untested OS/TFM combinations.
+
+## Completion
+
+Completed on 2026-12-13. Implementation frozen at commit `e38473e38609983657721ec7a29b9e5f47670d65` on
+`wxxb789/fsion-0012` after the Stage 3 review fixes and approved by the Opus 5.5 Stage 3 round 2
+re-review (0 blocking findings). Evidence:
+[0012-formal-verification.md](../../evidence/0012-formal-verification.md) records the exhaustive TLC
+safety check (2,810,040 generated / 1,891,927 distinct endpoint states, search depth 46, no
+violation), the 29 reachability witnesses and 19 mutation counterexamples, and the ITF conformance
+replay over real `Server`, `SessionHost`, `Ipc` and oneshot production code on net10.0 and net11.0.
+The dedicated `ubuntu-latest` `formal` workflow pins `@informalsystems/quint@0.35.0` and Temurin JDK
+25 LTS, remains outside the 3-OS × 2-TFM `gate` matrix, and is invoked manually and before release
+publication.

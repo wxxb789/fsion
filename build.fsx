@@ -12,6 +12,7 @@
 #load ".harness/LockfileHygiene.fs"
 #load ".harness/Test.fs"
 #load ".harness/Gate.fs"
+#load ".harness/Formal.fs"
 #load ".harness/Package.fs"
 #load ".harness/Cli.fs"
 

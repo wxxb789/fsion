@@ -10,6 +10,7 @@ module Cli =
         | ListCommand of asJson: bool
         | ClientCommand of output: string * framework: string * runtime: string * protocolAssembly: string option
         | PackageCommand of framework: string * runtime: string * output: string * skipSmokeTest: bool
+        | FormalCommand
 
     type ParseResult =
         | Parsed of Command
@@ -22,6 +23,7 @@ module Cli =
         writer.WriteLine "  dotnet fsi build.fsx -- --list [--json]"
         writer.WriteLine "  dotnet fsi build.fsx -- client --output <dir> [--framework net10.0|net11.0] [--runtime <rid>] [--protocol-assembly <path>]"
         writer.WriteLine "  dotnet fsi build.fsx -- package [--framework net10.0|net11.0] [--runtime <rid>] [--output <dir>] [--skip-smoke-test]"
+        writer.WriteLine "  dotnet fsi build.fsx -- formal"
 
     let private isSupportedFramework (framework: string) : bool =
         framework = "net10.0" || framework = "net11.0"
@@ -55,6 +57,7 @@ module Cli =
             else
                 let isGateLike = command = "gate" || command = "check"
                 let mutable framework = if isGateLike then "all" else "net10.0"
+                let mutable frameworkGiven = false
                 let mutable filter = ""
                 let mutable group: string option = None
                 let mutable asJson = false
@@ -72,6 +75,7 @@ module Cli =
                     | "--framework"
                     | "-f" when index + 1 < arguments.Length ->
                         framework <- arguments.[index + 1]
+                        frameworkGiven <- true
                         index <- index + 2
                     | "--filter" when index + 1 < arguments.Length ->
                         filter <- arguments.[index + 1]
@@ -143,6 +147,21 @@ module Cli =
                                 )
                             else
                                 Parsed(PackageCommand(framework, runtime, outputDirectory, skipSmokeTest))
+                        | "formal" ->
+                            if
+                                asJson
+                                || listOnly
+                                || group.IsSome
+                                || frameworkGiven
+                                || not (String.IsNullOrEmpty filter)
+                                || not (String.IsNullOrEmpty runtime)
+                                || not (String.IsNullOrEmpty outputDirectory)
+                                || protocolAssembly.IsSome
+                                || skipSmokeTest
+                            then
+                                UsageError(Some "formal does not accept options")
+                            else
+                                Parsed FormalCommand
                         | other -> UsageError(Some("unknown command: " + other))
 
     let main (argv: string array) : int =
@@ -169,3 +188,4 @@ module Cli =
             | PackageCommand(framework, runtime, outputDirectory, skipSmokeTest) ->
                 Package.run (Repo.repoRoot ()) runtime framework outputDirectory skipSmokeTest
                 0
+            | FormalCommand -> Formal.run (Repo.repoRoot ())

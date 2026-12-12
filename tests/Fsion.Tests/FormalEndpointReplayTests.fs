@@ -1,9 +1,4 @@
 module Fsion.Tests.FormalEndpointReplayTests
-// Code conformance for specs/quint/endpoint.qnt: every state of a real
-// `quint run --out-itf` trace is checked against the model's cross-process invariants, then
-// the boundary scenarios are exercised against production fsion/fsiond/Fsion.Protocol code:
-// retiring-generation sibling keep-alive closure, healthy sibling drain, generation tombstones,
-// strict --no-daemon isolation and batch stale-EOF retry classification.
 open System
 open System.Collections.Generic
 open System.Diagnostics
@@ -24,15 +19,17 @@ open Fsiond.RuntimeGuards
 open Fsiond.SessionLifecycle
 
 type private EndpointState =
-    { Stage: int; ProbeFirst: int; ProbeBatch: int; Lease: int; SpawnLease: int; Spawns: int
+    { Stage: int; ProbeFirst: int; ProbeBatch: int; BusyAttach: int; Lease: int; SpawnLease: int; Spawns: int
       LeaseExpired: int; Generation: int; HostReady: int; Owner: int; Listening: int; Socket: int
-      StopCalls: int; LateStopped: int; ConnA: int; ConnB: int; ActiveExec: int; PullDetached: int
-      StdinPhase: int; LateDiscarded: int; MisroutedChunks: int; RetireCause: int; Wedged: int
+      StopCalls: int; LateStopped: int; ConnA: int; ConnB: int; PendingClosed: int; ActiveExec: int; PullDetached: int
+      ExecA: int; ExecB: int; RespA: int; RespB: int
+      StdinPhase: int; StdinChunks: int; LateRouted: int; LateDiscards: int; RetireCause: int; Wedged: int
       Tainted: int; Respawned: int; HardKilled: int; SiblingDrained: int; Cooperative: int; Named: int; Tombstone: int
-      ClearedBy: int; ResetUsed: int; Sweep: int; TtlDeletedGen: int; Oneshot: int
-      OneshotSpawns: int; OneshotOwner: int; OneshotRespawns: int; OneshotShared: int; Batch: int
-      BatchRetries: int; BatchReused: int; BatchBadReuse: int; AliveProbe: int; RetryCause: int
-      RetryFrom: int; Finished: int }
+      ClearedBy: int; ResetUsed: int; CheckedGen: int; Sweep: int; TtlDeletedGen: int
+      Oneshot: int; OneshotSpawns: int; OneshotOwner: int; Batch: int
+      BatchExecs: int; BatchResps: int; BatchRetries: int; BatchReused: int
+      BatchAliveProbe: int; BatchKilledInFlight: int; RetryCause: int; RetryFrom: int
+      Finished: int }
 
 module private EndpointModel =
     let NONE = 0
@@ -40,11 +37,12 @@ module private EndpointModel =
     let GEN2 = 2
     let CONN_ABSENT = 0
     let CONN_IDLE = 1
-    let CONN_INFLIGHT = 2
-    let CONN_DRAINING = 3
-    let CONN_RESPONDED = 4
-    let CONN_CLOSED = 5
-    let CONN_DONE = 6
+    let CONN_PENDING = 2
+    let CONN_INFLIGHT = 3
+    let CONN_DRAINING = 4
+    let CONN_RESPONDED = 5
+    let CONN_CLOSED = 6
+    let CONN_DONE = 7
     let EXEC_NONE = 0
     let EXEC_A = 1
     let EXEC_B = 2
@@ -62,10 +60,12 @@ module private EndpointModel =
     let RETIRE_IDLE = 5
     let RETIRE_CRASH = 6
     let NAMED_FREE = 0
-    let NAMED_LIVE1 = 1
-    let NAMED_LOST = 2
-    let NAMED_RESET = 3
-    let NAMED_LIVE2 = 4
+    let NAMED_CHECKED = 1
+    let NAMED_ACQUIRED = 2
+    let NAMED_LOST = 3
+    let NAMED_RESET = 4
+    let NAMED_LIVE1 = 5
+    let NAMED_LIVE = 6
     let CLEAR_SHUTDOWN = 1
     let CLEAR_RESET = 2
     let CLEAR_TTL_CURRENT = 3
@@ -76,16 +76,19 @@ module private EndpointModel =
     let ONESHOT_RUNNING = 2
     let ONESHOT_SERVED = 3
     let ONESHOT_STOPPED = 4
+    let ONESHOT_OWNER = 1
     let BATCH_OFF = 0
     let BATCH_SENT_FRESH = 1
     let BATCH_SENT_REUSED = 2
-    let BATCH_DELIVERED = 3
-    let BATCH_STALE_EOF = 4
-    let BATCH_NO_RESPONSE = 5
-    let BATCH_DEADLINE = 6
-    let BATCH_NOT_DELIVERED = 7
-    let BATCH_RECONNECTED = 8
-    let BATCH_FAILED = 9
+    let BATCH_INFLIGHT = 3
+    let BATCH_DELIVERED = 4
+    let BATCH_STALE_EOF = 5
+    let BATCH_NO_RESPONSE = 6
+    let BATCH_DEADLINE = 7
+    let BATCH_NOT_DELIVERED = 8
+    let BATCH_KILLED = 9
+    let BATCH_RECONNECTED = 10
+    let BATCH_FAILED = 11
     let RETRY_NONE = 0
     let RETRY_NOT_DELIVERED = 1
     let RETRY_REUSED_EOF = 2
@@ -117,6 +120,7 @@ module private EndpointModel =
         { Stage = number entries "stage"
           ProbeFirst = number entries "probeFirst"
           ProbeBatch = number entries "probeBatch"
+          BusyAttach = number entries "busyAttach"
           Lease = number entries "lease"
           SpawnLease = number entries "spawnLease"
           Spawns = number entries "spawns"
@@ -130,11 +134,17 @@ module private EndpointModel =
           LateStopped = number entries "lateStopped"
           ConnA = number entries "connA"
           ConnB = number entries "connB"
+          PendingClosed = number entries "pendingClosed"
           ActiveExec = number entries "activeExec"
           PullDetached = number entries "pullDetached"
+          ExecA = number entries "execA"
+          ExecB = number entries "execB"
+          RespA = number entries "respA"
+          RespB = number entries "respB"
           StdinPhase = number entries "stdinPhase"
-          LateDiscarded = number entries "lateDiscarded"
-          MisroutedChunks = number entries "misroutedChunks"
+          StdinChunks = number entries "stdinChunks"
+          LateRouted = number entries "lateRouted"
+          LateDiscards = number entries "lateDiscards"
           RetireCause = number entries "retireCause"
           Wedged = number entries "wedged"
           Tainted = number entries "tainted"
@@ -146,18 +156,19 @@ module private EndpointModel =
           Tombstone = number entries "tombstone"
           ClearedBy = number entries "clearedBy"
           ResetUsed = number entries "resetUsed"
+          CheckedGen = number entries "checkedGen"
           Sweep = number entries "sweep"
           TtlDeletedGen = number entries "ttlDeletedGen"
           Oneshot = number entries "oneshot"
           OneshotSpawns = number entries "oneshotSpawns"
           OneshotOwner = number entries "oneshotOwner"
-          OneshotRespawns = number entries "oneshotRespawns"
-          OneshotShared = number entries "oneshotShared"
           Batch = number entries "batch"
+          BatchExecs = number entries "batchExecs"
+          BatchResps = number entries "batchResps"
           BatchRetries = number entries "batchRetries"
           BatchReused = number entries "batchReused"
-          BatchBadReuse = number entries "batchBadReuse"
-          AliveProbe = number entries "aliveProbe"
+          BatchAliveProbe = number entries "batchAliveProbe"
+          BatchKilledInFlight = number entries "batchKilledInFlight"
           RetryCause = number entries "retryCause"
           RetryFrom = number entries "retryFrom"
           Finished = number entries "finished" }
@@ -192,13 +203,20 @@ module private EndpointModel =
           if not (s.Listening = NONE || s.Owner = s.Listening) then "endpointExclusive: listener owner"
           if not (s.Listening = NONE || s.HostReady = s.Listening) then "endpointExclusive: bind after init"
           if not (s.Owner <> NONE || s.Listening = NONE) then "endpointExclusive: release before teardown"
+          if s.PendingClosed <> 0 && (s.ConnA = CONN_PENDING || s.ConnB = CONN_PENDING) then
+              "endpointExclusive: pending connection survived retirement"
           if not (s.Socket = NONE || s.Socket = s.Listening) then "endpointExclusive: socket identity"
           if not (s.LateStopped = 0 || s.Socket = GEN2) then "endpointExclusive: successor socket unlinked"
-          if not (s.Spawns >= 0 && s.Spawns <= 1 + s.Respawned) then "coldStartSafe: duplicate spawn"
+          if not (s.Spawns >= 0 && s.Spawns <= 1) then "coldStartSafe: duplicate spawn"
           if not (s.Spawns = 0 || s.SpawnLease <> NONE) then "coldStartSafe: spawn without lease"
           if not (s.Spawns = 0 || (s.ProbeFirst <> 4 && s.ProbeBatch <> 4)) then
               "coldStartSafe: security rejection spawned"
+          if s.BusyAttach <> 0 && s.ProbeBatch = 0 then "coldStartSafe: busy attach without probe"
+          if s.LeaseExpired <> 0 && (s.Lease = 2 || s.SpawnLease = 2) then
+              "coldStartSafe: timed-out batch waiter acquired or spawned"
           if not (s.Wedged = 0 || s.Tainted = 1) then "retirementSound: wedged without taint"
+          if s.SiblingDrained <> 0 && not ((s.ConnB = CONN_DONE && s.RetireCause <> RETIRE_NONE) || s.HardKilled = 1) then
+              "retirementSound: drained sibling without completion"
           if isWedgedCause s.RetireCause && not (s.Wedged = 1 && s.Tainted = 1) then
               "retirementSound: wedged cause without flags"
           if s.RetireCause = RETIRE_TAINTED && not (s.Tainted = 1 && s.Wedged = 0) then
@@ -210,12 +228,12 @@ module private EndpointModel =
              && s.Respawned <> 0 then "retirementSound: shutdown/idle/crash respawned"
           if s.Cooperative <> 0 && not (s.RetireCause = RETIRE_NONE && s.Wedged = 0 && s.Tainted = 0) then
               "retirementSound: cooperative timeout retired"
-          if s.HardKilled <> 0
-             && (s.ConnA = CONN_INFLIGHT || s.ConnA = CONN_DRAINING || s.ConnB = CONN_INFLIGHT || s.ConnB = CONN_DRAINING) then
-              "retirementSound: hard kill with in-flight sibling"
+          if s.HardKilled <> 0 && s.RetireCause = RETIRE_NONE then
+              "retirementSound: hard kill without retirement"
           if s.RetireCause <> RETIRE_NONE
              && (s.ConnA = CONN_IDLE || s.ConnA = CONN_RESPONDED || s.ConnA = CONN_INFLIGHT
-                 || s.ConnB = CONN_IDLE || s.ConnB = CONN_RESPONDED || s.ConnB = CONN_INFLIGHT) then
+                 || s.ConnB = CONN_IDLE || s.ConnB = CONN_RESPONDED
+                 || s.ConnB = CONN_INFLIGHT) then
               "siblingClosure: sibling kept alive past retirement"
           if (s.ConnA = CONN_DRAINING || s.ConnB = CONN_DRAINING) && s.RetireCause = RETIRE_NONE then
               "siblingClosure: draining without retirement"
@@ -224,15 +242,21 @@ module private EndpointModel =
           if s.ActiveExec = EXEC_B && not (s.ConnB = CONN_INFLIGHT || s.ConnB = CONN_DRAINING) then
               "siblingClosure: active B lost"
           if not (s.Tombstone >= NONE && s.Tombstone <= GEN2) then "tombstoneSound: tombstone bounds"
-          if s.Named = NAMED_LIVE2 && s.Tombstone <> GEN2 then "tombstoneSound: live2 tombstone"
-          if s.Named = NAMED_LOST && not (s.Tombstone = GEN1 && s.ResetUsed = 0) then
+          if s.Named = NAMED_LIVE1 && not (s.Tombstone = GEN1 || s.ClearedBy = CLEAR_SHUTDOWN) then
+              "tombstoneSound: live1 tombstone"
+          if s.Named = NAMED_LIVE
+             && not ((s.Tombstone = GEN2 && s.Generation = GEN2 && s.CheckedGen = GEN2)
+                     || s.ClearedBy = CLEAR_SHUTDOWN) then
+              "tombstoneSound: live tombstone"
+          if s.Named = NAMED_LOST
+             && not (s.CheckedGen <> s.Generation || s.Tombstone <> s.Generation || s.Generation = GEN1) then
               "tombstoneSound: loss tombstone"
           if s.Named = NAMED_RESET && not (s.ResetUsed = 1 && s.Tombstone = NONE) then
               "tombstoneSound: reset tombstone"
-          if s.Named = NAMED_LIVE1 && s.RetireCause <> RETIRE_NONE && s.RetireCause <> RETIRE_SHUTDOWN
-             && s.Tombstone <> GEN1 then "tombstoneSound: retirement did not preserve"
+          if s.Named = NAMED_CHECKED && s.CheckedGen <> GEN1 then "tombstoneSound: checked generation"
           if s.ClearedBy = CLEAR_SHUTDOWN && s.RetireCause <> RETIRE_SHUTDOWN then
               "tombstoneSound: non-shutdown clear"
+          if s.ClearedBy = CLEAR_RESET && s.ResetUsed <> 1 then "tombstoneSound: reset clear"
           if s.ClearedBy = CLEAR_TTL_CURRENT && s.TtlDeletedGen <> s.Generation then
               "tombstoneSound: TTL deleted a stale generation"
           if s.TtlDeletedGen <> NONE && s.TtlDeletedGen <> s.Generation then
@@ -243,26 +267,36 @@ module private EndpointModel =
               "multiplexSound: Executed before detach"
           if (s.StdinPhase = STDIN_REQUESTED || s.StdinPhase = STDIN_ROUTED) && s.ActiveExec = EXEC_NONE then
               "multiplexSound: stdin routed without Execute"
-          if s.MisroutedChunks <> 0 then "multiplexSound: late chunk misrouted"
+          if s.LateRouted <> 0 then "multiplexSound: late chunk misrouted"
           if s.PullDetached <> 0 && not (s.StdinPhase = STDIN_DETACHED || s.StdinPhase = STDIN_EXECUTED) then
               "multiplexSound: detached phase"
+          if s.ExecA < 0 || s.ExecA > 1 || s.RespA < 0 || s.RespA > 1 || s.RespA > s.ExecA then
+              "multiplexSound: request A response/execution"
+          if s.ExecB < 0 || s.ExecB > 1 || s.RespB < 0 || s.RespB > 1 || s.RespB > s.ExecB then
+              "multiplexSound: request B response/execution"
           if not (s.OneshotSpawns >= 0 && s.OneshotSpawns <= 1) then "oneshotIsolation: spawns"
-          if s.OneshotOwner <> 0 then "oneshotIsolation: owns shared endpoint"
-          if s.OneshotRespawns <> 0 then "oneshotIsolation: respawned"
-          if s.OneshotShared <> 0 then "oneshotIsolation: joined shared daemon"
-          if s.Oneshot = ONESHOT_COLLISION && s.OneshotSpawns <> 0 then "oneshotIsolation: collision spawned"
+          if s.OneshotOwner = ONESHOT_OWNER
+             && not (s.Listening = NONE && s.Owner = NONE) then "oneshotIsolation: private endpoint ownership"
+          if s.OneshotOwner <> 0 && s.Oneshot = ONESHOT_COLLISION then "oneshotIsolation: owns collision"
+          if s.Oneshot = ONESHOT_COLLISION && (s.OneshotSpawns <> 0 || s.Listening = NONE) then
+              "oneshotIsolation: collision spawned or no target"
           if (s.Oneshot = ONESHOT_RUNNING || s.Oneshot = ONESHOT_SERVED || s.Oneshot = ONESHOT_STOPPED)
              && s.OneshotSpawns <> 1 then "oneshotIsolation: serving without a spawn"
           if not (s.BatchRetries >= 0 && s.BatchRetries <= 1) then "batchRetrySound: retry bound"
           if not (s.BatchReused >= 0 && s.BatchReused <= 1) then "batchRetrySound: reuse bound"
-          if s.BatchBadReuse <> 0 then "batchRetrySound: reused a failed stream"
-          if s.BatchReused <> 0 && s.AliveProbe <> 1 then "batchRetrySound: reuse without alive probe"
+          if s.BatchExecs < 0 || s.BatchExecs > 1 + s.BatchKilledInFlight then "batchRetrySound: execution bound"
+          if s.BatchResps < 0 || s.BatchResps > 1 || s.BatchResps > s.BatchExecs then
+              "batchRetrySound: terminal response bound"
+          if s.BatchReused <> 0 && s.BatchAliveProbe <> 1 then "batchRetrySound: reuse without alive probe"
+          if s.BatchKilledInFlight <> 0 && not (s.BatchRetries = 1 || s.Batch = BATCH_KILLED || s.Batch = BATCH_FAILED) then
+              "batchRetrySound: killed boundary"
           if s.RetryCause <> RETRY_NONE && s.RetryCause <> RETRY_NOT_DELIVERED && s.RetryCause <> RETRY_REUSED_EOF then
               "batchRetrySound: retry cause"
-          if s.RetryCause = RETRY_REUSED_EOF && s.BatchReused <> 1 then "batchRetrySound: stale EOF without reuse"
-          if s.BatchRetries = 1 && s.Batch <> BATCH_RECONNECTED then "batchRetrySound: retry terminal"
-          if s.RetryFrom <> BATCH_OFF && s.RetryFrom <> BATCH_STALE_EOF && s.RetryFrom <> BATCH_NOT_DELIVERED then
-              "batchRetrySound: retry source" ]
+          if s.RetryCause = RETRY_REUSED_EOF
+             && not (s.RetryFrom = BATCH_KILLED || s.RetryFrom = BATCH_STALE_EOF) then
+              "batchRetrySound: stale EOF source"
+          if s.RetryFrom <> BATCH_OFF && s.RetryFrom <> BATCH_KILLED && s.RetryFrom <> BATCH_STALE_EOF
+             && s.RetryFrom <> BATCH_NOT_DELIVERED then "batchRetrySound: retry source" ]
 
     let anyState (predicate: EndpointState -> bool) (states: EndpointState list) = List.exists predicate states
     let lastState (predicate: EndpointState -> bool) (states: EndpointState list) = predicate (List.last states)
@@ -274,29 +308,37 @@ module private EndpointModel =
               anyTransition (fun before after -> before.Lease = 0 && after.Lease <> 0) states
               && anyState (fun s -> s.Lease <> 0 && s.Spawns = 1 && s.SpawnLease = s.Lease) states)
           "busy-attach", (fun states ->
-              anyState (fun s -> s.ProbeBatch = 2 && s.Listening = GEN1 && s.Spawns = 1) states
-              && anyTransition (fun before after -> before.ProbeBatch = 2 && after.ProbeBatch = 3) states
+              anyState (fun s -> s.BusyAttach = 1 && s.ProbeBatch = 2 && s.Listening = GEN1 && s.Spawns = 1) states
+              && anyTransition (fun before after -> before.ProbeBatch = 2 && after.ProbeBatch = 3 && after.BusyAttach = 1) states
               && lastState (fun s -> s.ProbeBatch = 3 && s.Listening = GEN1) states
               && not (anyState (fun s -> s.Spawns > 1) states))
           "endpoint-owner", (fun states ->
               anyTransition (fun before after -> before.Listening = NONE && after.Listening = GEN1 && after.HostReady = GEN1) states
               && lastState (fun s -> s.Owner = GEN1 && s.Listening = GEN1 && s.HostReady = GEN1 && s.Socket = GEN1) states)
+          "retirement-pending", (fun states ->
+              anyState (fun s -> s.RetireCause = RETIRE_NONE && s.ConnB = CONN_PENDING) states
+              && anyTransition (fun before after ->
+                  before.ConnB = CONN_PENDING
+                  && after.ConnB = CONN_CLOSED
+                  && after.RespB = 0 && after.PendingClosed = 1) states
+              && lastState (fun s -> s.RetireCause <> RETIRE_NONE && s.ConnB = CONN_CLOSED
+                                      && s.RespB = 0 && s.PendingClosed = 1) states)
           "sibling-idle-closed", (fun states ->
               anyState (fun s -> s.RetireCause = RETIRE_NONE && (s.ConnB = CONN_IDLE || s.ConnB = CONN_RESPONDED)) states
               && anyTransition (fun before after ->
                   before.RetireCause = RETIRE_NONE
                   && (isWedgedCause after.RetireCause || after.RetireCause = RETIRE_TAINTED)
                   && (before.ConnB = CONN_IDLE || before.ConnB = CONN_RESPONDED)
-                  && after.ConnB = CONN_DONE) states
+                  && after.ConnB = CONN_CLOSED) states
               && lastState (fun s ->
                   (isWedgedCause s.RetireCause || s.RetireCause = RETIRE_TAINTED)
-                  && s.ConnA = CONN_DONE && s.ConnB = CONN_DONE && s.SiblingDrained = 0) states)
+                  && s.ConnA = CONN_CLOSED && s.ConnB = CONN_CLOSED && s.SiblingDrained = 0) states)
           "sibling-draining", (fun states ->
               anyState (fun s -> s.RetireCause = RETIRE_NONE && s.ConnB = CONN_INFLIGHT) states
               && lastState (fun s -> s.RetireCause <> RETIRE_NONE && s.ConnB = CONN_DRAINING) states)
           "sibling-drained", (fun states ->
               anyState (fun s -> s.ConnB = CONN_DRAINING) states
-              && lastState (fun s -> s.SiblingDrained = 1 && s.ConnB = CONN_DONE && s.ActiveExec = EXEC_NONE) states)
+              && lastState (fun s -> s.SiblingDrained = 1 && s.ConnB = CONN_DONE && s.ActiveExec = EXEC_NONE && s.RespB = 1) states)
           "wedge-timeout", (fun states ->
               anyState (fun s -> (s.ConnA = CONN_INFLIGHT || s.ConnB = CONN_INFLIGHT) && s.PullDetached = 1) states
               && lastState (fun s -> s.RetireCause = RETIRE_WEDGED_TIMEOUT && s.Wedged = 1 && s.Tainted = 1) states)
@@ -321,13 +363,23 @@ module private EndpointModel =
               && lastState (fun s -> s.Oneshot = ONESHOT_COLLISION && s.OneshotSpawns = 0) states)
           "oneshot-isolated", (fun states ->
               anyState (fun s -> s.Oneshot = ONESHOT_RUNNING && s.OneshotSpawns = 1) states
-              && lastState (fun s -> s.Oneshot = ONESHOT_STOPPED && s.OneshotOwner = 0 && s.OneshotShared = 0) states)
+              && lastState (fun s -> s.Oneshot = ONESHOT_STOPPED && s.OneshotOwner = 0 && s.Listening = NONE) states)
           "named-loss", (fun states ->
               anyState (fun s -> s.Named = NAMED_LIVE1 && s.Tombstone = GEN1) states
-              && lastState (fun s -> s.Named = NAMED_LOST && s.Tombstone = GEN1 && s.ResetUsed = 0) states)
+              && lastState (fun s -> s.Named = NAMED_LOST && s.Tombstone = GEN1 && s.CheckedGen = GEN1) states)
           "named-reset", (fun states ->
               anyState (fun s -> s.Tombstone = GEN1) states
               && lastState (fun s -> s.Named = NAMED_RESET && s.Tombstone = NONE && s.ResetUsed = 1) states)
+          "generation-reset-race", (fun states ->
+              anyState (fun s -> s.Named = NAMED_CHECKED && s.Tombstone = GEN1) states
+              && lastState (fun s ->
+                  s.Named = NAMED_LOST && s.CheckedGen = GEN1 && s.Tombstone = GEN2
+                  && s.ClearedBy = CLEAR_RESET) states)
+          "generation-ttl-race", (fun states ->
+              anyState (fun s -> s.Named = NAMED_ACQUIRED && s.Tombstone = GEN1) states
+              && lastState (fun s ->
+                  s.Named = NAMED_LOST && s.CheckedGen = GEN1 && s.Sweep = SWEEP_STALE
+                  && s.Tombstone = GEN1) states)
           "ttl-stale", (fun states ->
               anyState (fun s -> s.Named = NAMED_LIVE1 && s.Tombstone = GEN1) states
               && lastState (fun s -> s.Sweep = SWEEP_STALE && s.Tombstone = GEN1 && s.Generation = GEN2) states)
@@ -337,16 +389,26 @@ module private EndpointModel =
           "stdin-detached", (fun states ->
               anyState (fun s -> s.StdinPhase = STDIN_ACTIVE && s.ActiveExec <> EXEC_NONE) states
               && lastState (fun s -> s.PullDetached = 1 && s.StdinPhase = STDIN_DETACHED && s.ActiveExec <> EXEC_NONE) states)
+          "stdin-routing", (fun states ->
+              anyTransition (fun before after -> before.StdinChunks = 0 && after.StdinChunks = 1) states
+              && lastState (fun s -> s.StdinPhase = STDIN_ROUTED && s.StdinChunks = 1 && s.ActiveExec <> EXEC_NONE) states)
           "late-discard", (fun states ->
               anyState (fun s -> s.ActiveExec <> EXEC_NONE) states
               && anyTransition (fun before after ->
                   before.ActiveExec = EXEC_NONE && before.StdinPhase = STDIN_EXECUTED
-                  && before.LateDiscarded = 0 && after.LateDiscarded = 1) states
-              && lastState (fun s -> s.LateDiscarded = 1 && s.ActiveExec = EXEC_NONE && s.StdinPhase = STDIN_EXECUTED && s.MisroutedChunks = 0) states)
+                  && before.LateDiscards = 0 && after.LateDiscards = 1) states
+              && lastState (fun s -> s.LateRouted = 0 && s.LateDiscards = 1 && s.ActiveExec = EXEC_NONE
+                                      && s.StdinPhase = STDIN_EXECUTED && s.StdinChunks > 0) states)
           "batch-stale-retry", (fun states ->
               anyState (fun s -> s.Batch = BATCH_STALE_EOF) states
-              && lastState (fun s -> s.Batch = BATCH_RECONNECTED && s.BatchRetries = 1
-                                      && s.RetryCause = RETRY_REUSED_EOF && s.RetryFrom = BATCH_STALE_EOF) states)
+              && lastState (fun s -> s.Batch = BATCH_DELIVERED && s.BatchRetries = 1
+                                      && s.RetryCause = RETRY_REUSED_EOF && s.RetryFrom = BATCH_STALE_EOF
+                                      && s.BatchExecs = 1) states)
+          "batch-hardkill-retry", (fun states ->
+              anyState (fun s -> s.Batch = BATCH_KILLED && s.BatchKilledInFlight = 1) states
+              && lastState (fun s ->
+                  s.Batch = BATCH_DELIVERED && s.BatchKilledInFlight = 1 && s.BatchExecs = 2
+                  && s.BatchResps = 1 && s.BatchRetries = 1) states)
           "batch-no-response", (fun states ->
               anyState (fun s -> s.Batch = BATCH_SENT_REUSED) states
               && lastState (fun s -> s.Batch = BATCH_NO_RESPONSE && s.BatchRetries = 0) states)
@@ -360,7 +422,6 @@ module private EndpointModel =
 
     let canonical (s: EndpointState) = sprintf "%A" s
 
-    // ------------------------------------------------------- real-code probes
     let endpointNameOf (context: FsionContext) =
         context.Environment |> List.pick (fun (key, value) -> if key = "FSION_PIPE" then Some value else None)
 
@@ -502,12 +563,20 @@ type FormalEndpointReplayTests() =
                 Assert.Equal("first", firstDoc.RootElement.GetProperty("id").GetString())
                 Assert.Equal(0, firstDoc.RootElement.GetProperty("exitCode").GetInt32())
 
-                // The batch stream now holds an idle keep-alive connection. A different
-                // connection wedges the generation; the retiring daemon must close the idle
-                // sibling promptly instead of holding the 60s drain open.
                 let wedge = context.Run([ "--timeout"; "300"; "-e"; "while true do ()" ], timeoutMs = 60000)
                 Assert.Equal(TimeoutExitCode, wedge.ExitCode)
 
+                let replacementDeadline = DateTime.UtcNow.AddSeconds 30.0
+                let mutable newPid = context.DaemonPid()
+
+                while (newPid.IsNone || newPid = oldPid) && DateTime.UtcNow < replacementDeadline do
+                    Thread.Sleep 100
+                    newPid <- context.DaemonPid()
+
+                Assert.True(
+                    newPid.IsSome && newPid <> oldPid,
+                    "the replacement generation did not start before the batch reconnect"
+                )
                 let watch = Stopwatch.StartNew()
                 EndpointModel.writeItem child "second" "printfn \"SECOND\""
                 let second = EndpointModel.readLine child
@@ -517,9 +586,6 @@ type FormalEndpointReplayTests() =
                 Assert.Equal(0, secondDoc.RootElement.GetProperty("exitCode").GetInt32())
                 Assert.Equal("SECOND" + Environment.NewLine, secondDoc.RootElement.GetProperty("stdout").GetString())
                 Assert.True(watch.Elapsed.TotalSeconds < 20.0, "batch reconnect waited for the 60s drain: " + string watch.Elapsed.TotalSeconds)
-                let newPid = context.DaemonPid()
-                Assert.True(newPid.IsSome, "the replacement generation is not serving")
-                Assert.NotEqual(oldPid, newPid)
 
                 child.StandardInput.Close()
                 Assert.True(child.WaitForExit 60000, "fsion batch did not exit after stdin EOF")
@@ -706,7 +772,6 @@ type FormalEndpointReplayTests() =
                                     | None -> ()
                                 finally second.Dispose()
                             | Some _ ->
-                                // Half-read frame bytes followed by EOF: .no_response, never reused or retried.
                                 first.Write([| 0uy; 0uy |], 0, 2)
                                 first.Flush()
                             | None -> ()

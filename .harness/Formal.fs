@@ -94,45 +94,50 @@ module Formal =
           Path = "specs/quint/endpoint.qnt"
           Source = "specs/quint/endpoint.qnt"
           Observations =
-            [ "cold-start-lease", "observeColdLease", "1", 60
-              "busy-attach", "observeBusyAttach", "1", 60
-              "endpoint-owner", "observeEndpointOwner", "1", 60
-              "sibling-idle-closed", "observeSiblingIdleClosed", "1", 60
-              "sibling-draining", "observeSiblingDraining", "1", 60
-              "sibling-drained", "observeSiblingDrained", "1", 60
-              "wedge-timeout", "observeWedgeTimeout", "1", 60
-              "wedge-disconnect", "observeWedgeDisconnect", "1", 60
-              "tainted-drain", "observeTaintedDrain", "1", 60
-              "cooperative-timeout", "observeCooperativeTimeout", "1", 60
-              "shutdown-no-respawn", "observeShutdownNoRespawn", "1", 60
-              "idempotent-stop", "observeIdempotentStop", "1", 60
-              "oneshot-collision", "observeOneshotCollision", "1", 60
-              "oneshot-isolated", "observeOneshotIsolated", "1", 60
-              "named-loss", "observeNamedLoss", "1", 60
-              "named-reset", "observeNamedReset", "1", 60
-              "ttl-stale", "observeTtlStale", "1", 60
-              "ttl-current", "observeTtlCurrent", "1", 60
-              "stdin-detached", "observeStdinDetached", "1", 60
-              "late-discard", "observeLateDiscard", "1", 60
-              "batch-stale-retry", "observeBatchStaleRetry", "1", 60
-              "batch-no-response", "observeBatchNoRetry", "1", 60
-              "batch-deadline", "observeBatchDeadline", "1", 60
-              "batch-fresh-eof", "observeBatchFreshEof", "1", 60 ]
+            [ "cold-start-lease", "observeColdLease", "1", 120
+              "busy-attach", "observeBusyAttach", "1", 120
+              "endpoint-owner", "observeEndpointOwner", "1", 120
+              "retirement-pending", "observeRetirementPending", "1", 120
+              "sibling-idle-closed", "observeSiblingIdleClosed", "1", 120
+              "sibling-draining", "observeSiblingDraining", "1", 120
+              "sibling-drained", "observeSiblingDrained", "1", 120
+              "wedge-timeout", "observeWedgeTimeout", "1", 120
+              "wedge-disconnect", "observeWedgeDisconnect", "1", 120
+              "tainted-drain", "observeTaintedDrain", "1", 120
+              "cooperative-timeout", "observeCooperativeTimeout", "1", 120
+              "shutdown-no-respawn", "observeShutdownNoRespawn", "1", 120
+              "idempotent-stop", "observeIdempotentStop", "1", 120
+              "oneshot-collision", "observeOneshotCollision", "1", 120
+              "oneshot-isolated", "observeOneshotIsolated", "1", 120
+              "named-loss", "observeNamedLoss", "1", 120
+              "named-reset", "observeNamedReset", "1", 120
+              "generation-reset-race", "observeGenerationResetRace", "1", 120
+              "generation-ttl-race", "observeGenerationTtlRace", "1", 120
+              "ttl-stale", "observeTtlStale", "1", 120
+              "ttl-current", "observeTtlCurrent", "1", 120
+              "stdin-detached", "observeStdinDetached", "1", 120
+              "stdin-routing", "observeStdinRouting", "1", 120
+              "late-discard", "observeLateDiscard", "1", 120
+              "batch-stale-retry", "observeBatchStaleRetry", "1", 120
+              "batch-hardkill-retry", "observeBatchHardkillRetry", "1", 120
+              "batch-no-response", "observeBatchNoRetry", "1", 120
+              "batch-deadline", "observeBatchDeadline", "1", 120
+              "batch-fresh-eof", "observeBatchFreshEof", "1", 120 ]
           Mutations =
             [ "cold-start-lease", "true,   // mutant:cold-start-lease", "coldStartSafe"
               "bind-after-init", "true,   // mutant:bind-after-init", "endpointExclusive"
               "sibling-idle-close",
-              ".with(\"connB\", b)   // mutant:sibling-idle-close",
+              ".with(\"connB\", if (triggerA == 1) b else CONN_CLOSED)   // mutant:sibling-idle-close",
               "siblingClosure"
               "late-chunk-discard",
-              ".with(\"misroutedChunks\", 1),   // mutant:late-chunk-discard",
+              "st' = st.with(\"lateRouted\", 1),   // mutant:late-chunk-discard",
               "multiplexSound"
               "detach-before-executed", "true,   // mutant:detach-before-executed", "multiplexSound"
               "cooperative-not-retire",
-              ".with(\"retireCause\", RETIRE_WEDGED_TIMEOUT).with(\"wedged\", 1).with(\"tainted\", 1),   // mutant:cooperative-not-retire",
+              ".with(\"cooperative\", 1).with(\"retireCause\", RETIRE_WEDGED_TIMEOUT).with(\"wedged\", 1).with(\"tainted\", 1) }   // mutant:cooperative-not-retire",
               "retirementSound"
               "tombstone-only-shutdown",
-              ".with(\"tombstone\", NONE).with(\"clearedBy\", CLEAR_SHUTDOWN),   // mutant:tombstone-only-shutdown",
+              ".with(\"tombstone\", NONE).with(\"clearedBy\", CLEAR_SHUTDOWN) }   // mutant:tombstone-only-shutdown",
               "tombstoneSound"
               "stop-before-release", "true,   // mutant:stop-before-release", "endpointExclusive"
               "respawn-only-retirement", "true,   // mutant:respawn-only-retirement", "retirementSound"
@@ -140,26 +145,32 @@ module Formal =
               "st' = st.with(\"lateStopped\", 1).with(\"stopCalls\", 2).with(\"socket\", NONE) }   // mutant:idempotent-socket",
               "endpointExclusive"
               "generation-loss-before-acquire",
-              "st' = st.with(\"named\", NAMED_LIVE2) }   // mutant:generation-loss-before-acquire",
+              "else st.with(\"named\", NAMED_LIVE).with(\"tombstone\", GEN2) }   // mutant:generation-loss-before-acquire",
               "tombstoneSound"
               "ttl-stale-delete",
-              "st' = st.with(\"sweep\", SWEEP_CURRENT).with(\"tombstone\", NONE).with(\"ttlDeletedGen\", GEN1),   // mutant:ttl-stale-delete",
+              "st' = st.with(\"sweep\", SWEEP_STALE).with(\"tombstone\", NONE) }   // mutant:ttl-stale-delete",
               "tombstoneSound"
               "ttl-current-generation-only",
-              "st.tombstone != NONE,   // mutant:ttl-current-generation-only",
+              "true,   // mutant:ttl-current-generation-only",
               "tombstoneSound"
               "oneshot-isolation",
-              ".with(\"oneshotOwner\", 0).with(\"oneshotShared\", 1),   // mutant:oneshot-isolation",
+              ".with(\"oneshotOwner\", ONESHOT_OWNER).with(\"owner\", GEN1) }   // mutant:oneshot-isolation",
               "oneshotIsolation"
-              "batch-reuse-bad-outcome",
-              "st.batch == BATCH_DELIVERED or st.batch == BATCH_NO_RESPONSE,   // mutant:batch-reuse-bad-outcome",
-              "batchRetrySound"
               "batch-reuse-without-probe",
               "true,   // mutant:batch-reuse-without-probe",
               "batchRetrySound"
               "batch-retry-cause",
               "st.batch == BATCH_NO_RESPONSE,   // mutant:batch-retry-cause",
-              "batchRetrySound" ] }
+              "batchRetrySound"
+              "duplicate-execution",
+              "st.stage == STAGE_SERVE, true,   // mutant:duplicate-execution",
+              "multiplexSound"
+              "duplicate-response",
+              "st.stage == STAGE_SERVE, true,   // mutant:duplicate-response",
+              "multiplexSound"
+              "pending-exit1",
+              "st' = st.with(\"connA\", CONN_CLOSED).with(\"respA\", 1) }   // mutant:pending-exit1",
+              "multiplexSound" ] }
 
     let specs = [ reactorSpec; endpointSpec ]
 

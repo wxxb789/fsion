@@ -278,49 +278,52 @@ let private handleConnection
         try
             let started = Stopwatch.GetTimestamp()
             let report = hooks.Execute request disconnects.Token createStdinReader
-            let daemonMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds
+            if report.CanceledBeforeExecution then
+                true
+            else
+                let daemonMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds
 
-            let logExecuted () =
-                Log.info
-                    options.LogPath
-                    ("executed exit="
-                     + string report.Outcome.ExitCode
-                     + " timedOut="
-                     + string report.Outcome.TimedOut
-                     + " wedged="
-                     + string report.Wedged
-                     + " tainted="
-                     + string report.Tainted
-                     + (if options.Oneshot then " totalExecuted=" + string (hooks.Status().Executed) else "")
-                     + " daemonMs="
-                     + daemonMs.ToString("F3", CultureInfo.InvariantCulture)
-                     + " elapsedMs="
-                     + string (int daemonMs))
+                let logExecuted () =
+                    Log.info
+                        options.LogPath
+                        ("executed exit="
+                         + string report.Outcome.ExitCode
+                         + " timedOut="
+                         + string report.Outcome.TimedOut
+                         + " wedged="
+                         + string report.Wedged
+                         + " tainted="
+                         + string report.Tainted
+                         + (if options.Oneshot then " totalExecuted=" + string (hooks.Status().Executed) else "")
+                         + " daemonMs="
+                         + daemonMs.ToString("F3", CultureInfo.InvariantCulture)
+                         + " elapsedMs="
+                         + string (int daemonMs))
 
-            let retiring = report.Wedged || report.Tainted
+                let retiring = report.Wedged || report.Tainted
 
-            if retiring then
-                hooks.Retire ()
-                hooks.Respawn ()
+                if retiring then
+                    hooks.Retire ()
+                    hooks.Respawn ()
 
-            clearExecuteState ()
+                clearExecuteState ()
 
-            lock sendGate (fun () ->
-                sendResponse
-                    connection
-                    (Executed
-                        { ExitCode = report.Outcome.ExitCode
-                          StandardOut = report.Outcome.StandardOut
-                          StandardError = report.Outcome.StandardError
-                          Diagnostics = report.Outcome.Diagnostics
-                          TimedOut = report.Outcome.TimedOut }))
+                lock sendGate (fun () ->
+                    sendResponse
+                        connection
+                        (Executed
+                            { ExitCode = report.Outcome.ExitCode
+                              StandardOut = report.Outcome.StandardOut
+                              StandardError = report.Outcome.StandardError
+                              Diagnostics = report.Outcome.Diagnostics
+                              TimedOut = report.Outcome.TimedOut }))
 
-            logExecuted ()
+                logExecuted ()
 
-            if options.Oneshot && not retiring then
-                hooks.Stop ()
+                if options.Oneshot && not retiring then
+                    hooks.Stop ()
 
-            retiring || options.Oneshot
+                retiring || options.Oneshot
         finally
             clearExecuteState ()
 
@@ -477,8 +480,8 @@ let run (options: Options) (startListener: unit -> IListener) (releaseOwnership:
     let retire () =
         // Publish retired=1 BEFORE stop() unblocks acceptLoop so main thread always observes the 60s drain window.
         scheduleSelfTermination ()
-        session.AbortWedgedWaiters ()
         stop ()
+        session.AbortWedgedWaiters ()
     let respawn () =
         if not options.Oneshot && Interlocked.Exchange(&respawned, 1) = 0 then
             match Environment.ProcessPath with

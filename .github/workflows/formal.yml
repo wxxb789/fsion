@@ -1,7 +1,5 @@
 name: Formal verification
 
-# Quint/TLC is development-time tooling and is intentionally not part of per-PR ci.yml.
-# Run it on demand (Actions -> Formal verification) or as a release gate through release.yml.
 on:
   workflow_dispatch:
   workflow_call:
@@ -23,6 +21,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:

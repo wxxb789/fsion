@@ -77,7 +77,7 @@ graph and the reported depth is the depth it actually reached):
 ### Mutation witnesses
 
 Each mutant replaces exactly one marked line and must produce a `quint run` counterexample
-(`--max-steps=80 --seed=11`); the harness fails closed when an anchor is missing or the mutant
+(`--max-steps=100 --max-samples=200000 --seed=11`); the harness fails closed when an anchor is missing or the mutant
 passes:
 
 | Mutant | Violated property |
@@ -128,7 +128,8 @@ passes:
   `artifacts/formal/work/` so `_apalache-out/` cannot land in the repository. Trace
   `#meta.source` is normalized to the repo-relative POSIX path after generation.
 - CI adds one `ubuntu-latest` `formal` job (SHA-pinned actions, `permissions: contents: read`,
-  `timeout-minutes: 30`) and leaves the 3-OS × 2-TFM `gate` matrix untouched.
+  `timeout-minutes: 45`) with the same dual-TFM `actions/setup-dotnet` inputs as the gate job
+  (10.0.x + 11.0.x), and leaves the 3-OS × 2-TFM `gate` matrix untouched.
 - `CiWorkflowParityTests` asserts the two-job workflow, the matrix exclusion, the pinned
   `actions/setup-java`/`actions/setup-node` SHAs, `distribution: temurin`, `java-version: 25`
   (and rejects 21) and the exact pinned Quint install line.

@@ -26,7 +26,12 @@ module Formal =
     let MaxSamples = 20000
 
     [<Literal>]
-    let MutationSteps = 80
+    let MutationSteps = 100
+
+    // The hook-exclusive counterexample needs a long named-turn/reader interleaving; the
+    // simulator finds it reliably only with a larger budget than the observations use.
+    [<Literal>]
+    let MutationSamples = 200000
 
     [<Literal>]
     let MutationSeed = "11"
@@ -75,9 +80,7 @@ module Formal =
           "epoch-consistency",
           "st.filePrelude == 0 and st.activeRuns < 2   // mutant:epoch-consistency",
           "epochAccounting"
-          "hook-exclusive",
-          "st' = st.with(\"token\", st.token.set(NAMED_TURN, WRITE_TOKEN)).with(\"hookWriter\", 1).with(\"hookReaders\", st.hookReaders + 1),   // mutant:hook-exclusive",
-          "hookMutualExclusion"
+          "hook-exclusive", "true,   // mutant:hook-exclusive", "hookMutualExclusion"
           "named-handlers", "true,   // mutant:named-handlers", "namedOwnership"
           "claim-accounting",
           ".with(\"claimers\", st.claimers),   // mutant:claim-accounting",
@@ -270,7 +273,7 @@ module Formal =
                     [ "run"
                       sprintf "--invariant=%s" invariant
                       sprintf "--max-steps=%d" MutationSteps
-                      sprintf "--max-samples=%d" MaxSamples
+                      sprintf "--max-samples=%d" MutationSamples
                       sprintf "--seed=%s" MutationSeed
                       path ]
                     (TimeSpan.FromSeconds RunTimeoutSeconds)

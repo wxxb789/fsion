@@ -354,8 +354,8 @@ module reactor {
     st.namedGate == 1,
     st.namedSaved == 1,
     st.hookWriter == 0,
-    st.hookReaders == 0,
-    st' = st.with("token", st.token.set(NAMED_TURN, WRITE_TOKEN)).with("hookWriter", 1),   // mutant:hook-exclusive
+    st.hookReaders == 0,   // mutant:hook-exclusive
+    st' = st.with("token", st.token.set(NAMED_TURN, WRITE_TOKEN)).with("hookWriter", 1),
   }
 
   // The --timeout budget is armed before the hook wait and shared with the gate wait:

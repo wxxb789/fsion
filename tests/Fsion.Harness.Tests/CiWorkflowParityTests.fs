@@ -351,6 +351,7 @@ type CiWorkflowParityTests() =
         let root = workflow ()
         let formal = jobNode root formalJobName
         Assert.Equal("ubuntu-latest", formal |> requiredChild "runs-on" |> scalar)
+        Assert.Equal(45, formal |> requiredChild "timeout-minutes" |> scalar |> int)
         Assert.True((child "strategy" formal).IsNone, "the formal job must not join the gate matrix")
 
         let calls =
@@ -419,6 +420,38 @@ type CiWorkflowParityTests() =
                 || run.Contains("quint", StringComparison.Ordinal))
 
         Assert.Empty gateFormalTools
+
+        // The formal job builds and tests both target frameworks, so its setup-dotnet inputs
+        // must match the gate job exactly (10.0.x + 11.0.x, no extra knobs).
+        let dotnetSha = "actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73"
+
+        let setupDotnetOf (jobSteps: YamlMappingNode list) =
+            let matches =
+                jobSteps
+                |> List.filter (fun step -> child "uses" step |> Option.map scalar = Some dotnetSha)
+
+            match matches with
+            | [ step ] ->
+                match child "with" step with
+                | Some node ->
+                    (mapping node).Children
+                    |> Seq.map (fun pair -> scalar pair.Key, scalar pair.Value)
+                    |> Seq.sortBy fst
+                    |> List.ofSeq
+                | None -> failwith "setup-dotnet has no inputs"
+            | other -> failwithf "expected one setup-dotnet step, found %d" other.Length
+
+        let formalDotnet = setupDotnetOf steps
+        let gateDotnet = setupDotnetOf gateSteps
+
+        Assert.True(
+            (gateDotnet = formalDotnet),
+            sprintf "formal setup-dotnet must match the gate job: gate=%A formal=%A" gateDotnet formalDotnet
+        )
+
+        let versions = formalDotnet |> List.find (fun (key, _) -> key = "dotnet-version") |> snd
+        Assert.Contains("10.0.x", versions)
+        Assert.Contains("11.0.x", versions)
 
     [<Fact>]
     member _.PackageStepCallsThePackageCommandOnNet10() =

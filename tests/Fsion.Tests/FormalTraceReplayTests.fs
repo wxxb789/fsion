@@ -860,6 +860,8 @@ type FormalTraceReplayTests() =
             while not (condition ()) && Environment.TickCount64 < deadline do
                 Thread.Sleep 10
             Assert.True(condition (), context)
+        let preludePath = Path.Combine(Path.GetTempPath(), "fsion-formal-prelude-" + Guid.NewGuid().ToString("N") + ".fsx")
+        let secondPath = Path.Combine(Path.GetTempPath(), "fsion-formal-prelude-" + Guid.NewGuid().ToString("N") + ".fsx")
         try
             // EnsureWarm drives the replenisher through creationGate, file-prelude fallback and
             // the Publishing handoff before the slot becomes warm.
@@ -877,7 +879,6 @@ type FormalTraceReplayTests() =
             waitUntil "the replenisher must republish a warm session after a claim" (fun () -> pool.IsWarm)
             // A file prelude activation while the prelude is held cannot warm; after the file
             // changes on disk EnsureWarm must report the tag supersession and succeed on retry.
-            let preludePath = Path.Combine(Path.GetTempPath(), "fsion-formal-prelude-" + Guid.NewGuid().ToString("N") + ".fsx")
             File.WriteAllText(preludePath, "let formalPrelude = 1\n")
             Assert.True(processState.TryEnterFilePrelude(), "the test must hold the file prelude for the supersession race")
             let filePrelude = Spec.File preludePath
@@ -897,7 +898,6 @@ type FormalTraceReplayTests() =
             Assert.True(pool.IsWarm, "the retried EnsureWarm must warm the new file prelude tag")
             // ActivateSpec three times with no claims: trimExcessPools keeps at most two pools,
             // and the newest spec still warms after eviction.
-            let secondPath = Path.Combine(Path.GetTempPath(), "fsion-formal-prelude-" + Guid.NewGuid().ToString("N") + ".fsx")
             File.WriteAllText(secondPath, "let formalPrelude = 3\n")
             pool.ActivateSpec Spec.Builtin |> ignore
             pool.ActivateSpec filePrelude |> ignore
@@ -908,6 +908,9 @@ type FormalTraceReplayTests() =
         finally
             processState.AbortWedged()
             cleaner.DrainBlocking()
+            for path in [ preludePath; secondPath ] do
+                if File.Exists path then
+                    File.Delete path
 
     [<Fact>]
     [<Trait("Category", "Formal")>]

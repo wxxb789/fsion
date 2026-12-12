@@ -339,12 +339,15 @@ type CiWorkflowParityTests() =
     [<Fact>]
     member _.GateStepCallsTheRepositoryGateWithTheMatrixFramework() =
         let calls = harnessCalls (workflow ())
-        Assert.Equal(3, List.length calls)
+        Assert.Equal(4, List.length calls)
         let gateCalls = calls |> List.filter (fun text -> text.Contains(" -- gate ", StringComparison.Ordinal))
-        Assert.Equal(1, List.length gateCalls)
-        let gate = List.head gateCalls
+        Assert.Equal(2, List.length gateCalls)
+        let gate = gateCalls |> List.find (fun text -> text.Contains("--framework ${{ matrix.tfm }}", StringComparison.Ordinal))
         Assert.Contains("--framework ${{ matrix.tfm }}", gate)
         Assert.Contains("--filter \"Category!=Perf\"", gate)
+        let buildCalls = gateCalls |> List.filter (fun text -> text.Contains("--group build", StringComparison.Ordinal))
+        Assert.Equal(1, List.length buildCalls)
+        Assert.Contains("--group build", List.head buildCalls)
 
     [<Fact>]
     member _.FormalJobPinsQuintAndJdk25OutsideTheGateMatrix() =
@@ -382,6 +385,19 @@ type CiWorkflowParityTests() =
 
         let node = usesOf "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
         Assert.Equal(1, List.length node)
+
+        let setupZig = usesOf "mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29"
+        Assert.Equal(1, List.length setupZig)
+        let zigWith =
+            match child "with" (List.head setupZig) with
+            | Some node -> mapping node
+            | None -> failwith "setup-zig has no inputs"
+        Assert.Equal("0.17.1", zigWith |> requiredChild "version" |> scalar)
+
+        let formalBuildCalls =
+            harnessCalls root
+            |> List.filter (fun text -> text.Contains(" -- gate --group build", StringComparison.Ordinal))
+        Assert.Equal(1, List.length formalBuildCalls)
 
         let expectedQuintPin = "@informalsystems/quint@" + Fsion.Harness.Formal.QuintVersion
 

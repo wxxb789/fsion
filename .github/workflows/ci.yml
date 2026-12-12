@@ -99,9 +99,18 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Setup Zig (native thin client)
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
       - name: Install pinned Quint
         shell: bash
         run: npm install --global @informalsystems/quint@0.35.0
+
+      - name: Build formal conformance binaries (fsion + fsiond)
+        shell: bash
+        run: dotnet fsi build.fsx -- gate --group build
 
       - name: Formal verification (TLC model check, ITF traces, mutation witnesses)
         shell: bash

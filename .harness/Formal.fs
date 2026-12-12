@@ -2,8 +2,9 @@ namespace Fsion.Harness
 
 module Formal =
 
-    // Development-time formal verification of the reactor admission model. Nothing here is
-    // referenced by the shipping binaries: Quint, TLC and the JVM only exist for this command.
+    // Development-time formal verification of the fsion reactor and cross-process endpoint
+    // models. Nothing here is referenced by the shipping binaries: Quint, TLC and the JVM only
+    // exist for this command.
 
     open System
     open System.Diagnostics
@@ -18,9 +19,6 @@ module Formal =
 
     [<Literal>]
     let JavaMajor = "25"
-
-    [<Literal>]
-    let SpecPath = "specs/quint/reactor.qnt"
 
     [<Literal>]
     let MaxSamples = 20000
@@ -45,8 +43,122 @@ module Formal =
     [<Literal>]
     let ConformanceTimeoutSeconds = 1800.0
 
-    [<Literal>]
-    let RelativeSpecPath = "specs/quint/reactor.qnt"
+    type Spec =
+        { Name: string
+          Path: string
+          Source: string
+          Observations: (string * string * string * int) list
+          Mutations: (string * string * string) list }
+
+    let reactorSpec =
+        { Name = "reactor"
+          Path = "specs/quint/reactor.qnt"
+          Source = "specs/quint/reactor.qnt"
+          Observations =
+            // (fixture, observation, seed, max-steps): the simulator's search is seed *and* bound
+            // sensitive, so every witness pins both instead of sharing one global step cap.
+            [ "epoch-overlap", "observeSameEpochOverlap", "5", 30
+              "file-prelude", "observeFilePrelude", "7", 30
+              "named-handlers", "observeNamedHandlers", "1", 40
+              "abort-drain", "observeAbortDrain", "17", 30
+              "nested-reject", "observeNestedReject", "19", 30
+              "publishing", "observePublishing", "23", 30
+              "timeout-queue", "observeQueueTimeout", "1", 30
+              "fifo-queue", "observeFifoQueue", "31", 30
+              "toctou-balance", "observeToctouBalance", "37", 30
+              "retention", "observeRetention", "41", 30
+              "ensure-warm", "observeEnsureWarm", "43", 30 ]
+          Mutations =
+            // One deliberately broken rule per safety property. The spec marks the replaced line
+            // with `// mutant:<id>`; a missing or duplicated anchor fails closed.
+            [ "file-prelude-exclusive", "true,   // mutant:file-prelude-exclusive", "filePreludeExclusive"
+              "epoch-consistency",
+              "st.filePrelude == 0 and st.activeRuns < 2   // mutant:epoch-consistency",
+              "epochAccounting"
+              "hook-exclusive", "true,   // mutant:hook-exclusive", "hookMutualExclusion"
+              "named-handlers", "true,   // mutant:named-handlers", "namedOwnership"
+              "claim-accounting",
+              ".with(\"claimers\", st.claimers),   // mutant:claim-accounting",
+              "poolAccounting"
+              "ensure-tag",
+              "true,   // mutant:ensure-tag",
+              "ensureTagSound"
+              "retention", "true,   // mutant:retention", "retentionProtectsClaimers"
+              "stale-wakeup", ".with(\"queue\", st.queue),   // mutant:stale-wakeup", "queueAccounting"
+              "toctou-claim",
+              ".with(\"activeRuns\", st.activeRuns + 1)   // mutant:toctou-claim",
+              "epochAccounting" ] }
+
+    let endpointSpec =
+        { Name = "endpoint"
+          Path = "specs/quint/endpoint.qnt"
+          Source = "specs/quint/endpoint.qnt"
+          Observations =
+            [ "cold-start-lease", "observeColdLease", "1", 60
+              "busy-attach", "observeBusyAttach", "1", 60
+              "endpoint-owner", "observeEndpointOwner", "1", 60
+              "sibling-idle-closed", "observeSiblingIdleClosed", "1", 60
+              "sibling-draining", "observeSiblingDraining", "1", 60
+              "sibling-drained", "observeSiblingDrained", "1", 60
+              "wedge-timeout", "observeWedgeTimeout", "1", 60
+              "wedge-disconnect", "observeWedgeDisconnect", "1", 60
+              "tainted-drain", "observeTaintedDrain", "1", 60
+              "cooperative-timeout", "observeCooperativeTimeout", "1", 60
+              "shutdown-no-respawn", "observeShutdownNoRespawn", "1", 60
+              "idempotent-stop", "observeIdempotentStop", "1", 60
+              "oneshot-collision", "observeOneshotCollision", "1", 60
+              "oneshot-isolated", "observeOneshotIsolated", "1", 60
+              "named-loss", "observeNamedLoss", "1", 60
+              "named-reset", "observeNamedReset", "1", 60
+              "ttl-stale", "observeTtlStale", "1", 60
+              "ttl-current", "observeTtlCurrent", "1", 60
+              "stdin-detached", "observeStdinDetached", "1", 60
+              "late-discard", "observeLateDiscard", "1", 60
+              "batch-stale-retry", "observeBatchStaleRetry", "1", 60
+              "batch-no-response", "observeBatchNoRetry", "1", 60
+              "batch-deadline", "observeBatchDeadline", "1", 60
+              "batch-fresh-eof", "observeBatchFreshEof", "1", 60 ]
+          Mutations =
+            [ "cold-start-lease", "true,   // mutant:cold-start-lease", "coldStartSafe"
+              "bind-after-init", "true,   // mutant:bind-after-init", "endpointExclusive"
+              "sibling-idle-close",
+              ".with(\"connB\", b)   // mutant:sibling-idle-close",
+              "siblingClosure"
+              "late-chunk-discard",
+              "st' = st.with(\"stdinPhase\", STDIN_ROUTED),   // mutant:late-chunk-discard",
+              "multiplexSound"
+              "detach-before-executed", "true,   // mutant:detach-before-executed", "multiplexSound"
+              "cooperative-not-retire",
+              ".with(\"cooperative\", 1).with(\"retireCause\", RETIRE_WEDGED_TIMEOUT).with(\"wedged\", 1).with(\"tainted\", 1),   // mutant:cooperative-not-retire",
+              "retirementSound"
+              "tombstone-only-shutdown",
+              ".with(\"tombstone\", NONE).with(\"clearedBy\", CLEAR_SHUTDOWN),   // mutant:tombstone-only-shutdown",
+              "tombstoneSound"
+              "stop-before-release", "true,   // mutant:stop-before-release", "endpointExclusive"
+              "respawn-only-retirement", "true,   // mutant:respawn-only-retirement", "retirementSound"
+              "idempotent-socket",
+              "st' = st.with(\"lateStopped\", 1).with(\"stopCalls\", 2).with(\"socket\", NONE) }   // mutant:idempotent-socket",
+              "endpointExclusive"
+              "generation-loss-before-acquire",
+              "st' = st.with(\"named\", NAMED_LIVE2) }   // mutant:generation-loss-before-acquire",
+              "tombstoneSound"
+              "ttl-stale-delete",
+              "st' = st.with(\"sweep\", SWEEP_CURRENT).with(\"tombstone\", NONE).with(\"ttlDeletedGen\", GEN1),   // mutant:ttl-stale-delete",
+              "tombstoneSound"
+              "ttl-current-generation-only",
+              "st.tombstone != NONE,   // mutant:ttl-current-generation-only",
+              "tombstoneSound"
+              "oneshot-isolation",
+              ".with(\"oneshotOwner\", 0).with(\"oneshotShared\", 1),   // mutant:oneshot-isolation",
+              "oneshotIsolation"
+              "batch-reuse-without-probe",
+              "true,   // mutant:batch-reuse-without-probe",
+              "batchRetrySound"
+              "batch-retry-cause",
+              "st.batch == BATCH_NO_RESPONSE,   // mutant:batch-retry-cause",
+              "batchRetrySound" ] }
+
+    let specs = [ reactorSpec; endpointSpec ]
 
     let private javaVersionPattern = Regex("version \"(\\d+)", RegexOptions.Compiled)
 
@@ -55,44 +167,6 @@ module Formal =
 
     let private tlcDepthPattern =
         Regex("depth of the complete state graph search is ([\\d,]+)", RegexOptions.Compiled)
-
-    // Each observation is a reachability witness: `quint run` fails when the definition is never
-    // reached, so a satisfiable-but-unreached state cannot silently pass.
-    let observations =
-        // (fixture, observation, seed, max-steps): the simulator's search is seed *and* bound
-        // sensitive, so every witness pins both instead of sharing one global step cap.
-        [ "epoch-overlap", "observeSameEpochOverlap", "5", 30
-          "file-prelude", "observeFilePrelude", "7", 30
-          "named-handlers", "observeNamedHandlers", "1", 40
-          "abort-drain", "observeAbortDrain", "17", 30
-          "nested-reject", "observeNestedReject", "19", 30
-          "publishing", "observePublishing", "23", 30
-          "timeout-queue", "observeQueueTimeout", "1", 30
-          "fifo-queue", "observeFifoQueue", "31", 30
-          "toctou-balance", "observeToctouBalance", "37", 30
-          "retention", "observeRetention", "41", 30
-          "ensure-warm", "observeEnsureWarm", "43", 30 ]
-
-    // One deliberately broken rule per safety property. The spec marks the replaced line with
-    // `// mutant:<id>`; a missing or duplicated anchor fails closed.
-    let mutations =
-        [ "file-prelude-exclusive", "true,   // mutant:file-prelude-exclusive", "filePreludeExclusive"
-          "epoch-consistency",
-          "st.filePrelude == 0 and st.activeRuns < 2   // mutant:epoch-consistency",
-          "epochAccounting"
-          "hook-exclusive", "true,   // mutant:hook-exclusive", "hookMutualExclusion"
-          "named-handlers", "true,   // mutant:named-handlers", "namedOwnership"
-          "claim-accounting",
-          ".with(\"claimers\", st.claimers),   // mutant:claim-accounting",
-          "poolAccounting"
-          "ensure-tag",
-          "true,   // mutant:ensure-tag",
-          "ensureTagSound"
-          "retention", "true,   // mutant:retention", "retentionProtectsClaimers"
-          "stale-wakeup", ".with(\"queue\", st.queue),   // mutant:stale-wakeup", "queueAccounting"
-          "toctou-claim",
-          ".with(\"activeRuns\", st.activeRuns + 1)   // mutant:toctou-claim",
-          "epochAccounting" ]
 
     type private Tool = { Executable: string; Prefix: string list }
 
@@ -171,28 +245,28 @@ module Formal =
         | _ ->
             failwithf "could not determine the java major version from '%s'" (firstLine javaText)
 
-    let private typecheck (workDirectory: string) (quint: Tool) (specPath: string) =
-        let result = runTool workDirectory quint [ "typecheck"; specPath ] (TimeSpan.FromSeconds 180.0)
+    let private typecheck (workDirectory: string) (quint: Tool) (spec: Spec) =
+        let result = runTool workDirectory quint [ "typecheck"; spec.Path ] (TimeSpan.FromSeconds 180.0)
 
         if result.ExitCode <> 0 then
             failwithf "quint typecheck failed: %s" (firstLine (Proc.combined result))
 
-        "specs/quint/reactor.qnt typechecks"
+        spec.Source + " typechecks"
 
-    let private verifyModel (workDirectory: string) (quint: Tool) (specPath: string) =
+    let private verifyModel (workDirectory: string) (quint: Tool) (spec: Spec) =
         // TLC is exhaustive: no --max-steps here, or the reported depth and the explored graph
         // could disagree (the summary below reports the depth TLC actually reached).
         let result =
             runTool
                 workDirectory
                 quint
-                [ "verify"; "--backend=tlc"; "--invariant=safety"; specPath ]
+                [ "verify"; "--backend=tlc"; "--invariant=safety"; spec.Path ]
                 (TimeSpan.FromSeconds TlcTimeoutSeconds)
 
         let text = Proc.combined result
 
         if result.ExitCode <> 0 then
-            failwithf "TLC reported a violation: %s" (firstLine text)
+            failwithf "TLC reported a violation in %s: %s" spec.Source (firstLine text)
 
         if not (text.Contains "No violation found") then
             failwithf "TLC did not report a completed invariant check: %s" (firstLine text)
@@ -201,7 +275,12 @@ module Formal =
         // completed state graph, not an intermediate progress report.
         tlcStateSummary text, tailOf text 3
 
-    let private generateTraces (workDirectory: string) (quint: Tool) (specPath: string) (traceDirectory: string) : string * string list =
+    let private generateTraces
+        (workDirectory: string)
+        (quint: Tool)
+        (spec: Spec)
+        (traceDirectory: string)
+        : string * string list =
         let lines = ResizeArray<string>()
 
         // quint records the spec path it was given in `#meta.source`; the checked-in fixtures
@@ -209,10 +288,10 @@ module Formal =
         let normalizeSource (path: string) =
             let text = File.ReadAllText(path, Encoding.UTF8)
             let root = (JsonNode.Parse text).AsObject()
-            root.["#meta"].AsObject().["source"] <- JsonValue.Create(RelativeSpecPath)
+            root.["#meta"].AsObject().["source"] <- JsonValue.Create(spec.Source)
             File.WriteAllText(path, root.ToJsonString(), UTF8Encoding(false))
 
-        for name, observation, seed, maxSteps in observations do
+        for name, observation, seed, maxSteps in spec.Observations do
             let target = Path.Combine(traceDirectory, name + ".itf.json")
 
             let result =
@@ -225,7 +304,7 @@ module Formal =
                       sprintf "--seed=%s" seed
                       sprintf "--max-samples=%d" MaxSamples
                       sprintf "--max-steps=%d" maxSteps
-                      specPath ]
+                      spec.Path ]
                     (TimeSpan.FromSeconds RunTimeoutSeconds)
 
             if result.ExitCode <> 0 then
@@ -237,7 +316,7 @@ module Formal =
             normalizeSource target
             lines.Add(sprintf "%s -> %s" observation (Path.GetFileName target))
 
-        sprintf "%d reachability witnesses" observations.Length, List.ofSeq lines
+        sprintf "%d reachability witnesses" spec.Observations.Length, List.ofSeq lines
 
     /// Replace the single line containing `// mutant:<id>` with `replacement`, preserving indentation.
     let applyMutation (spec: string) (id: string) (replacement: string) : string =
@@ -257,12 +336,17 @@ module Formal =
         lines.[index] <- indentation + replacement
         String.Join("\n", lines)
 
-    let private runMutations (workDirectory: string) (quint: Tool) (specPath: string) (mutantDirectory: string) : string * string list =
-        let spec = File.ReadAllText(specPath, Encoding.UTF8)
+    let private runMutations
+        (workDirectory: string)
+        (quint: Tool)
+        (spec: Spec)
+        (mutantDirectory: string)
+        : string * string list =
+        let source = File.ReadAllText(spec.Path, Encoding.UTF8)
         let lines = ResizeArray<string>()
 
-        for id, replacement, invariant in mutations do
-            let mutated = applyMutation spec id replacement
+        for id, replacement, invariant in spec.Mutations do
+            let mutated = applyMutation source id replacement
             let path = Path.Combine(mutantDirectory, id + ".qnt")
             File.WriteAllText(path, mutated, UTF8Encoding(false))
 
@@ -288,9 +372,9 @@ module Formal =
 
             lines.Add(sprintf "%s -> %s violated" id invariant)
 
-        sprintf "%d counterexample witnesses" mutations.Length, List.ofSeq lines
+        sprintf "%d counterexample witnesses" spec.Mutations.Length, List.ofSeq lines
 
-    let private replayConformance (repoRoot: string) (traceDirectory: string) : string * string list =
+    let private replayConformance (repoRoot: string) (traceDirectories: (string * string) list) : string * string list =
         // The repository ships net10.0 and net11.0; replay the traces on both so the conformance
         // proof is never silently narrowed to one target framework.
         let buildArgs = [ "build"; Test.Project; "-c"; "Release" ]
@@ -306,13 +390,17 @@ module Formal =
         if buildResult.ExitCode <> 0 then
             failwithf "building %s failed: %s" Test.Project (String.Join(" | ", tailOf (Proc.combined buildResult) 6))
 
+        let environment =
+            traceDirectories
+            |> List.map (fun (name, directory) -> (name, Some directory))
+
         let mutable lines = []
 
         for framework in [ "net10.0"; "net11.0" ] do
             let result =
                 Proc.runCapture
                     repoRoot
-                    [ ("FSION_FORMAL_TRACE_DIR", Some traceDirectory) ]
+                    environment
                     (Some(TimeSpan.FromSeconds ConformanceTimeoutSeconds))
                     "dotnet"
                     (Test.arguments Test.Project framework "Category=Formal")
@@ -324,7 +412,7 @@ module Formal =
 
             lines <- lines @ [ framework + ": " + (tailOf text 3 |> List.head) ]
 
-        "FormalTraceReplayTests passed against the generated traces on net10.0 and net11.0", lines
+        "Formal conformance replay passed against the generated traces on net10.0 and net11.0", lines
 
     let private formatOutcome (outcome: Outcome) =
         let secs = float outcome.Ms / 1000.0
@@ -354,18 +442,27 @@ module Formal =
     let run (repoRoot: string) : int =
         let artifacts = Path.Combine(repoRoot, "artifacts", "formal")
         let workDirectory = Path.Combine(artifacts, "work")
-        let traceDirectory = Path.Combine(artifacts, "traces")
-        let mutantDirectory = Path.Combine(artifacts, "mutants")
-        let specPath = Path.Combine(repoRoot, SpecPath)
+        let traceRoot = Path.Combine(artifacts, "traces")
+        let mutantRoot = Path.Combine(artifacts, "mutants")
         let quint = quintTool (Environment.GetEnvironmentVariable "QUINT_BIN" |> Option.ofObj)
 
-        for directory in [ workDirectory; traceDirectory; mutantDirectory ] do
+        for directory in [ workDirectory; traceRoot; mutantRoot ] do
             if Directory.Exists directory then
                 Directory.Delete(directory, true)
 
             Directory.CreateDirectory directory |> ignore
 
-        printfn "formal verification: %s" SpecPath
+        let traceDirectories =
+            specs
+            |> List.map (fun spec ->
+                let directory = Path.Combine(traceRoot, spec.Name)
+                let mutants = Path.Combine(mutantRoot, spec.Name)
+                Directory.CreateDirectory directory |> ignore
+                Directory.CreateDirectory mutants |> ignore
+                let runtimeSpec = { spec with Path = Path.Combine(repoRoot, spec.Path) }
+                spec.Name, runtimeSpec, directory, mutants)
+
+        printfn "formal verification: %s" (String.Join(", ", specs |> List.map (fun spec -> spec.Source)))
 
         let apalacheFree () =
             for stray in [ Path.Combine(repoRoot, "_apalache-out"); Path.Combine(repoRoot, "specs", "quint", "_apalache-out") ] do
@@ -374,37 +471,50 @@ module Formal =
 
             "no Apalache state in the repository", []
 
-        let outcomes =
-            let steps: (string * (unit -> string * string list)) list =
-                [ "toolchain", (fun () -> toolchain workDirectory quint, [])
-                  "typecheck", (fun () -> typecheck workDirectory quint specPath, [])
-                  "tlc", (fun () -> verifyModel workDirectory quint specPath)
-                  "observations", (fun () -> generateTraces workDirectory quint specPath traceDirectory)
-                  "mutations", (fun () -> runMutations workDirectory quint specPath mutantDirectory)
-                  "conformance", (fun () -> replayConformance repoRoot traceDirectory)
-                  "hygiene", apalacheFree ]
+        let results = ResizeArray<Outcome>()
+        let mutable toolchainFailed = false
+        let mutable observationsFailed = false
 
-            let results = ResizeArray<Outcome>()
-            let mutable failed = Set.empty<string>
+        let runNamed name work =
+            let outcome = runStep name work
+            results.Add outcome
 
-            for name, work in steps do
-                let blocked =
-                    failed.Contains "toolchain"
-                    || failed.Contains "typecheck"
-                    || (name = "conformance" && failed.Contains "observations")
+            if not outcome.Ok then
+                if name = "toolchain" then toolchainFailed <- true
+                if name.EndsWith ": observations" then observationsFailed <- true
 
-                if not blocked then
-                    let outcome = runStep name work
-                    results.Add outcome
+            outcome.Ok
 
-                    if not outcome.Ok then
-                        failed <- failed.Add name
+        let toolchainPassed = runNamed "toolchain" (fun () -> toolchain workDirectory quint, [])
 
-            List.ofSeq results
+        for _, spec, traceDirectory, mutantDirectory in traceDirectories do
+            let typecheckPassed =
+                toolchainPassed && runNamed (spec.Name + ": typecheck") (fun () -> typecheck workDirectory quint spec, [])
 
-        let failures = outcomes |> List.filter (fun outcome -> not outcome.Ok)
+            if typecheckPassed then
+                runNamed (spec.Name + ": tlc") (fun () -> verifyModel workDirectory quint spec) |> ignore
+
+                if runNamed (spec.Name + ": observations") (fun () -> generateTraces workDirectory quint spec traceDirectory) then
+                    runNamed (spec.Name + ": mutations") (fun () -> runMutations workDirectory quint spec mutantDirectory)
+                    |> ignore
+
+        let conformancePassed =
+            not toolchainFailed
+            && not observationsFailed
+            && runNamed
+                "conformance"
+                (fun () ->
+                    replayConformance
+                        repoRoot
+                        [ "FSION_FORMAL_TRACE_DIR", Path.Combine(traceRoot, reactorSpec.Name)
+                          "FSION_FORMAL_ENDPOINT_TRACE_DIR", Path.Combine(traceRoot, endpointSpec.Name) ])
+
+        conformancePassed |> ignore
+        runNamed "hygiene" apalacheFree |> ignore
+
+        let failures = results |> Seq.filter (fun outcome -> not outcome.Ok) |> Seq.toList
 
         printfn ""
-        printfn "%d steps, %d failed" outcomes.Length failures.Length
+        printfn "%d steps, %d failed" results.Count failures.Length
         printfn (if failures.IsEmpty then "FORMAL: PASS" else "FORMAL: FAIL")
         if failures.IsEmpty then 0 else 1

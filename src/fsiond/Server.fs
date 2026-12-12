@@ -143,7 +143,12 @@ type internal PullStdinStream
 
             written
 
-let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) =
+let private handleConnection
+    (options: Options)
+    (hooks: Hooks)
+    (shutdown: CancellationToken)
+    (stream: Stream)
+    =
     let connection = stream
     // One reader owns framing for the whole connection, so no blocked helper
     // can steal the next Execute frame, and EOF/disconnect is always observed.
@@ -321,13 +326,22 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
 
     let mutable running = true
 
+    // Retirement/stop cancels `shutdown`; an idle keep-alive sibling then leaves the
+    // request loop and closes cleanly instead of holding the 60s drain open or
+    // admitting a follow-up Execute on the wedged generation.
+    let tryTakeRequest () =
+        try
+            if shutdown.IsCancellationRequested then
+                None
+            else
+                requests.Take shutdown
+        with
+        | :? OperationCanceledException -> None
+        | :? InvalidOperationException -> None
+
     try
         while running do
-            let next =
-                try
-                    requests.Take ()
-                with :? InvalidOperationException ->
-                    None
+            let next = tryTakeRequest ()
 
             match next with
             | None ->
@@ -341,6 +355,8 @@ let private handleConnection (options: Options) (hooks: Hooks) (stream: Stream) 
                          ()
                  | None -> ())
 
+                running <- false
+            | Some _ when shutdown.IsCancellationRequested ->
                 running <- false
             | Some(requestVersion, request) ->
                 try
@@ -528,7 +544,7 @@ let run (options: Options) (startListener: unit -> IListener) (releaseOwnership:
                         Interlocked.Increment(&activeRequests) |> ignore
                         Task.Run(fun () ->
                             try
-                                handleConnection options hooks stream
+                                handleConnection options hooks stopToken.Token stream
                             finally
                                 Interlocked.Decrement(&activeRequests) |> ignore)
                         |> ignore

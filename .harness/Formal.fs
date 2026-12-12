@@ -397,6 +397,12 @@ module Formal =
         let mutable lines = []
 
         for framework in [ "net10.0"; "net11.0" ] do
+            // Real-code conformance spawns the shipping binaries, so the formal entry point
+            // builds the same zero-CRT client the gate publishes instead of assuming a prior
+            // gate invocation (a clean checkout must work on its own).
+            let publishDirectory = Path.Combine(repoRoot, "artifacts", "publish", "fsion", framework)
+            Client.buildClient repoRoot publishDirectory "" framework None |> ignore
+
             let result =
                 Proc.runCapture
                     repoRoot

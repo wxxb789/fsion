@@ -14,6 +14,8 @@ open Fsion.Harness.Tests.Support
 
 let private workflowPath = Path.Combine(repositoryRoot, ".github", "workflows", "ci.yml")
 let private workflowsDirectory = Path.Combine(repositoryRoot, ".github", "workflows")
+let private formalWorkflowPath = Path.Combine(workflowsDirectory, "formal.yml")
+let private releaseWorkflowPath = Path.Combine(workflowsDirectory, "release.yml")
 let private gateJobName = "build-test-package"
 let private formalJobName = "formal"
 let private shaPinRegex = Regex(@"^[^@]+@[0-9a-f]{40}$", RegexOptions.Compiled)
@@ -30,6 +32,12 @@ let private parseDocument (text: string) : YamlNode =
 
 let private workflow () : YamlNode =
     parseDocument (File.ReadAllText workflowPath)
+
+let private formalWorkflow () : YamlNode =
+    parseDocument (File.ReadAllText formalWorkflowPath)
+
+let private releaseWorkflow () : YamlNode =
+    parseDocument (File.ReadAllText releaseWorkflowPath)
 
 let private mapping (node: YamlNode) : YamlMappingNode =
     match node with
@@ -256,8 +264,27 @@ let private unpinnedViolationsInDirectory (directory: string) : string list =
 
 type CiWorkflowParityTests() =
     [<Fact>]
-    member _.WorkflowDeclaresTheGateAndFormalJobs() =
-        Assert.Equal<string list>([ gateJobName; formalJobName ], jobNames (workflow ()))
+    member _.CiWorkflowDeclaresOnlyTheFastGateJob() =
+        Assert.Equal<string list>([ gateJobName ], jobNames (workflow ()))
+
+    [<Fact>]
+    member _.FormalWorkflowIsManualAndReusableAndWiredIntoRelease() =
+        let formal = formalWorkflow ()
+        Assert.Equal<string list>([ formalJobName ], jobNames formal)
+        let triggers = formal |> mapping |> requiredChild "on" |> mapping
+        Assert.True((child "workflow_dispatch" triggers).IsSome, "formal.yml must be manually dispatchable")
+        Assert.True((child "workflow_call" triggers).IsSome, "formal.yml must be reusable from release.yml")
+
+        let release = releaseWorkflow ()
+        let formalJob = jobNode release formalJobName
+        Assert.Equal("./.github/workflows/formal.yml", formalJob |> requiredChild "uses" |> scalar)
+        let withInputs = formalJob |> requiredChild "with" |> mapping
+        Assert.Equal("${{ inputs.tag || github.ref_name }}", withInputs |> requiredChild "ref" |> scalar)
+
+        let publish = jobNode release "publish"
+        let needs = publish |> requiredChild "needs" |> sequenceOf |> List.map scalar
+        Assert.Contains(formalJobName, needs)
+        Assert.Contains("build", needs)
 
     [<Fact>]
     member _.MatrixCoversThreeOperatingSystemsAndTwoFrameworks() =
@@ -339,19 +366,16 @@ type CiWorkflowParityTests() =
     [<Fact>]
     member _.GateStepCallsTheRepositoryGateWithTheMatrixFramework() =
         let calls = harnessCalls (workflow ())
-        Assert.Equal(4, List.length calls)
+        Assert.Equal(2, List.length calls)
         let gateCalls = calls |> List.filter (fun text -> text.Contains(" -- gate ", StringComparison.Ordinal))
-        Assert.Equal(2, List.length gateCalls)
-        let gate = gateCalls |> List.find (fun text -> text.Contains("--framework ${{ matrix.tfm }}", StringComparison.Ordinal))
+        Assert.Equal(1, List.length gateCalls)
+        let gate = List.head gateCalls
         Assert.Contains("--framework ${{ matrix.tfm }}", gate)
         Assert.Contains("--filter \"Category!=Perf\"", gate)
-        let buildCalls = gateCalls |> List.filter (fun text -> text.Contains("--group build", StringComparison.Ordinal))
-        Assert.Equal(1, List.length buildCalls)
-        Assert.Contains("--group build", List.head buildCalls)
 
     [<Fact>]
     member _.FormalJobPinsQuintAndJdk25OutsideTheGateMatrix() =
-        let root = workflow ()
+        let root = formalWorkflow ()
         let formal = jobNode root formalJobName
         Assert.Equal("ubuntu-latest", formal |> requiredChild "runs-on" |> scalar)
         Assert.Equal(45, formal |> requiredChild "timeout-minutes" |> scalar |> int)
@@ -394,11 +418,6 @@ type CiWorkflowParityTests() =
             | None -> failwith "setup-zig has no inputs"
         Assert.Equal("0.17.1", zigWith |> requiredChild "version" |> scalar)
 
-        let formalBuildCalls =
-            harnessCalls root
-            |> List.filter (fun text -> text.Contains(" -- gate --group build", StringComparison.Ordinal))
-        Assert.Equal(1, List.length formalBuildCalls)
-
         let expectedQuintPin = "@informalsystems/quint@" + Fsion.Harness.Formal.QuintVersion
 
         let quintInstalls =
@@ -421,7 +440,7 @@ type CiWorkflowParityTests() =
         Assert.Empty jdk21
 
         let gateSteps =
-            match child "steps" (jobNode root gateJobName) with
+            match child "steps" (jobNode (workflow ()) gateJobName) with
             | Some node -> sequenceOf node |> List.map mapping
             | None -> failwith "the gate job has no steps"
 

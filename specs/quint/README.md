@@ -1,18 +1,32 @@
-# Quint model — reactor admission, hook isolation and pool ownership
+# Quint models — reactor admission and cross-process endpoint lifecycle
 
-Executable model of the in-process admission path that `fsiond` walks before a turn evaluates.
-It exists to find bad interleavings between hook isolation, process-state epochs, file-prelude
-publication, warm-pool retention and named-session turn ownership; it is not a model of the CLR,
-FCS, filesystem hashing, NuGet resolution or script effects.
+Executable models of the two high-risk fsiond coordination layers: the in-process admission path
+that a turn walks before it evaluates, and the cross-process endpoint/daemon lifecycle above it.
+They find bad interleavings between hook isolation, process-state epochs, file-prelude
+publication, warm-pool retention, named-session ownership, startup leases, endpoint ownership,
+Wedged/Tainted retirement, generation tombstones, multiplexed IPC and batch reconnects; they are
+not models of the CLR, FCS, filesystem hashing, NuGet resolution, OS locks, process scheduling or
+arbitrary script effects.
 
-- Model: [reactor.qnt](reactor.qnt) (module `reactor`).
-- Checked-in traces: [traces/](traces/) (`quint run --out-itf`).
+- Models: [reactor.qnt](reactor.qnt) (module `reactor`) and [endpoint.qnt](endpoint.qnt)
+  (module `endpoint`).
+- Checked-in traces: [traces/](traces/) (reactor) and [traces/endpoint/](traces/endpoint/)
+  (endpoint), both from `quint run --out-itf`.
 - Entry point: `dotnet fsi build.fsx -- formal` (`.harness/Formal.fs`).
 - Toolchain (pinned): `@informalsystems/quint@0.35.0`, Temurin/OpenJDK **25 LTS** (never 21).
   `quint verify --backend=tlc` runs exhaustive finite-state checking; `quint run` supplies the
   reachability witnesses and the mutation counterexamples.
 
-## Finite configuration
+## Formal workflow policy
+
+Quint/TLC is development-time tooling, not a per-PR cost. CI runs it from
+[`.github/workflows/formal.yml`](../../.github/workflows/formal.yml), which supports manual
+`workflow_dispatch` and reusable `workflow_call`; [`.github/workflows/release.yml`](../../.github/workflows/release.yml)
+calls it before publishing a release. The per-PR `ci.yml` gate keeps the fast deterministic
+`Category=Formal` conformance tests (real `fsion`/`fsiond`/`Fsion.Protocol` probes and ITF replay)
+but does not install Quint, Node or the JVM.
+
+## Reactor finite configuration
 
 | Element | Value | Why |
 | --- | --- | --- |
@@ -106,6 +120,41 @@ mutation passes):
 | `stale-wakeup` | a canceled waiter stays queued | `queueAccounting` |
 | `toctou-claim` | a failed cwd change still claims a run | `epochAccounting` |
 
+## Endpoint finite configuration
+
+`endpoint.qnt` models the client/daemon boundary below the reactor. Stages are sequenced
+(cold start, serve, retire/drain, tombstones, oneshot, batch) to keep TLC finite without
+enumerating unrelated sub-protocol products; every stage still admits its safety-relevant
+interleavings.
+
+| Element | Value | Why |
+| --- | --- | --- |
+| Clients | two (`C_FIRST`, `C_BATCH`) | competing cold start, `.busy` attach without the lease, batch keep-alive |
+| Generations | `GEN1`, `GEN2`, plus an isolated one-shot | retirement handoff and an independent `--no-daemon` lane |
+| Endpoint ownership | `owner`, `listening`, `hostReady`, `socket` | bind-after-init, teardown-before-release, POSIX idempotent stop |
+| Connections | trigger `A`, sibling `B` | idle/post-response closure and a healthy in-flight sibling drain |
+| Retirement | Wedged timeout, Wedged disconnect, Tainted, Shutdown, idle TTL, crash | non-collateral drain and replacement rules |
+| Named session | one, with a `.gen` tombstone | generation loss, `--reset`, current-generation-only TTL eviction |
+| IPC | one active `Execute`, detach-before-executed, late chunk | stdin routing and terminal-response accounting |
+| Batch | fresh/reused send and delivery classes | at-most-one retry on `.not_delivered` or reused `.eof_before_response` |
+
+TLC explores 1,227,258 generated / 1,154,586 distinct states at depth 47 (exhaustive
+`quint verify --backend=tlc`, well under the 5M goal budget). `val safety` conjoins
+`endpointExclusive`, `coldStartSafe`, `retirementSound`, `siblingClosure`, `tombstoneSound`,
+`multiplexSound`, `oneshotIsolation` and `batchRetrySound`.
+
+Twenty-four checked-in witnesses cover cold-start lease/`.busy`, endpoint ownership, sibling
+idle closure/drain, Wedged timeout/disconnect, Tainted drain, cooperative timeout, shutdown
+without respawn, idempotent stop, one-shot collision/isolation, named loss/reset, stale/current
+TTL sweeps, stdin detachment, late discard and batch stale-EOF/no-response/deadline/fresh-EOF.
+
+Sixteen single-line mutants each fail TLC exhaustively for the intended rule: lease-less spawn,
+bind before init, sibling keep-alive left open, late chunk routed, Executed before detach,
+cooperative timeout retiring, idle stop clearing tombstones, release before teardown, respawn
+outside retirement, successor socket unlinked, generation loss claimed as live, stale/current
+TTL deletion, one-shot sharing the daemon, batch reuse without a probe and batch retry from
+`.no_response`.
+
 ## FIFO ordering note
 
 `HardeningTests` asserts `A1|B1|A2` on the wire. The model treats admission as strict FIFO with
@@ -125,5 +174,7 @@ QUINT_BIN=/path/to/@informalsystems/quint/dist/src/cli.js dotnet fsi build.fsx -
 
 Every Quint call runs with `artifacts/formal/work` as its working directory so the TLC backend's
 `_apalache-out/` never lands in the repository; the `hygiene` step fails if it does. Trace
-`#meta.source` is normalized to `specs/quint/reactor.qnt` after generation, and a guard test
-rejects any absolute host path in the checked-in fixtures.
+`#meta.source` is normalized to `specs/quint/reactor.qnt` or `specs/quint/endpoint.qnt` after
+generation, and guard tests reject any absolute host path in the checked-in fixtures. The
+`formal` entry point builds the shipping `fsion`/`fsiond` binaries itself, so it also works from a
+clean checkout with Zig, Node and JDK 25 installed.

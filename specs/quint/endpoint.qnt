@@ -217,8 +217,10 @@ module endpoint {
     st.stage == STAGE_SERVE, st.activeExec != EXEC_NONE, st.stdinPhase == STDIN_REQUESTED,
     st' = st.with("stdinPhase", STDIN_ROUTED) }
   action lateStdinChunk = all {
-    st.stage == STAGE_SERVE, st.activeExec == EXEC_NONE,
-    st' = st.with("lateDiscarded", 1),   // mutant:late-chunk-discard
+    st.stage == STAGE_SERVE, st.activeExec == EXEC_NONE, st.stdinPhase == STDIN_EXECUTED,
+    st.lateDiscarded == 0,
+    st' = st.with("lateDiscarded", 1)
+      .with("misroutedChunks", 0),   // mutant:late-chunk-discard
   }
   action detachPull = all {
     st.stage == STAGE_SERVE, st.activeExec != EXEC_NONE,
@@ -247,7 +249,8 @@ module endpoint {
     st' = st.with("connA", if (st.activeExec == EXEC_A) CONN_RESPONDED else st.connA)
       .with("connB", if (st.activeExec == EXEC_B) CONN_RESPONDED else st.connB)
       .with("activeExec", EXEC_NONE).with("stdinPhase", STDIN_EXECUTED)
-      .with("cooperative", 1),   // mutant:cooperative-not-retire
+      .with("cooperative", 1)
+      .with("retireCause", RETIRE_NONE),   // mutant:cooperative-not-retire
   }
   action finishCooperative = all {
     st.stage == STAGE_SERVE, st.cooperative == 1, st.retireCause == RETIRE_NONE,
@@ -303,7 +306,7 @@ module endpoint {
   // ---------------------------------------------------------------- drain & replacement
   action detachDrainingSibling = all {
     st.stage == STAGE_RETIRE, st.connB == CONN_DRAINING, st.activeExec == EXEC_B,
-    st.stdinPhase != STDIN_DETACHED,
+    st.stdinPhase != STDIN_DETACHED, st.stdinPhase != STDIN_EXECUTED,
     st' = st.with("stdinPhase", STDIN_DETACHED).with("pullDetached", 1) }
   action completeSiblingDraining = all {
     st.stage == STAGE_RETIRE, st.connB == CONN_DRAINING, st.retireCause != RETIRE_NONE,
@@ -365,7 +368,7 @@ module endpoint {
     st.stage == STAGE_NAMED, st.generation == GEN2, st.tombstone == NONE,
     st.named != NAMED_LIVE2, st' = st.with("named", NAMED_LIVE2).with("tombstone", GEN2) }
   action ttlSweepStale = all {
-    st.stage == STAGE_NAMED, st.generation == GEN2, st.tombstone == GEN1,
+    st.stage == STAGE_NAMED, st.generation == GEN2, st.tombstone == GEN1, st.sweep == SWEEP_NONE,
     st' = st.with("sweep", SWEEP_STALE),   // mutant:ttl-stale-delete
   }
   action ttlSweepCurrent = all {
@@ -414,7 +417,7 @@ module endpoint {
     st.stage == STAGE_BATCH, st.batch == BATCH_SENT_FRESH or st.batch == BATCH_SENT_REUSED,
     st' = st.with("batch", BATCH_NOT_DELIVERED) }
   action batchAliveProbe = all {
-    st.stage == STAGE_BATCH, st.batch == BATCH_DELIVERED, st.aliveProbe == 0,
+    st.stage == STAGE_BATCH, st.batch == BATCH_DELIVERED or st.batch == BATCH_NO_RESPONSE, st.aliveProbe == 0,
     st' = st.with("aliveProbe", 1) }
   action batchReuseSend = all {
     st.stage == STAGE_BATCH,
@@ -581,7 +584,8 @@ module endpoint {
   val observeEndpointOwner: bool =
     st.owner == GEN1 and st.listening == GEN1 and st.hostReady == GEN1 and st.socket == GEN1
   val observeSiblingIdleClosed: bool =
-    st.retireCause != RETIRE_NONE and st.connA == CONN_DONE and st.connB == CONN_DONE
+    (isWedgedCause(st.retireCause) or st.retireCause == RETIRE_TAINTED)
+      and st.connA == CONN_DONE and st.connB == CONN_DONE and st.siblingDrained == 0
   val observeSiblingDraining: bool =
     st.retireCause != RETIRE_NONE and st.connB == CONN_DRAINING
   val observeSiblingDrained: bool =
@@ -591,11 +595,12 @@ module endpoint {
   val observeWedgeDisconnect: bool =
     st.retireCause == RETIRE_WEDGED_DISCONNECT and st.wedged == 1 and st.tainted == 1
   val observeTaintedDrain: bool =
-    st.retireCause == RETIRE_TAINTED and st.tainted == 1 and st.wedged == 0
+    st.retireCause == RETIRE_TAINTED and st.tainted == 1 and st.wedged == 0 and st.respawned == 1
   val observeCooperativeTimeout: bool =
     st.cooperative == 1 and st.retireCause == RETIRE_NONE and st.wedged == 0
   val observeShutdownNoRespawn: bool =
-    st.retireCause == RETIRE_SHUTDOWN and st.respawned == 0 and st.clearedBy == CLEAR_SHUTDOWN
+    st.retireCause == RETIRE_SHUTDOWN and st.respawned == 0
+      and st.clearedBy == CLEAR_SHUTDOWN and st.stage == STAGE_NAMED
   val observeIdempotentStop: bool =
     st.lateStopped == 1 and st.socket == GEN2 and st.listening == GEN2 and st.stopCalls == 2
   val observeOneshotCollision: bool =

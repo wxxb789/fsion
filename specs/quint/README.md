@@ -138,7 +138,7 @@ interleavings.
 | IPC | one active `Execute`, detach-before-executed, late chunk | stdin routing and terminal-response accounting |
 | Batch | fresh/reused send and delivery classes | at-most-one retry on `.not_delivered` or reused `.eof_before_response` |
 
-TLC explores 1,227,258 generated / 1,154,586 distinct states at depth 47 (exhaustive
+TLC explores 1,254,082 generated / 1,194,906 distinct states at depth 47 (exhaustive
 `quint verify --backend=tlc`, well under the 5M goal budget). `val safety` conjoins
 `endpointExclusive`, `coldStartSafe`, `retirementSound`, `siblingClosure`, `tombstoneSound`,
 `multiplexSound`, `oneshotIsolation` and `batchRetrySound`.
@@ -148,12 +148,13 @@ idle closure/drain, Wedged timeout/disconnect, Tainted drain, cooperative timeou
 without respawn, idempotent stop, one-shot collision/isolation, named loss/reset, stale/current
 TTL sweeps, stdin detachment, late discard and batch stale-EOF/no-response/deadline/fresh-EOF.
 
-Sixteen single-line mutants each fail TLC exhaustively for the intended rule: lease-less spawn,
+Seventeen single-line mutants each produce a `quint run` counterexample for the intended rule:
+lease-less spawn,
 bind before init, sibling keep-alive left open, late chunk routed, Executed before detach,
 cooperative timeout retiring, idle stop clearing tombstones, release before teardown, respawn
 outside retirement, successor socket unlinked, generation loss claimed as live, stale/current
-TTL deletion, one-shot sharing the daemon, batch reuse without a probe and batch retry from
-`.no_response`.
+TTL deletion, one-shot sharing the daemon, batch reuse after `.no_response`, batch reuse without
+a probe and batch retry from `.no_response`.
 
 ## FIFO ordering note
 

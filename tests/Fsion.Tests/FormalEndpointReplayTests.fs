@@ -283,7 +283,14 @@ module private EndpointModel =
               && lastState (fun s -> s.Owner = GEN1 && s.Listening = GEN1 && s.HostReady = GEN1 && s.Socket = GEN1) states)
           "sibling-idle-closed", (fun states ->
               anyState (fun s -> s.RetireCause = RETIRE_NONE && (s.ConnB = CONN_IDLE || s.ConnB = CONN_RESPONDED)) states
-              && lastState (fun s -> s.RetireCause <> RETIRE_NONE && s.ConnA = CONN_DONE && s.ConnB = CONN_DONE) states)
+              && anyTransition (fun before after ->
+                  before.RetireCause = RETIRE_NONE
+                  && (isWedgedCause after.RetireCause || after.RetireCause = RETIRE_TAINTED)
+                  && (before.ConnB = CONN_IDLE || before.ConnB = CONN_RESPONDED)
+                  && after.ConnB = CONN_DONE) states
+              && lastState (fun s ->
+                  (isWedgedCause s.RetireCause || s.RetireCause = RETIRE_TAINTED)
+                  && s.ConnA = CONN_DONE && s.ConnB = CONN_DONE && s.SiblingDrained = 0) states)
           "sibling-draining", (fun states ->
               anyState (fun s -> s.RetireCause = RETIRE_NONE && s.ConnB = CONN_INFLIGHT) states
               && lastState (fun s -> s.RetireCause <> RETIRE_NONE && s.ConnB = CONN_DRAINING) states)
@@ -298,12 +305,14 @@ module private EndpointModel =
               && lastState (fun s -> s.RetireCause = RETIRE_WEDGED_DISCONNECT && s.Wedged = 1 && s.Tainted = 1) states)
           "tainted-drain", (fun states ->
               anyState (fun s -> s.ConnA = CONN_INFLIGHT || s.ConnB = CONN_INFLIGHT) states
-              && lastState (fun s -> s.RetireCause = RETIRE_TAINTED && s.Tainted = 1 && s.Wedged = 0) states)
+              && lastState (fun s -> s.RetireCause = RETIRE_TAINTED && s.Tainted = 1 && s.Wedged = 0 && s.Respawned = 1) states)
           "cooperative-timeout", (fun states ->
               anyState (fun s -> s.ActiveExec <> EXEC_NONE && s.PullDetached = 1) states
               && lastState (fun s -> s.Cooperative = 1 && s.RetireCause = RETIRE_NONE) states)
           "shutdown-no-respawn", (fun states ->
-              lastState (fun s -> s.RetireCause = RETIRE_SHUTDOWN && s.Respawned = 0 && s.ClearedBy = CLEAR_SHUTDOWN) states)
+              anyTransition (fun before after -> before.RetireCause = RETIRE_NONE && after.RetireCause = RETIRE_SHUTDOWN) states
+              && lastState (fun s ->
+                  s.RetireCause = RETIRE_SHUTDOWN && s.Respawned = 0 && s.ClearedBy = CLEAR_SHUTDOWN && s.Owner = NONE && s.Stage = 3) states)
           "idempotent-stop", (fun states ->
               anyState (fun s -> s.Socket = GEN2 && s.Listening = GEN2 && s.LateStopped = 0) states
               && lastState (fun s -> s.LateStopped = 1 && s.Socket = GEN2 && s.Listening = GEN2 && s.StopCalls = 2) states)
@@ -330,6 +339,9 @@ module private EndpointModel =
               && lastState (fun s -> s.PullDetached = 1 && s.StdinPhase = STDIN_DETACHED && s.ActiveExec <> EXEC_NONE) states)
           "late-discard", (fun states ->
               anyState (fun s -> s.ActiveExec <> EXEC_NONE) states
+              && anyTransition (fun before after ->
+                  before.ActiveExec = EXEC_NONE && before.StdinPhase = STDIN_EXECUTED
+                  && before.LateDiscarded = 0 && after.LateDiscarded = 1) states
               && lastState (fun s -> s.LateDiscarded = 1 && s.ActiveExec = EXEC_NONE && s.StdinPhase = STDIN_EXECUTED && s.MisroutedChunks = 0) states)
           "batch-stale-retry", (fun states ->
               anyState (fun s -> s.Batch = BATCH_STALE_EOF) states
@@ -393,7 +405,7 @@ module private EndpointModel =
             |> fun value -> value.ToLowerInvariant()
         Path.Combine(tombstoneDirectory endpointName, hash + ".gen")
 
-    let startBatch (context: FsionContext) (directory: string) (endpoint: string) (missingDaemon: string) =
+    let startBatch (environment: (string * string) list) (directory: string) (endpoint: string) (missingDaemon: string) =
         let startInfo = ProcessStartInfo(fsionBinary)
         startInfo.WorkingDirectory <- directory
         startInfo.UseShellExecute <- false
@@ -405,7 +417,7 @@ module private EndpointModel =
         startInfo.StandardOutputEncoding <- UTF8Encoding(false)
         startInfo.StandardErrorEncoding <- UTF8Encoding(false)
         startInfo.ArgumentList.Add "batch"
-        for key, value in context.Environment do
+        for key, value in environment do
             if isNull value then startInfo.Environment.Remove key |> ignore
             else startInfo.Environment.[key] <- value
         startInfo.Environment.["FSION_PIPE"] <- endpoint
@@ -481,7 +493,7 @@ type FormalEndpointReplayTests() =
             Assert.True(oldPid.IsSome, "the warmup daemon did not start")
             let endpoint = EndpointModel.endpointNameOf context
             let missingDaemon = Path.Combine(directory, "missing-fsiond")
-            use child = EndpointModel.startBatch context directory endpoint missingDaemon
+            use child = EndpointModel.startBatch context.Environment directory endpoint missingDaemon
             let stderrTask = child.StandardError.ReadToEndAsync()
             try
                 EndpointModel.writeItem child "first" "printfn \"FIRST\""
@@ -526,13 +538,25 @@ type FormalEndpointReplayTests() =
             let oldPid = context.DaemonPid()
             Assert.True(oldPid.IsSome)
             let endpoint = EndpointModel.endpointNameOf context
+            let startedMarker = Path.Combine(directory, "sibling-started.flag")
+            let releaseMarker = Path.Combine(directory, "sibling-release.flag")
+            let siblingScript =
+                "System.IO.File.WriteAllText(@\"" + startedMarker + "\", \"started\")\n"
+                + "let deadline = System.DateTime.UtcNow.AddSeconds 30.0\n"
+                + "while not (System.IO.File.Exists(@\"" + releaseMarker + "\")) && System.DateTime.UtcNow < deadline do\n"
+                + "    System.Threading.Thread.Sleep 25\n"
+                + "printfn \"sibling-ok\""
             use sibling = EndpointModel.connect endpoint
             use trigger = EndpointModel.connect endpoint
-            sendRequest sibling (EndpointModel.executeRequest directory "System.Threading.Thread.Sleep 3000\nprintfn \"sibling-ok\"" 30000)
-            Thread.Sleep 300
+            sendRequest sibling (EndpointModel.executeRequest directory siblingScript 30000)
+            let startedDeadline = DateTime.UtcNow.AddSeconds 20.0
+            while not (File.Exists startedMarker) && DateTime.UtcNow < startedDeadline do
+                Thread.Sleep 20
+            Assert.True(File.Exists startedMarker, "healthy sibling turn never entered evaluation")
             sendRequest trigger (EndpointModel.executeRequest directory "while true do ()" 300)
             let wedgeResult = EndpointModel.expectExecuted (EndpointModel.receiveWithTimeout trigger 30000) TimeoutExitCode ""
             Assert.True(wedgeResult.TimedOut, "the trigger run must report a timeout")
+            File.WriteAllText(releaseMarker, "go")
             let siblingResult =
                 EndpointModel.expectExecuted (EndpointModel.receiveWithTimeout sibling 30000) 0 ("sibling-ok" + Environment.NewLine)
             Assert.False(siblingResult.TimedOut)
@@ -688,8 +712,11 @@ type FormalEndpointReplayTests() =
                             | None -> ()
                         | None -> ()
                     finally first.Dispose())
-            let context = new FsionContext(directory)
-            use child = EndpointModel.startBatch context directory endpointName missingDaemon
+            let environment =
+                [ "FSION_PRELUDE", null
+                  "FSION_CONFIG_DIR", Path.Combine(directory, ".fsion-config")
+                  "FSION_CACHE_DIR", Path.Combine(directory, ".fsion-cache") ]
+            use child = EndpointModel.startBatch environment directory endpointName missingDaemon
             try
                 EndpointModel.writeItem child "first" "printfn \"FIRST\""
                 let firstLine = EndpointModel.readLine child

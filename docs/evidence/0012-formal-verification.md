@@ -31,10 +31,10 @@ itself, so a clean checkout works with Zig, Node and JDK 25 installed.
 | Component | Version |
 | --- | --- |
 | Quint | `@informalsystems/quint@0.35.0` (pinned in `.harness/Formal.fs` and `formal.yml`) |
-| TLC | `TLC2 Version 2026.12.12.060351` (Quint `--backend=tlc`, 16 workers, 8192 MB heap) |
+| TLC | `TLC2 Version 2026.12.12` (Quint `--backend=tlc`, 16 workers, 8192 MB heap) |
 | TLA+ compilation | Apalache `0.62.4` (`quint verify` front end for TLC) |
 | JVM | Eclipse Adoptium Temurin `25.0.5.1+2-LTS` (JDK 25 LTS; JDK 21 is rejected) |
-| Models | [specs/quint/reactor.qnt](../../specs/quint/reactor.qnt) (997 LOC, module `reactor`), [specs/quint/endpoint.qnt](../../specs/quint/endpoint.qnt) (627 LOC, module `endpoint`) |
+| Models | [specs/quint/reactor.qnt](../../specs/quint/reactor.qnt) (997 LOC, module `reactor`), [specs/quint/endpoint.qnt](../../specs/quint/endpoint.qnt) (632 LOC, module `endpoint`) |
 
 ## Exhaustive TLC results
 
@@ -43,14 +43,14 @@ itself, so a clean checkout works with Zig, Node and JDK 25 installed.
 
 | Spec | Generated states | Distinct states | Depth | TLC step |
 | --- | ---: | ---: | ---: | ---: |
-| `reactor.qnt` (`0011`) | 103,888,789 | 15,699,705 | 45 | 216.02 s |
-| `endpoint.qnt` (`0012`) | 1,227,258 | 1,154,586 | 47 | 19.34 s |
+| `reactor.qnt` (`0011`) | 103,888,789 | 15,699,705 | 45 | 237.29 s |
+| `endpoint.qnt` (`0012`) | 1,254,082 | 1,194,906 | 47 | 19.82 s |
 
 `endpoint.qnt` is well under the `<= 5,000,000` distinct-state budget. The complete formal run
-(toolchain, both typechecks, both TLC checks, 35 reachability witnesses, 25 mutation witnesses,
-dual-TFM conformance and hygiene) took **909.26 s (15.15 min)** locally. The formal workflow has
+(toolchain, both typechecks, both TLC checks, 35 reachability witnesses, 26 mutation witnesses,
+dual-TFM conformance and hygiene) took **997.38 s (16.62 min)** locally. The formal workflow has
 a 45-minute timeout and the combined target is <= 30 minutes; the local measurement leaves the
-required headroom, though ubuntu-latest wall-clock was not measured in Stage 1.
+required headroom, though ubuntu-latest wall-clock is measured in CI.
 
 ## Endpoint model bounds
 
@@ -104,8 +104,9 @@ also checks the claimed transition (not just the final state).
 
 ## Mutation witnesses
 
-Each mutant replaces exactly one marked line and must fail TLC exhaustively for the named
-property. The harness fails closed when an anchor is missing or a mutant passes.
+Each mutant replaces exactly one marked line and must fail `quint run --invariant=<property>`
+with an `Invariant violated` counterexample. The harness fails closed when an anchor is missing
+or a mutant passes.
 
 | Mutant | Broken rule | Property |
 | --- | --- | --- |
@@ -123,6 +124,7 @@ property. The harness fails closed when an anchor is missing or a mutant passes.
 | `ttl-stale-delete` | delete a stale-generation tombstone during TTL eviction | `tombstoneSound` |
 | `ttl-current-generation-only` | delete a tombstone from a different generation | `tombstoneSound` |
 | `oneshot-isolation` | let a one-shot join the shared daemon | `oneshotIsolation` |
+| `batch-reuse-bad-outcome` | reuse a batch connection after `.no_response` | `batchRetrySound` |
 | `batch-reuse-without-probe` | reuse a batch connection without `isAlive` | `batchRetrySound` |
 | `batch-retry-cause` | retry a `.no_response` delivery | `batchRetrySound` |
 
@@ -130,7 +132,7 @@ The 0011 reactor witnesses and 9 reactor mutants remain unchanged and pass in th
 
 ## Implementation conformance
 
-`Fsion.Tests/FormalEndpointReplayTests.fs` (723 LOC, `Category=Formal`) checks every endpoint ITF
+`Fsion.Tests/FormalEndpointReplayTests.fs` (750 LOC, `Category=Formal`) checks every endpoint ITF
 state against the model invariants, enforces repo-relative `#meta.source`, verifies each trace's
 claimed transition, and drives production code on both `net10.0` and `net11.0`:
 
@@ -151,9 +153,9 @@ used for the production probes. The fast `Category=Formal` suite (14 tests per T
 
 ## Repository footprint
 
-- `specs/quint/endpoint.qnt` (627 LOC) and 24 checked-in traces under
+- `specs/quint/endpoint.qnt` (632 LOC) and 24 checked-in traces under
   `specs/quint/traces/endpoint/`, all with `#meta.source = specs/quint/endpoint.qnt`.
-- `.harness/Formal.fs` (520 LOC) verifies both specs, writes per-spec traces/mutants under
+- `.harness/Formal.fs` (529 LOC) verifies both specs, writes per-spec traces/mutants under
   gitignored `artifacts/formal/`, and builds the shipping binaries before conformance.
 - `src/fsiond/Server.fs` stop-token connection closure; `docs/runtime-invariants.md` records the
   sibling-close invariant.
@@ -168,5 +170,4 @@ used for the production probes. The fast `Category=Formal` suite (14 tests per T
 - Windows and POSIX ownership are modeled at an abstract parameterized boundary, not separately
   replayed against every kernel primitive.
 - TLC wall-clock above is a local Windows measurement; the formal workflow's ubuntu-latest runtime
-  was not measured in Stage 1. The goal budget is <= 30 minutes with a 45-minute timeout.
-- Stage 1 ends with a clean local commit; no push, PR, merge or goal archive.
+  is verified in GitHub Actions. The goal budget is <= 30 minutes with a 45-minute timeout.

@@ -125,11 +125,11 @@ module Formal =
               ".with(\"connB\", b)   // mutant:sibling-idle-close",
               "siblingClosure"
               "late-chunk-discard",
-              "st' = st.with(\"stdinPhase\", STDIN_ROUTED),   // mutant:late-chunk-discard",
+              ".with(\"misroutedChunks\", 1),   // mutant:late-chunk-discard",
               "multiplexSound"
               "detach-before-executed", "true,   // mutant:detach-before-executed", "multiplexSound"
               "cooperative-not-retire",
-              ".with(\"cooperative\", 1).with(\"retireCause\", RETIRE_WEDGED_TIMEOUT).with(\"wedged\", 1).with(\"tainted\", 1),   // mutant:cooperative-not-retire",
+              ".with(\"retireCause\", RETIRE_WEDGED_TIMEOUT).with(\"wedged\", 1).with(\"tainted\", 1),   // mutant:cooperative-not-retire",
               "retirementSound"
               "tombstone-only-shutdown",
               ".with(\"tombstone\", NONE).with(\"clearedBy\", CLEAR_SHUTDOWN),   // mutant:tombstone-only-shutdown",
@@ -151,6 +151,9 @@ module Formal =
               "oneshot-isolation",
               ".with(\"oneshotOwner\", 0).with(\"oneshotShared\", 1),   // mutant:oneshot-isolation",
               "oneshotIsolation"
+              "batch-reuse-bad-outcome",
+              "st.batch == BATCH_DELIVERED or st.batch == BATCH_NO_RESPONSE,   // mutant:batch-reuse-bad-outcome",
+              "batchRetrySound"
               "batch-reuse-without-probe",
               "true,   // mutant:batch-reuse-without-probe",
               "batchRetrySound"

@@ -206,8 +206,11 @@ let private workflowViolations (root: YamlNode) : string list =
               yield sprintf "job '%s' enables continue-on-error" jobName
           | _ -> ()
 
-          for step in requiredChild "steps" job |> sequenceOf do
-              yield! stepProblems jobName step ]
+          match child "steps" job with
+          | Some stepsNode ->
+              for step in sequenceOf stepsNode do
+                  yield! stepProblems jobName step
+          | None -> () ]
 
 let private restatedFragments =
     [ "dotnet build"
@@ -501,7 +504,12 @@ type CiWorkflowParityTests() =
 
     [<Fact>]
     member _.EveryJobAndStepIsEnabled() =
-        Assert.Empty(workflowViolations (workflow ()))
+        let problems =
+            [ for file in workflowFilesIn workflowsDirectory do
+                  for issue in workflowViolations (parseDocument (File.ReadAllText file)) do
+                      yield sprintf "%s: %s" (Path.GetFileName file) issue ]
+
+        Assert.Empty problems
 
     [<Fact>]
     member _.AllWorkflowActionsAreShaPinned() =

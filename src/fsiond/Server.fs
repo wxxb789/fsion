@@ -541,13 +541,19 @@ let run (options: Options) (startListener: unit -> IListener) (releaseOwnership:
                 while Volatile.Read(&stopped) = 0 do
                     try
                         let stream = listener.Accept().GetAwaiter().GetResult()
-                        Interlocked.Increment(&activeRequests) |> ignore
-                        Task.Run(fun () ->
+                        if Volatile.Read(&stopped) <> 0 then
                             try
-                                handleConnection options hooks stopToken.Token stream
-                            finally
-                                Interlocked.Decrement(&activeRequests) |> ignore)
-                        |> ignore
+                                stream.Dispose()
+                            with _ ->
+                                ()
+                        else
+                            Interlocked.Increment(&activeRequests) |> ignore
+                            Task.Run(fun () ->
+                                try
+                                    handleConnection options hooks stopToken.Token stream
+                                finally
+                                    Interlocked.Decrement(&activeRequests) |> ignore)
+                            |> ignore
                     with
                     | :? OperationCanceledException -> ()
                     | :? ObjectDisposedException -> ()

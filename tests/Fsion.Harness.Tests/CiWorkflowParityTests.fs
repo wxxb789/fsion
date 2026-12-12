@@ -79,6 +79,29 @@ let private matrixValues (root: YamlNode) (jobName: string) (axis: string) : str
 
     matrix |> requiredChild axis |> sequenceOf |> List.map scalar
 
+let private effectiveMatrixLegs (root: YamlNode) (jobName: string) : (string * string) list =
+    let matrix =
+        jobNode root jobName
+        |> requiredChild "strategy"
+        |> mapping
+        |> requiredChild "matrix"
+        |> mapping
+
+    let axisValues (name: string) : string list = matrix |> requiredChild name |> sequenceOf |> List.map scalar
+
+    let excludes =
+        match child "exclude" matrix with
+        | Some node ->
+            [ for entry in sequenceOf node do
+                  let entryMap = mapping entry
+                  yield (entryMap |> requiredChild "os" |> scalar), (entryMap |> requiredChild "tfm" |> scalar) ]
+        | None -> []
+
+    [ for os in axisValues "os" do
+          for tfm in axisValues "tfm" do
+              if not (List.contains (os, tfm) excludes) then
+                  yield os, tfm ]
+
 let private allSteps (root: YamlNode) : (string * YamlNode) list =
     [ for pair in (jobsOf root).Children do
           let jobName = scalar pair.Key
@@ -204,6 +227,26 @@ let private workflowFilesIn (directory: string) : string list =
     |> List.distinct
     |> List.sort
 
+let private timeoutProblems (root: YamlNode) : string list =
+    [ for pair in (jobsOf root).Children do
+          let jobName = scalar pair.Key
+          let job = mapping pair.Value
+
+          match child "uses" job with
+          | Some _ -> ()
+          | None ->
+              match child "timeout-minutes" job with
+              | Some node ->
+                  match Int32.TryParse(scalar node) with
+                  | true, minutes when minutes > 0 -> ()
+                  | _ -> yield sprintf "job '%s' has invalid timeout-minutes '%s'" jobName (scalar node)
+              | None -> yield sprintf "job '%s' has no timeout-minutes" jobName ]
+
+let private timeoutProblemsIn (file: string) : string list =
+    let name = Path.GetFileName file
+    timeoutProblems (parseDocument (File.ReadAllText file))
+    |> List.map (fun problem -> name + ": " + problem)
+
 let private unpinnedViolationsInDirectory (directory: string) : string list =
     [ for file in workflowFilesIn directory do
           let root = parseDocument (File.ReadAllText file)
@@ -225,6 +268,72 @@ type CiWorkflowParityTests() =
         )
 
         Assert.Equal<string list>([ "net10.0"; "net11.0" ], matrixValues root gateJobName "tfm")
+
+    [<Fact>]
+    member _.MatrixRunsFiveLegsAfterExcludingMacNet11() =
+        let legs =
+            effectiveMatrixLegs (workflow ()) gateJobName
+            |> List.map (fun (os, tfm) -> os + " / " + tfm)
+            |> List.sort
+
+        Assert.Equal<string list>(
+            [ "macos-latest / net10.0"
+              "ubuntu-latest / net10.0"
+              "ubuntu-latest / net11.0"
+              "windows-latest / net10.0"
+              "windows-latest / net11.0" ],
+            legs
+        )
+
+    [<Fact>]
+    member _.WorkflowGrantsOnlyContentsRead() =
+        let workflowFiles = workflowFilesIn workflowsDirectory
+        Assert.NotEmpty workflowFiles
+
+        let problems =
+            [ for file in workflowFiles do
+                  let name = Path.GetFileName file
+                  let permissions = parseDocument (File.ReadAllText file) |> mapping |> child "permissions"
+
+                  match permissions with
+                  | None -> yield sprintf "%s: no top-level permissions" name
+                  | Some node ->
+                      let entries = mapping node
+                      let keys = entries.Children |> Seq.map (fun pair -> scalar pair.Key) |> List.ofSeq
+
+                      let contents =
+                          match child "contents" entries with
+                          | Some value -> scalar value
+                          | None -> ""
+
+                      if keys <> [ "contents" ] || contents <> "read" then
+                          yield sprintf "%s: top-level permissions are not exactly contents: read" name ]
+
+        Assert.Empty problems
+
+    [<Fact>]
+    member _.ConcurrencyCancelsOnlyPullRequests() =
+        let concurrency =
+            workflow ()
+            |> mapping
+            |> requiredChild "concurrency"
+            |> mapping
+
+        Assert.Equal(
+            "ci-${{ github.event.pull_request.number || github.ref }}",
+            concurrency |> requiredChild "group" |> scalar
+        )
+
+        Assert.Equal(
+            "${{ github.event_name == 'pull_request' }}",
+            concurrency |> requiredChild "cancel-in-progress" |> scalar
+        )
+
+    [<Fact>]
+    member _.EveryJobOutsideReusableCallsDeclaresTimeout() =
+        let workflowFiles = workflowFilesIn workflowsDirectory
+        Assert.NotEmpty workflowFiles
+        Assert.Empty(workflowFiles |> List.collect timeoutProblemsIn)
 
     [<Fact>]
     member _.GateStepCallsTheRepositoryGateWithTheMatrixFramework() =
@@ -395,3 +504,40 @@ type GateMutationTests() =
         let text = mutationWorkflow "" "      - run: dotnet build fsion.slnx -c Release"
         let problems = restatedChecks (parseDocument text)
         Assert.True(problems |> List.exists (fun problem -> problem.Contains "dotnet build"), String.Join("; ", problems))
+
+let private timeoutWorkflow (jobs: string list) : string =
+    String.concat "\n" ([ "name: timeout-mutations"; "on:"; "  pull_request:"; "jobs:" ] @ jobs)
+
+type TimeoutMutationTests() =
+    [<Fact>]
+    member _.MissingAndNonPositiveTimeoutsAreRejected() =
+        let text =
+            timeoutWorkflow
+                [ "  missing:"
+                  "    runs-on: ubuntu-latest"
+                  "    steps:"
+                  "      - run: echo missing"
+                  "  zero:"
+                  "    runs-on: ubuntu-latest"
+                  "    timeout-minutes: 0"
+                  "    steps:"
+                  "      - run: echo zero" ]
+
+        let problems = timeoutProblems (parseDocument text)
+        Assert.Equal(2, List.length problems)
+        Assert.Contains("job 'missing' has no timeout-minutes", problems)
+        Assert.Contains("job 'zero' has invalid timeout-minutes '0'", problems)
+
+    [<Fact>]
+    member _.ReusableWorkflowCallNeedsNoTimeout() =
+        let text =
+            timeoutWorkflow
+                [ "  build:"
+                  "    runs-on: ubuntu-latest"
+                  "    timeout-minutes: 10"
+                  "    steps:"
+                  "      - run: echo build"
+                  "  release:"
+                  "    uses: ./.github/workflows/release.yml" ]
+
+        Assert.Empty(timeoutProblems (parseDocument text))

@@ -37,7 +37,7 @@ the shipping binaries itself, so a clean checkout works with Zig, Node and JDK 2
 
 ## Exhaustive TLC results
 
-All numbers below are a local Windows measurement (2026-12-13), exhaustive
+The table below is a local Windows measurement (2026-12-13), exhaustive
 `quint verify --backend=tlc` with no `--max-steps`:
 
 | Spec | Generated states | Distinct states | Depth | TLC step |
@@ -49,8 +49,10 @@ All numbers below are a local Windows measurement (2026-12-13), exhaustive
 (toolchain, both typechecks, both TLC checks, 40 reachability witnesses, 28 mutation witnesses,
 dual-TFM conformance and hygiene) took **1004.43 s (16.74 min)** locally. The formal workflow has a
 45-minute timeout and the combined target is <= 30 minutes; the local measurement leaves the
-required headroom. `ubuntu-latest` wall-clock is not measured in Stage 1 and will be captured by
-`formal.yml` after the PR is opened; no GitHub Actions run link is claimed.
+required headroom. The `ubuntu-latest` `formal` workflow was then measured at
+[run 49006008511](https://github.com/wxxb789/fsion/actions/runs/49006008511): **23m36s** from run
+creation (23m33s job; reactor TLC 677.94s, endpoint TLC 42.85s), all 11 steps PASS with 0
+violations.
 
 ## Endpoint model bounds
 
@@ -197,6 +199,7 @@ endpoint) passes on both target frameworks.
   primitive; it proves protocol-level safety, not per-OS lock semantics.
 - The batch phase resets unrelated endpoint history after one-shot completion to keep the finite
   graph bounded; batch safety is proven in that canonical phase.
-- TLC wall-clock above is a local Windows measurement. `ubuntu-latest` runtime is not measured in
-  Stage 1; the formal workflow's 45-minute timeout and the <= 30-minute target remain the CI gate.
-- Stage 1 ends with a clean local commit; no push, PR, merge or goal archive.
+- The table above is a local Windows measurement. The `ubuntu-latest` `formal` run linked above took
+  23m36s end to end, inside the 45-minute timeout and the <= 30-minute combined target.
+- Stage 1 ended with a clean local commit; Stage 4 archives the goal and opens the PR under owner
+  authorization.

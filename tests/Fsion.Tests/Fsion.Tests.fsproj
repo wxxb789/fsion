@@ -24,6 +24,7 @@
     <Compile Include="PreludeNugetTests.fs" />
     <Compile Include="NugetCacheTests.fs" />
     <Compile Include="FormalTraceReplayTests.fs" />
+    <Compile Include="FormalEndpointReplayTests.fs" />
     <Compile Include="LatencyTests.fs" />
   </ItemGroup>
   <ItemGroup>

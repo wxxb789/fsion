@@ -522,42 +522,37 @@ module private FormalModel =
                 ()
             if not (task.IsFaulted && (task.Exception.InnerException :? OperationCanceledException)) then
                 failwithf "%s: the waiter must be canceled by the wedge" context
-        let startWaiter (turn: int) (mode: WaiterMode) =
+        let startWaiter (context: string) (turn: int) (mode: WaiterMode) =
+            let enqueued = new ManualResetEventSlim(false)
             let cts = new CancellationTokenSource()
             let task =
                 Task.Factory.StartNew(
                     (fun () ->
-                        gate.Enter(
+                        gate.EnterQueued(
                             directory,
                             environmentFor (epochOf turn),
-                            (match mode with
-                             | WaiterTimeout -> true
-                             | _ -> false),
+                            (mode = WaiterTimeout),
                             (if mode = WaiterTimeout then 750 else 0),
-                            cts.Token
+                            cts.Token,
+                            (fun () -> enqueued.Set())
                         )),
                     CancellationToken.None,
                     TaskCreationOptions.LongRunning,
                     TaskScheduler.Default
                 )
             queued.[turn] <- (task, cts, mode)
-            // A waiter must be visible in the real gate queue before the trace moves on.
-            let deadline = Environment.TickCount64 + 10000L
-            while gate.CanEnterFilePreludeNow() && Environment.TickCount64 < deadline do
-                Thread.Sleep 2
-            require (sprintf "%d" turn) (not (gate.CanEnterFilePreludeNow()))
+            require (sprintf "%s: turn %d must join the FIFO queue" context turn) (enqueued.Wait 10000)
         let startFileWaiter () =
+            let enqueued = new ManualResetEventSlim(false)
             let task =
                 Task.Factory.StartNew(
-                    (fun () -> gate.EnterFilePreludeBlocking()),
+                    (fun () -> gate.EnterFilePreludeBlockingQueued(fun () -> enqueued.Set())),
                     CancellationToken.None,
                     TaskCreationOptions.LongRunning,
                     TaskScheduler.Default
                 )
             fileTask <- Some task
-            let deadline = Environment.TickCount64 + 10000L
-            while gate.CanEnterFilePreludeNow() && Environment.TickCount64 < deadline do
-                Thread.Sleep 2
+            require "the file-prelude waiter must join the FIFO queue" (enqueued.Wait 10000)
         let nextOutcome (trace: ModelState list) (index: int) (turn: int) : WaiterMode =
             trace
             |> List.skip (index + 1)
@@ -612,7 +607,7 @@ module private FormalModel =
                     let newStatus = current.Status.[turn]
                     if oldStatus <> newStatus then
                         if newStatus = EpochWait then
-                            startWaiter turn (nextOutcome trace index turn)
+                            startWaiter context turn (nextOutcome trace index turn)
                         elif newStatus = Admitted && oldStatus = HookWait then
                             require
                                 (sprintf "%s: direct gate entry must succeed" context)
@@ -751,9 +746,7 @@ module private FormalModel =
         else
             Assert.True(entry.Gate.Wait 0, context + ": an idle named session admits its turn")
             entry.Gate.Release() |> ignore
-    /// Replays the SavedHandlers handoff of a named session turn boundary against the real
-    /// GlobalHooks registry: saved delegates are re-attached for the next turn, detached and
-    /// saved again at turn end, and a second re-attachment never duplicates a delegate.
+    /// Replays NamedSessionEntry SavedHandlers re-attachment through the real GlobalHooks registry.
     let probeSavedHandlers () =
         let entry = NamedSessionEntry()
         let site = "ProcessExit"
@@ -774,7 +767,6 @@ module private FormalModel =
                 entry.SavedHandlers <- None
             | None -> failwith "the named session lost its saved handlers"
             failIfAttached 1 "saved handlers must be re-attached at turn start"
-            // Turn end: detach the owned delegate and save it on the entry again.
             remove saved
             entry.SavedHandlers <- Some saved
             failIfAttached 0 "saved handlers must be detached at turn end"
@@ -823,7 +815,6 @@ type FormalTraceReplayTests() =
                     if probedNamed.Add(sprintf "%A" (state.NamedGate, state.NamedClaim)) then
                         FormalModel.probeNamedGate state context
             FormalModel.replayGate name trace
-        // The named-handlers witness is the turn boundary that owns SavedHandlers.
         Assert.True(seenNames.Contains "named-handlers", "missing expected ITF trace named-handlers.itf.json")
         FormalModel.probeSavedHandlers ()
         Assert.True(states >= 100, sprintf "the trace corpus only holds %d states" states)
@@ -863,13 +854,11 @@ type FormalTraceReplayTests() =
         let preludePath = Path.Combine(Path.GetTempPath(), "fsion-formal-prelude-" + Guid.NewGuid().ToString("N") + ".fsx")
         let secondPath = Path.Combine(Path.GetTempPath(), "fsion-formal-prelude-" + Guid.NewGuid().ToString("N") + ".fsx")
         try
-            // EnsureWarm drives the replenisher through creationGate, file-prelude fallback and
-            // the Publishing handoff before the slot becomes warm.
+            // EnsureWarm drives creationGate, the file-prelude fallback and the Publishing handoff.
             pool.EnsureWarm Spec.Builtin
             Assert.True(pool.IsWarm, "EnsureWarm must leave the builtin pool warm")
             Assert.True(pool.PoolCount() >= 1, "the warm session must be visible in the pool")
-            // Claim takes the warm session (claimers > 0) and Release hands it to the cleaner;
-            // the replenisher refills through the Publishing path.
+            // Claim takes the warm session and Release hands it to the cleaner; the replenisher refills.
             let claimed = pool.Claim(Spec.Builtin, CancellationToken.None)
             match claimed.Prelude with
             | Tag.Builtin -> ()
@@ -877,8 +866,7 @@ type FormalTraceReplayTests() =
             cleaner.Release claimed
             pool.SignalReplenish()
             waitUntil "the replenisher must republish a warm session after a claim" (fun () -> pool.IsWarm)
-            // A file prelude activation while the prelude is held cannot warm; after the file
-            // changes on disk EnsureWarm must report the tag supersession and succeed on retry.
+            // A held file prelude cannot warm; a disk change must fail fast, then warm on retry.
             File.WriteAllText(preludePath, "let formalPrelude = 1\n")
             Assert.True(processState.TryEnterFilePrelude(), "the test must hold the file prelude for the supersession race")
             let filePrelude = Spec.File preludePath
@@ -896,14 +884,14 @@ type FormalTraceReplayTests() =
             processState.ExitFilePrelude()
             pool.EnsureWarm filePrelude
             Assert.True(pool.IsWarm, "the retried EnsureWarm must warm the new file prelude tag")
-            // ActivateSpec three times with no claims: trimExcessPools keeps at most two pools,
-            // and the newest spec still warms after eviction.
+            // Three activations with no claims must trim to two retained slots.
             File.WriteAllText(secondPath, "let formalPrelude = 3\n")
             pool.ActivateSpec Spec.Builtin |> ignore
             pool.ActivateSpec filePrelude |> ignore
             pool.ActivateSpec(Spec.File secondPath) |> ignore
-            Assert.True(pool.PoolCount() <= 2, "trimExcessPools must evict a zero-claimer slot beyond two pools")
+            Assert.Equal(2, pool.RetainedSlotCount)
             pool.EnsureWarm(Spec.File secondPath)
+            Assert.Equal(2, pool.RetainedSlotCount)
             Assert.True(pool.IsWarm, "the newest spec must warm after the two-slot eviction")
         finally
             processState.AbortWedged()
@@ -940,32 +928,47 @@ type FormalTraceReplayTests() =
         let environmentA = FormalModel.environmentFor 1
         let environmentB = FormalModel.environmentFor 2
         use cancellation = new CancellationTokenSource()
-        use enqueued = new ManualResetEventSlim(false)
         let enteredB = ref false
         let mutable a1Held = false
         let mutable a2Held = false
-        let waiterB =
-            Task.Run(fun () ->
-                try
-                    enqueued.Set()
-                    if gate.Enter(directory, environmentB, false, Timeout.Infinite, cancellation.Token) then
-                        enteredB.Value <- true
-                        gate.Exit()
-                with :? OperationCanceledException ->
-                    ())
+        let mutable waiterB: Task option = None
         let mutable queued = None
         let mutable a2Released = false
         try
             Assert.True(gate.Enter(directory, environmentA, true, 500, CancellationToken.None))
             a1Held <- true
-            FormalModel.require "the incompatible waiter must start" (enqueued.Wait 5000)
-            Thread.Sleep 750
-            let a2 = Task.Run(fun () -> gate.Enter(directory, environmentA, true, 5000, CancellationToken.None))
+            // Launch B only after A holds the epoch, then prove B actually joined the FIFO queue.
+            let bEnqueued = new ManualResetEventSlim(false)
+            let b =
+                Task.Run(fun () ->
+                    try
+                        if
+                            gate.EnterQueued(
+                                directory,
+                                environmentB,
+                                false,
+                                Timeout.Infinite,
+                                cancellation.Token,
+                                (fun () -> bEnqueued.Set())
+                            )
+                        then
+                            enteredB.Value <- true
+                            gate.Exit()
+                    with :? OperationCanceledException ->
+                        ())
+            waiterB <- Some b
+            FormalModel.require "the incompatible waiter must enqueue behind the blocker" (bEnqueued.Wait 5000)
+            FormalModel.require "the incompatible waiter must be queued" (gate.QueuedWaiterCount >= 1)
+            let a2Enqueued = new ManualResetEventSlim(false)
+            let a2 =
+                Task.Run(fun () ->
+                    gate.EnterQueued(directory, environmentA, true, 5000, CancellationToken.None, (fun () -> a2Enqueued.Set())))
             queued <- Some a2
-            Thread.Sleep 300
+            FormalModel.require "the same-epoch caller must enqueue" (a2Enqueued.Wait 5000)
+            FormalModel.require "the same-epoch caller must be queued" (gate.QueuedWaiterCount >= 2)
             Assert.False(a2.IsCompleted, "a same-epoch caller must queue behind an incompatible FIFO waiter")
             cancellation.Cancel()
-            FormalModel.require "the canceled queued waiter must finish" (waiterB.Wait 5000)
+            FormalModel.require "the canceled queued waiter must finish" (b.Wait 5000)
             Assert.False(enteredB.Value, "a canceled waiter must never be admitted")
             Assert.True(a2.Result, "the queued same-epoch caller must proceed after the incompatible waiter is canceled")
             a2Held <- true
@@ -991,4 +994,6 @@ type FormalTraceReplayTests() =
                 gate.Exit()
             if a1Held then
                 gate.Exit()
-            waiterB.Wait 5000 |> ignore
+            match waiterB with
+            | Some task -> task.Wait 5000 |> ignore
+            | None -> ()

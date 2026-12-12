@@ -151,7 +151,14 @@ type ProcessStateGate(endpointName: string) =
 
         conflict
 
-    member _.Enter(directory: string, environment: (string * string)[], hasTimeout: bool, remainingMs: int, disconnectToken: CancellationToken) : bool =
+    let enterCore
+        (directory: string)
+        (environment: (string * string)[])
+        (hasTimeout: bool)
+        (remainingMs: int)
+        (disconnectToken: CancellationToken)
+        (onQueued: unit -> unit)
+        : bool =
         let waiter = GateWaiter(directory, environment, false)
 
         let deadline =
@@ -168,6 +175,7 @@ type ProcessStateGate(endpointName: string) =
 
         lock sync (fun () ->
             let node = waiters.AddLast waiter
+            onQueued ()
 
             try
                 let mutable timedOut = false
@@ -215,27 +223,12 @@ type ProcessStateGate(endpointName: string) =
 
                 entered)
 
-    member _.Exit() =
-        lock sync (fun () ->
-            activeRuns <- activeRuns - 1
-            lastExit <- Environment.TickCount64
-
-            if activeRuns = 0 then
-                try
-                    Directory.SetCurrentDirectory daemonDirectory
-                    currentDirectory <- daemonDirectory
-                    Environment.SetEnvironmentVariable(ParentEndpointEnvironmentVariable, null, EnvironmentVariableTarget.Process)
-                    Environment.SetEnvironmentVariable(ParentRunIdEnvironmentVariable, null, EnvironmentVariableTarget.Process)
-                finally
-                    Monitor.PulseAll sync
-            else
-                Monitor.PulseAll sync)
-
-    member _.EnterFilePreludeBlocking() =
+    let enterFilePreludeBlockingCore (onQueued: unit -> unit) =
         let waiter = GateWaiter(daemonDirectory, [||], true)
 
         lock sync (fun () ->
             let node = waiters.AddLast waiter
+            onQueued ()
 
             try
                 while not wedged && (hasConflictingWaiterAhead node || activeRuns > 0 || activeFilePreludes > 0) do
@@ -253,6 +246,49 @@ type ProcessStateGate(endpointName: string) =
 
                 Monitor.PulseAll sync
                 reraise ())
+
+    member _.Enter(
+        directory: string,
+        environment: (string * string)[],
+        hasTimeout: bool,
+        remainingMs: int,
+        disconnectToken: CancellationToken
+    ) : bool =
+        enterCore directory environment hasTimeout remainingMs disconnectToken ignore
+
+    /// Testable variant: `onQueued` runs once the waiter is linked into the FIFO queue.
+    member _.EnterQueued(
+        directory: string,
+        environment: (string * string)[],
+        hasTimeout: bool,
+        remainingMs: int,
+        disconnectToken: CancellationToken,
+        onQueued: unit -> unit
+    ) : bool =
+        enterCore directory environment hasTimeout remainingMs disconnectToken onQueued
+
+    member _.Exit() =
+        lock sync (fun () ->
+            activeRuns <- activeRuns - 1
+            lastExit <- Environment.TickCount64
+
+            if activeRuns = 0 then
+                try
+                    Directory.SetCurrentDirectory daemonDirectory
+                    currentDirectory <- daemonDirectory
+                    Environment.SetEnvironmentVariable(ParentEndpointEnvironmentVariable, null, EnvironmentVariableTarget.Process)
+                    Environment.SetEnvironmentVariable(ParentRunIdEnvironmentVariable, null, EnvironmentVariableTarget.Process)
+                finally
+                    Monitor.PulseAll sync
+            else
+                Monitor.PulseAll sync)
+
+
+    member _.EnterFilePreludeBlocking() = enterFilePreludeBlockingCore ignore
+
+    /// Testable variant: `onQueued` runs once the waiter is linked into the FIFO queue.
+    member _.EnterFilePreludeBlockingQueued(onQueued: unit -> unit) =
+        enterFilePreludeBlockingCore onQueued
 
     member _.TryEnterFilePrelude() =
         lock sync (fun () ->
@@ -276,6 +312,9 @@ type ProcessStateGate(endpointName: string) =
 
     member _.CanEnterFilePreludeNow() =
         lock sync (fun () -> waiters.Count = 0 && activeRuns = 0 && activeFilePreludes = 0)
+
+    /// Testable queue depth (used by the ITF conformance replay to prove FIFO insertion).
+    member _.QueuedWaiterCount = lock sync (fun () -> waiters.Count)
 
     member _.EnsureBaselineWhenIdle(isFilePrelude: bool) =
         lock sync (fun () ->

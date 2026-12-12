@@ -1,6 +1,6 @@
 # Goal 0011 — Reactor admission, hook isolation and warm-pool ownership
 
-Status: Ready
+Status: Completed
 
 Prerequisite: None.
 
@@ -8,7 +8,7 @@ Prerequisite: None.
 
 Make fsion's in-process reactor admission path independently checkable, not just stress-tested. A maintainer should be able to find invalid interleavings among hook isolation, cwd/environment epochs, file-prelude publication, warm-pool retention and named-session turn ownership before relying on the next optimization.
 
-Read [Core Design](../core-design.md), [Runtime Invariants](../runtime-invariants.md), [Converged Specification](../specs/2026-11-22-fsion-core-design.md), and the repository/goal agent instructions. The long-term intent is executable correctness evidence for fsion's high-risk coordination protocols, not a formal rewrite of fsion or a proof of arbitrary F# scripts. Quint is a development-time dependency only; preserve the zero-CRT Zig client, F# daemon, private IPC, hot-path performance, existing public semantics and repository gate. Keep archived contracts and historical evidence intact. The existing implementation is evidence, not the sole authority for the intended model.
+Read [Core Design](../../core-design.md), [Runtime Invariants](../../runtime-invariants.md), [Converged Specification](../../specs/2026-11-22-fsion-core-design.md), and the repository/goal agent instructions. The long-term intent is executable correctness evidence for fsion's high-risk coordination protocols, not a formal rewrite of fsion or a proof of arbitrary F# scripts. Quint is a development-time dependency only; preserve the zero-CRT Zig client, F# daemon, private IPC, hot-path performance, existing public semantics and repository gate. Keep archived contracts and historical evidence intact. The existing implementation is evidence, not the sole authority for the intended model.
 
 ## Scope
 
@@ -46,3 +46,14 @@ Represent cwd/environment as abstract epoch identities, hook isolation as shared
 Use the repository-owned `formal` entry point and record the Quint and backend versions, model parameters, assumptions, explored bounds or completeness status, property results and any counterexamples. Distinguish simulation from exhaustive TLC checking, finite-state safety from unbounded guarantees, and model results from implementation conformance. Ensure the intended competing actions and failure paths are reachable; demonstrate non-vacuity with a deliberately broken rule. Model-to-implementation evidence must exercise real fsion code, not a shadow model. Retain useful failing traces as reproducible regressions where feasible. A model that passes while a known in-scope implementation violation remains unresolved is not completion.
 
 Stop and report immediately if user-only information is missing at the start; otherwise choose and report reversible defaults. Stop rather than weaken a contract, hide a counterexample, or make an irreversible or out-of-scope decision. If a contradiction or resource limit prevents acceptance, report the exact blocked property and evidence instead of claiming success. End with an evidence-to-criterion mapping and explicit residual gaps. Preserve existing relevant tests and run the applicable repository gate; do not claim results on untested OS/TFM combinations.
+
+## Completion
+
+Completed on 2026-12-12. Implementation frozen at commit `142d89734ff3ff5d51bfaa02e03490abb4900b31` on
+`wxxb789/fsion-0011` after two review-fix rounds and approved by the Opus 5.5 Stage 3 re-review
+round 3 (0 blocking findings). Evidence: [0011-formal-verification.md](../../evidence/0011-formal-verification.md)
+records the exhaustive TLC safety check (103,888,789 generated / 15,699,705 distinct states, search
+depth 45, no violation), the 11 reachability witnesses and 9 mutation counterexamples, and the thin
+ITF conformance replay over the real `ProcessStateGate`, `SessionPool` and `NamedSessionEntry` on
+net10.0 and net11.0. The dedicated `ubuntu-latest` `formal` CI job pins `@informalsystems/quint@0.35.0`
+and Temurin JDK 25 LTS and remains outside the 3-OS × 2-TFM `gate` matrix.

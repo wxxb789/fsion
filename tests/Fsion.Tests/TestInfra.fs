@@ -156,6 +156,19 @@ let tryDeleteDirectory (directory: string) =
     with _ ->
         ()
 
+let tryDeleteEndpointTombstones (endpointName: string) =
+    try
+        let identity = Ipc.endpointDisplay { Name = endpointName }
+        let normalized = if isWindows then identity.ToLowerInvariant() else identity
+        let hash =
+            System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes normalized)
+            |> Convert.ToHexString
+            |> fun value -> value.Substring(0, 16).ToLowerInvariant()
+        let dir = Path.Combine(Ipc.runtimeStateDirectory (), hash)
+        tryDeleteDirectory dir
+    with _ ->
+        ()
+
 let writeFile (directory: string) (name: string) (content: string) =
     let path = Path.Combine(directory, name)
     let parent = Path.GetDirectoryName path
@@ -243,7 +256,9 @@ type FsionContext(workingDirectory: string) =
                         ()
 
     interface IDisposable with
-        member this.Dispose() = this.StopOwnDaemon()
+        member this.Dispose() =
+            this.StopOwnDaemon()
+            tryDeleteEndpointTombstones endpoint
 
 let withContext (prefix: string) (body: FsionContext -> string -> unit) =
     let workingDirectory = createTempDir prefix

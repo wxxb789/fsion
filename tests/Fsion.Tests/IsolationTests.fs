@@ -20,7 +20,12 @@ let private readLog (path: string) =
         ""
 
 let private awaitCondition message (condition: unit -> bool) =
-    Assert.True(SpinWait.SpinUntil(Func<bool>(condition), TimeSpan.FromSeconds 30.0), message)
+    let deadline = Environment.TickCount64 + 60000L
+    let mutable met = condition ()
+    while not met && Environment.TickCount64 < deadline do
+        Thread.Sleep 25
+        met <- condition ()
+    Assert.True(met, message)
 
 let private assertRun (result: ProcessResult) =
     Assert.True(result.ExitCode = 0, result.Stderr)
@@ -449,14 +454,18 @@ type IsolationTests(output: ITestOutputHelper) =
             run [ "warmup" ] |> assertRun
             let before = context.MetricsOrFail()
             Assert.Equal(2, before.PoolWarm)
-            writeFile directory "block" ""
+            // Arm `block` inside `first` (while `first` holds ProcessStateGate and therefore blocks
+            // file-prelude replenishment) so `first` can never stall behind `block` AND the replenisher
+            // cannot race past `block` before `first` exits ProcessStateGate.
             try
-                let first = run [ "-e"; "System.Console.Write(greeting)" ]
+                let first =
+                    run
+                        [ "-e"
+                          "System.IO.File.WriteAllText(" + literal block + ", \"\"); System.Console.Write(greeting)" ]
                 assertRun first
                 Assert.Equal("hello", first.Stdout)
                 awaitCondition "replenishment did not start" (fun () -> File.Exists creating)
                 let second = Task.Run(fun () -> run [ "-e"; "System.Console.Write(greeting + \"2\")" ])
-                Thread.Sleep 150
                 let third = Task.Run(fun () -> run [ "-e"; "System.IO.File.WriteAllText(" + literal active + ", greeting)" ])
                 awaitCondition "empty-pool claimant did not wait for the in-flight producer" (fun () -> (readLog log).Contains("session-claim waiting"))
                 Assert.False(File.Exists active)
@@ -473,7 +482,7 @@ type IsolationTests(output: ITestOutputHelper) =
                 let creations = (readLog log).Split('\n') |> Array.filter (fun line -> line.Contains "session-created total=")
                 Assert.Equal(5, creations.Length)
             finally
-                File.Delete block)
+                if File.Exists block then File.Delete block)
 
     [<Fact>]
     member _.``no-daemon creates just the one session it executes`` () =

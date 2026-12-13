@@ -6,12 +6,13 @@ const protocol = @import("protocol.zig");
 const win = if (common.is_windows) @import("win32.zig") else struct {};
 const posix = if (!common.is_windows) @import("posix.zig") else struct {};
 const wtransport = if (common.is_windows) @import("wintransport.zig") else struct {};
+const ptransport = if (!common.is_windows) @import("posixtransport.zig") else struct {};
 
 pub const is_windows = common.is_windows;
 const Buf = common.Buf;
 pub const RawConn = if (is_windows) win.HANDLE else i32;
-pub const Conn = if (is_windows) wtransport.Connection else posix.Connection;
-pub const StdinFeed = if (is_windows) wtransport.StdinPump else posix.StdinPending;
+pub const Conn = if (is_windows) wtransport.Connection else ptransport.Connection;
+pub const StdinFeed = if (is_windows) wtransport.StdinPump else ptransport.StdinPending;
 pub const EnvSlice = if (is_windows) void else [:null]const ?[*:0]const u8;
 
 pub fn nowNs() i64 {
@@ -36,7 +37,7 @@ pub fn closeRaw(c: RawConn) void {
 
 pub fn adoptConn(raw: RawConn) ?Conn {
     if (is_windows) return wtransport.Connection.init(raw);
-    return posix.Connection.init(raw);
+    return ptransport.Connection.init(raw);
 }
 
 pub fn getEnvVal(env_block: EnvSlice, name: []const u8) ?[]u8 {

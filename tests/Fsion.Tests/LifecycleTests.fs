@@ -140,7 +140,10 @@ let ``no-daemon runs a single-shot daemon and leaves no background endpoint`` ()
 [<Fact>]
 let ``idle ttl retires an auto-started daemon`` () =
     withContext "lifecycle" (fun context _ ->
-        let warmup = context.Run([ "--idle-ttl"; "0.05"; "warmup" ], timeoutMs = 120000)
+        // 0.05 min (3s) can expire between warmup returning and the first `daemon status`
+        // check on a slow CI runner; 0.17 min (~10s) keeps the initial liveness assertion
+        // deterministic while retiring well within the 45s poll window.
+        let warmup = context.Run([ "--idle-ttl"; "0.17"; "warmup" ], timeoutMs = 120000)
         Assert.Equal(0, warmup.ExitCode)
         Assert.True((context.DaemonPid()).IsSome, "daemon was not reported as running")
 
@@ -304,64 +307,67 @@ let ``--no-daemon refuses an explicit shared --pipe endpoint without starting a 
 let ``named session tombstones stay under the isolated private runtime root and are removed on clean stop`` () =
     withContext "tombstone-runtime-dir" (fun context _ ->
         let isolatedTemp = createTempDir "tombstone-temp"
+        try
 
-        // POSIX resolution prefers XDG_RUNTIME_DIR over TMPDIR; redirect it too or the daemon
-        // writes tombstones into the runner's real runtime root.
-        let environment =
-            [ "TMPDIR", isolatedTemp
-              "TEMP", isolatedTemp
-              "TMP", isolatedTemp ]
-            @ (match Environment.GetEnvironmentVariable "XDG_RUNTIME_DIR" with
-               | null | "" -> []
-               | _ -> [ "XDG_RUNTIME_DIR", isolatedTemp ])
+            // POSIX resolution prefers XDG_RUNTIME_DIR over TMPDIR; redirect it too or the daemon
+            // writes tombstones into the runner's real runtime root.
+            let environment =
+                [ "TMPDIR", isolatedTemp
+                  "TEMP", isolatedTemp
+                  "TMP", isolatedTemp ]
+                @ (match Environment.GetEnvironmentVariable "XDG_RUNTIME_DIR" with
+                   | null | "" -> []
+                   | _ -> [ "XDG_RUNTIME_DIR", isolatedTemp ])
 
-        let generationFiles () =
-            let roots: string[] =
-                if OperatingSystem.IsWindows() then
-                    [| Ipc.runtimeStateDirectory () |]
-                else
-                    Directory.GetDirectories(isolatedTemp, "fsion-*")
-                    |> Array.map (fun owner -> Path.Combine(owner, "sessions"))
+            let generationFiles () =
+                let roots: string[] =
+                    if OperatingSystem.IsWindows() then
+                        [| Ipc.runtimeStateDirectory () |]
+                    else
+                        Directory.GetDirectories(isolatedTemp, "fsion-*")
+                        |> Array.map (fun owner -> Path.Combine(owner, "sessions"))
 
-            roots
-            |> Array.collect (fun root ->
-                if Directory.Exists root then
-                    Directory.GetFiles(root, "*.gen", SearchOption.AllDirectories)
-                else
-                    [||])
+                roots
+                |> Array.collect (fun root ->
+                    if Directory.Exists root then
+                        Directory.GetFiles(root, "*.gen", SearchOption.AllDirectories)
+                    else
+                        [||])
 
-        let before = generationFiles () |> Set.ofArray
+            let before = generationFiles () |> Set.ofArray
 
-        let run =
-            context.Run(
-                [ "--session"; "tombstone-probe"; "-e"; "printfn \"named\"" ],
-                timeoutMs = 120000,
-                extraEnv = environment
+            let run =
+                context.Run(
+                    [ "--session"; "tombstone-probe"; "-e"; "printfn \"named\"" ],
+                    timeoutMs = 120000,
+                    extraEnv = environment
+                )
+
+            Assert.Equal(0, run.ExitCode)
+            Assert.Equal("named" + Environment.NewLine, run.Stdout)
+
+            Assert.True(
+                SpinWait.SpinUntil(
+                    Func<bool>(fun () -> generationFiles () |> Array.exists (fun file -> not (before.Contains file))),
+                    TimeSpan.FromSeconds 15.0
+                ),
+                "the named session tombstone was not written under the isolated private runtime root"
             )
 
-        Assert.Equal(0, run.ExitCode)
-        Assert.Equal("named" + Environment.NewLine, run.Stdout)
+            Assert.Empty(Directory.GetDirectories(isolatedTemp, "fsion-sessions-*"))
 
-        Assert.True(
-            SpinWait.SpinUntil(
-                Func<bool>(fun () -> generationFiles () |> Array.exists (fun file -> not (before.Contains file))),
-                TimeSpan.FromSeconds 15.0
-            ),
-            "the named session tombstone was not written under the isolated private runtime root"
-        )
+            let stop = context.Run([ "daemon"; "stop" ], timeoutMs = 30000, extraEnv = environment)
+            Assert.Equal(0, stop.ExitCode)
 
-        Assert.Empty(Directory.GetDirectories(isolatedTemp, "fsion-sessions-*"))
-
-        let stop = context.Run([ "daemon"; "stop" ], timeoutMs = 30000, extraEnv = environment)
-        Assert.Equal(0, stop.ExitCode)
-
-        Assert.True(
-            SpinWait.SpinUntil(
-                Func<bool>(fun () -> generationFiles () |> Array.forall (fun file -> before.Contains file)),
-                TimeSpan.FromSeconds 15.0
-            ),
-            "the endpoint tombstones survived an explicit daemon stop"
-        ))
+            Assert.True(
+                SpinWait.SpinUntil(
+                    Func<bool>(fun () -> generationFiles () |> Array.forall (fun file -> before.Contains file)),
+                    TimeSpan.FromSeconds 15.0
+                ),
+                "the endpoint tombstones survived an explicit daemon stop"
+            )
+        finally
+            tryDeleteDirectory isolatedTemp)
 
 
 [<Fact>]

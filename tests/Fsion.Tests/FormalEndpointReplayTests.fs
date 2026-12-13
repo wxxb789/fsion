@@ -293,7 +293,7 @@ module private EndpointModel =
           if s.RetryCause <> RETRY_NONE && s.RetryCause <> RETRY_NOT_DELIVERED && s.RetryCause <> RETRY_REUSED_EOF then
               "batchRetrySound: retry cause"
           if s.RetryCause = RETRY_REUSED_EOF
-             && not (s.RetryFrom = BATCH_KILLED || s.RetryFrom = BATCH_STALE_EOF) then
+             && not (s.BatchReused = 1 && (s.RetryFrom = BATCH_KILLED || s.RetryFrom = BATCH_STALE_EOF)) then
               "batchRetrySound: stale EOF source"
           if s.RetryFrom <> BATCH_OFF && s.RetryFrom <> BATCH_KILLED && s.RetryFrom <> BATCH_STALE_EOF
              && s.RetryFrom <> BATCH_NOT_DELIVERED then "batchRetrySound: retry source" ]
@@ -324,12 +324,14 @@ module private EndpointModel =
               && lastState (fun s -> s.RetireCause <> RETIRE_NONE && s.ConnB = CONN_CLOSED
                                       && s.RespB = 0 && s.PendingClosed = 1) states)
           "sibling-idle-closed", (fun states ->
-              anyState (fun s -> s.RetireCause = RETIRE_NONE && (s.ConnB = CONN_IDLE || s.ConnB = CONN_RESPONDED)) states
+              anyState (fun s -> s.RetireCause = RETIRE_NONE
+                                 && (s.ConnA = CONN_IDLE || s.ConnA = CONN_RESPONDED
+                                     || s.ConnB = CONN_IDLE || s.ConnB = CONN_RESPONDED)) states
               && anyTransition (fun before after ->
                   before.RetireCause = RETIRE_NONE
                   && (isWedgedCause after.RetireCause || after.RetireCause = RETIRE_TAINTED)
-                  && (before.ConnB = CONN_IDLE || before.ConnB = CONN_RESPONDED)
-                  && after.ConnB = CONN_CLOSED) states
+                  && (((before.ConnB = CONN_IDLE || before.ConnB = CONN_RESPONDED) && after.ConnB = CONN_CLOSED)
+                      || ((before.ConnA = CONN_IDLE || before.ConnA = CONN_RESPONDED) && after.ConnA = CONN_CLOSED))) states
               && lastState (fun s ->
                   (isWedgedCause s.RetireCause || s.RetireCause = RETIRE_TAINTED)
                   && s.ConnA = CONN_CLOSED && s.ConnB = CONN_CLOSED && s.SiblingDrained = 0) states)

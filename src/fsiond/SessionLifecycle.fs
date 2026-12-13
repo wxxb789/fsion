@@ -305,6 +305,8 @@ type NamedSessionStore
             let p = tombstonePath sessionId
             if File.Exists p && File.ReadAllText(p).Trim() = generationId then
                 File.Delete p
+                if Directory.Exists tombstoneDirectory && Directory.EnumerateFileSystemEntries tombstoneDirectory |> Seq.isEmpty then
+                    Directory.Delete tombstoneDirectory
         with ex ->
             reportTombstoneError ("delete failed for session " + sessionId) ex
 
@@ -359,7 +361,10 @@ type NamedSessionStore
     member _.DeleteTombstone(sessionId: string) =
         try
             let p = tombstonePath sessionId
-            if File.Exists p then File.Delete p
+            if File.Exists p then
+                File.Delete p
+                if Directory.Exists tombstoneDirectory && Directory.EnumerateFileSystemEntries tombstoneDirectory |> Seq.isEmpty then
+                    Directory.Delete tombstoneDirectory
         with ex ->
             reportTombstoneError ("delete failed for session " + sessionId) ex
 

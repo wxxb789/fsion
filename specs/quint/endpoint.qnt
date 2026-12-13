@@ -171,12 +171,6 @@ module endpoint {
   action leaseWaiterTimeout = all {
     st.stage == STAGE_COLD, st.lease == C_FIRST, st.leaseExpired == 0,
     st' = st.with("leaseExpired", 1) }
-  action reprobeFirst = all {
-    st.stage == STAGE_COLD, st.lease == C_FIRST, st.probeFirst == PROBE_NOT_FOUND,
-    st.listening != NONE, st' = st.with("probeFirst", PROBE_CONNECTED) }
-  action reprobeBatch = all {
-    st.stage == STAGE_COLD, st.lease == C_BATCH, st.probeBatch == PROBE_NOT_FOUND,
-    st.listening != NONE, st' = st.with("probeBatch", PROBE_CONNECTED) }
   action spawnGen1 = all {
     st.stage == STAGE_COLD, st.generation == NONE, st.listening == NONE,
     st.probeFirst != PROBE_REJECTED, st.probeBatch != PROBE_REJECTED,
@@ -527,7 +521,7 @@ module endpoint {
     st' = st.with("batch", BATCH_KILLED).with("batchKilledInFlight", 1) }
   action batchRetryOnce = all {
     st.stage == STAGE_BATCH,
-    st.batch == BATCH_KILLED or st.batch == BATCH_STALE_EOF or st.batch == BATCH_NOT_DELIVERED,   // mutant:batch-retry-cause
+    (st.batch == BATCH_KILLED and st.batchReused == 1) or st.batch == BATCH_STALE_EOF or st.batch == BATCH_NOT_DELIVERED,   // mutant:batch-retry-cause
     st.batchRetries == 0,
     st' = st.with("batch", BATCH_RECONNECTED).with("batchRetries", 1)
       .with("retryFrom", st.batch)
@@ -540,9 +534,9 @@ module endpoint {
       .with("batchExecs", st.batchExecs + 1) }
   action batchRetryImpossible = all {
     st.stage == STAGE_BATCH,
-    st.batch == BATCH_KILLED or st.batch == BATCH_STALE_EOF
-      or st.batch == BATCH_NOT_DELIVERED,
-    st.batchRetries == 0, st.listening != GEN2,
+    (st.batch == BATCH_KILLED and (st.batchReused == 0 or st.listening != GEN2))
+      or ((st.batch == BATCH_STALE_EOF or st.batch == BATCH_NOT_DELIVERED) and st.listening != GEN2),
+    st.batchRetries == 0,
     st' = st.with("batch", BATCH_FAILED) }
   action finishBatchStage = all {
     st.stage == STAGE_BATCH, terminalBatch(st.batch),
@@ -550,7 +544,7 @@ module endpoint {
 
   action step = any {
     probeFirstNotFound, probeFirstBusy, probeBatchNotFound, probeBatchBusy, probeRejected,
-    acquireLeaseFirst, acquireLeaseBatch, leaseWaiterTimeout, reprobeFirst, reprobeBatch,
+    acquireLeaseFirst, acquireLeaseBatch, leaseWaiterTimeout,
     spawnGen1, acquireOwnerGen1, initializeHostGen1, bindListenerGen1,
     connectExistingFirst, connectExistingBatch, connectBusyBatch, releaseLease, beginServe, finishRejected,
     openA, openB, namedClaim, takeRequestA, takeRequestB, admitA, admitB, admitSiblingB,
@@ -662,7 +656,8 @@ module endpoint {
       or st.batch == BATCH_FAILED,
     st.retryCause == RETRY_NONE or st.retryCause == RETRY_NOT_DELIVERED
       or st.retryCause == RETRY_REUSED_EOF,
-    st.retryCause == RETRY_REUSED_EOF implies (st.retryFrom == BATCH_KILLED or st.retryFrom == BATCH_STALE_EOF),
+    st.retryCause == RETRY_REUSED_EOF implies
+      (st.batchReused == 1 and (st.retryFrom == BATCH_KILLED or st.retryFrom == BATCH_STALE_EOF)),
     st.retryFrom == BATCH_OFF or st.retryFrom == BATCH_KILLED
       or st.retryFrom == BATCH_STALE_EOF or st.retryFrom == BATCH_NOT_DELIVERED,
   }

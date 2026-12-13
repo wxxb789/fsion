@@ -24,162 +24,65 @@ open Fsiond.RuntimeGuards
 open Fsiond.SessionLifecycle
 open Fsiond.SessionPool
 
-type private ItfValue =
-    | Int of int64
-    | Bool of bool
-    | Text of string
-    | Values of ItfValue list
-    | Pairs of (ItfValue * ItfValue) list
-    | Record of Map<string, ItfValue>
-
 type private ModelState =
-    { HookReaders: int
-      HookWriter: int
-      ActiveRuns: int
-      ActiveEpoch: int
-      FilePrelude: int
-      Queue: int list
-      Wedged: int
-      Status: int list
-      Token: int list
-      Budget: int list
-      NamedGate: int
-      NamedSaved: int
-      Attached: int
-      NamedClaim: int
-      CreationGate: int
-      Publishing: int
-      Replenisher: int
-      CreationStale: int
-      Warm: int
-      SessionsCreated: int
-      Claimers: int
-      Slots: int
-      ClaimedSlotPresent: int
-      PoolTag: int
-      EnsureState: int
-      DemandedTag: int
-      AbortDrain: int
-      Finished: int }
+    { HookReaders: int; HookWriter: int; ActiveRuns: int; ActiveEpoch: int; FilePrelude: int
+      Queue: int list; Wedged: int; Status: int list; Token: int list; Budget: int list
+      NamedGate: int; NamedSaved: int; Attached: int; NamedClaim: int; CreationGate: int
+      Publishing: int; Replenisher: int; CreationStale: int; Warm: int; SessionsCreated: int
+      Claimers: int; Slots: int; ClaimedSlotPresent: int; PoolTag: int; EnsureState: int
+      DemandedTag: int; AbortDrain: int; Finished: int }
 
 module private FormalModel =
-    let Idle = 0
-    let HookWait = 1
-    let EpochWait = 2
-    let Admitted = 3
-    let ReleaseOk = 4
-    let ReleaseCanceled = 5
-    let ReleaseTimeout = 6
-    let ReleaseAborted = 7
-    let ReleaseInvalidCwd = 8
-    let DoneOk = 9
-    let DoneCanceled = 10
-    let DoneTimeout = 11
-    let DoneAborted = 12
-    let DoneInvalidCwd = 13
-    let DoneNested = 14
-    let ClaimWait = 15
-    let FileWaiter = 4
-    let NoToken = 0
-    let ReadToken = 1
-    let WriteToken = 2
-    let NamedTurn = 1
-    let NestedTurn = 2
-    let TurnCount = 3
-    let BudgetInf = 0
-    let BudgetFull = 1
-    let BudgetShared = 2
-    let TargetWarm = 2
-    let MaxSessions = 4
-    let TagBuiltin = 0
-    let TagFileV1 = 1
-    let TagFileV2 = 2
+    let Idle, HookWait, EpochWait, Admitted = 0, 1, 2, 3
+    let ReleaseOk, ReleaseCanceled, ReleaseTimeout, ReleaseAborted, ReleaseInvalidCwd = 4, 5, 6, 7, 8
+    let DoneOk, DoneCanceled, DoneTimeout, DoneAborted, DoneInvalidCwd, DoneNested, ClaimWait = 9, 10, 11, 12, 13, 14, 15
+    let FileWaiter, NoToken, ReadToken, WriteToken = 4, 0, 1, 2
+    let NamedTurn, NestedTurn, TurnCount = 1, 2, 3
+    let BudgetInf, BudgetFull, BudgetShared = 0, 1, 2
+    let TargetWarm, MaxSessions, TagBuiltin, TagFileV1, TagFileV2 = 2, 4, 0, 1, 2
     let EpochMarker = "FSION_FORMAL_EPOCH"
     let RelativeSource = "specs/quint/reactor.qnt"
     let epochOf (turn: int) = if turn <= 1 then 1 else 2
-    let rec parseValue (element: JsonElement) : ItfValue =
+    let private intOf (context: string) (element: JsonElement) : int =
         match element.ValueKind with
-        | JsonValueKind.True -> Bool true
-        | JsonValueKind.False -> Bool false
-        | JsonValueKind.String -> Text(element.GetString())
-        | JsonValueKind.Array -> Values [ for item in element.EnumerateArray() -> parseValue item ]
+        | JsonValueKind.Number -> element.GetInt32()
         | JsonValueKind.Object ->
             let mutable bigint = Unchecked.defaultof<JsonElement>
-            let mutable map = Unchecked.defaultof<JsonElement>
-            if element.TryGetProperty("#bigint", &bigint) then
-                Int(Int64.Parse(bigint.GetString()))
-            elif element.TryGetProperty("#map", &map) then
-                Pairs
-                    [ for pair in map.EnumerateArray() ->
-                          let items = pair.EnumerateArray() |> Seq.toArray
-                          parseValue items.[0], parseValue items.[1] ]
-            else
-                Record(Map.ofSeq [ for property in element.EnumerateObject() -> property.Name, parseValue property.Value ])
-        | kind -> failwithf "unsupported ITF value kind: %A" kind
-    let recordOf (value: ItfValue) (context: string) : Map<string, ItfValue> =
-        match value with
-        | Record entries -> entries
-        | _ -> failwithf "%s is not an ITF record" context
-    let stateOf (entries: Map<string, ItfValue>) : ModelState =
-        let number (name: string) =
-            match entries.TryFind name with
-            | Some(Int value) -> int value
-            | Some other -> failwithf "ITF field %s is not an integer: %A" name other
-            | None -> failwithf "ITF state is missing the field %s" name
-        let mapping (name: string) =
-            match entries.TryFind name with
-            | Some(Pairs pairs) ->
-                pairs
-                |> List.map (fun (key, value) ->
-                    match key, value with
-                    | Int key, Int value -> int key, int value
-                    | _ -> failwithf "ITF field %s is not an int -> int map" name)
+            if element.TryGetProperty("#bigint", &bigint) then Int32.Parse(bigint.GetString())
+            else failwithf "ITF field %s is not an integer: %s" context (element.ToString())
+        | _ -> failwithf "ITF field %s is not an integer: %s" context (element.ToString())
+    let stateOf (stElement: JsonElement) : ModelState =
+        let field (name: string) =
+            let mutable prop = Unchecked.defaultof<JsonElement>
+            if stElement.TryGetProperty(name, &prop) then prop
+            else failwithf "ITF state is missing the field %s" name
+        let num name = intOf name (field name)
+        let listing name =
+            let elem = field name
+            if elem.ValueKind <> JsonValueKind.Array then failwithf "ITF field %s is not a list" name
+            [ for item in elem.EnumerateArray() -> intOf name item ]
+        let mapping name =
+            let elem = field name
+            let mutable pairs = Unchecked.defaultof<JsonElement>
+            if elem.ValueKind <> JsonValueKind.Object || not (elem.TryGetProperty("#map", &pairs)) then
+                failwithf "ITF field %s is not a map" name
+            let sorted =
+                [ for pair in pairs.EnumerateArray() ->
+                      let items = pair.EnumerateArray() |> Seq.toArray
+                      intOf name items.[0], intOf name items.[1] ]
                 |> List.sortBy fst
-                |> fun sorted ->
-                    let expectedKeys = [ 0 .. TurnCount - 1 ]
-                    let actualKeys = sorted |> List.map fst
-                    if actualKeys <> expectedKeys then
-                        failwithf "ITF field %s has keys %A, expected %A" name actualKeys expectedKeys
-                    sorted |> List.map snd
-            | Some other -> failwithf "ITF field %s is not a map: %A" name other
-            | None -> failwithf "ITF state is missing the field %s" name
-        let listing (name: string) =
-            match entries.TryFind name with
-            | Some(Values values) ->
-                values
-                |> List.map (function
-                    | Int value -> int value
-                    | other -> failwithf "ITF list %s holds a non-integer: %A" name other)
-            | Some other -> failwithf "ITF field %s is not a list: %A" name other
-            | None -> failwithf "ITF state is missing the field %s" name
-        { HookReaders = number "hookReaders"
-          HookWriter = number "hookWriter"
-          ActiveRuns = number "activeRuns"
-          ActiveEpoch = number "activeEpoch"
-          FilePrelude = number "filePrelude"
-          Queue = listing "queue"
-          Wedged = number "wedged"
-          Status = mapping "status"
-          Token = mapping "token"
-          Budget = mapping "budget"
-          NamedGate = number "namedGate"
-          NamedSaved = number "namedSaved"
-          Attached = number "attached"
-          NamedClaim = number "namedClaim"
-          CreationGate = number "creationGate"
-          Publishing = number "publishing"
-          Replenisher = number "replenisher"
-          CreationStale = number "creationStale"
-          Warm = number "warm"
-          SessionsCreated = number "sessionsCreated"
-          Claimers = number "claimers"
-          Slots = number "slots"
-          ClaimedSlotPresent = number "claimedSlotPresent"
-          PoolTag = number "poolTag"
-          EnsureState = number "ensureState"
-          DemandedTag = number "demandedTag"
-          AbortDrain = number "abortDrain"
-          Finished = number "finished" }
+            if (sorted |> List.map fst) <> [ 0 .. TurnCount - 1 ] then
+                failwithf "ITF field %s has keys %A, expected %A" name (List.map fst sorted) [ 0 .. TurnCount - 1 ]
+            sorted |> List.map snd
+        { HookReaders = num "hookReaders"; HookWriter = num "hookWriter"; ActiveRuns = num "activeRuns"
+          ActiveEpoch = num "activeEpoch"; FilePrelude = num "filePrelude"; Queue = listing "queue"
+          Wedged = num "wedged"; Status = mapping "status"; Token = mapping "token"; Budget = mapping "budget"
+          NamedGate = num "namedGate"; NamedSaved = num "namedSaved"; Attached = num "attached"
+          NamedClaim = num "namedClaim"; CreationGate = num "creationGate"; Publishing = num "publishing"
+          Replenisher = num "replenisher"; CreationStale = num "creationStale"; Warm = num "warm"
+          SessionsCreated = num "sessionsCreated"; Claimers = num "claimers"; Slots = num "slots"
+          ClaimedSlotPresent = num "claimedSlotPresent"; PoolTag = num "poolTag"; EnsureState = num "ensureState"
+          DemandedTag = num "demandedTag"; AbortDrain = num "abortDrain"; Finished = num "finished" }
     /// The F# port of every `val` in specs/quint/reactor.qnt.
     let violations (state: ModelState) : string list =
         let status turn = state.Status.[turn]
@@ -327,38 +230,7 @@ module private FormalModel =
         [ for name, holds in checks do
               if not holds then
                   yield name ]
-    let canonical (state: ModelState) =
-        String.concat
-            "/"
-            ([ state.HookReaders
-               state.HookWriter
-               state.ActiveRuns
-               state.ActiveEpoch
-               state.FilePrelude
-               state.Wedged
-               state.NamedGate
-               state.NamedSaved
-               state.Attached
-               state.NamedClaim
-               state.CreationGate
-               state.Publishing
-               state.Replenisher
-               state.CreationStale
-               state.Warm
-               state.SessionsCreated
-               state.Slots
-               state.ClaimedSlotPresent
-               state.EnsureState
-               state.AbortDrain ]
-             |> List.map string)
-        + "/"
-        + (state.Status |> List.map string |> String.concat ",")
-        + "/"
-        + (state.Token |> List.map string |> String.concat ",")
-        + "/"
-        + (state.Budget |> List.map string |> String.concat ",")
-        + "/"
-        + (state.Queue |> List.map string |> String.concat ",")
+    let canonical (state: ModelState) = sprintf "%A" state
     let environmentSnapshot =
         lazy
             ([ for entry in Environment.GetEnvironmentVariables() do
@@ -480,7 +352,7 @@ module private FormalModel =
             [ for entry in states.EnumerateArray() do
                   let mutable state = Unchecked.defaultof<JsonElement>
                   require (path + ": state without st") (entry.TryGetProperty("st", &state))
-                  yield stateOf (recordOf (parseValue state) (path + " st")) ]
+                  yield stateOf state ]
         require (path + ": empty trace") (not parsed.IsEmpty)
         parsed
     // ------------------------------------------------------------ gate replay
@@ -851,8 +723,9 @@ type FormalTraceReplayTests() =
             while not (condition ()) && Environment.TickCount64 < deadline do
                 Thread.Sleep 10
             Assert.True(condition (), context)
-        let preludePath = Path.Combine(Path.GetTempPath(), "fsion-formal-prelude-" + Guid.NewGuid().ToString("N") + ".fsx")
-        let secondPath = Path.Combine(Path.GetTempPath(), "fsion-formal-prelude-" + Guid.NewGuid().ToString("N") + ".fsx")
+        let tempDir = createTempDir "formal-prelude"
+        let preludePath = Path.Combine(tempDir, "prelude-1.fsx")
+        let secondPath = Path.Combine(tempDir, "prelude-2.fsx")
         try
             // EnsureWarm drives creationGate, the file-prelude fallback and the Publishing handoff.
             pool.EnsureWarm Spec.Builtin
@@ -896,9 +769,7 @@ type FormalTraceReplayTests() =
         finally
             processState.AbortWedged()
             cleaner.DrainBlocking()
-            for path in [ preludePath; secondPath ] do
-                if File.Exists path then
-                    File.Delete path
+            tryDeleteDirectory tempDir
 
     [<Fact>]
     [<Trait("Category", "Formal")>]

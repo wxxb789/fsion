@@ -445,7 +445,6 @@ type SessionHost(options: SessionHostOptions) =
 
         let canceledOutcome () =
             Interlocked.Increment(&canceledBeforeExecution.contents) |> ignore
-            Interlocked.Increment(&executed.contents) |> ignore
 
             { ExitCode = 1
               StandardOut = outWriter.SafeText()

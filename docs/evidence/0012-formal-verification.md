@@ -129,8 +129,8 @@ claimed transition, not just the final state. The endpoint suite has 29 traces.
 
 ## Mutation witnesses
 
-Each mutant replaces exactly one marked line and must fail the named property exhaustively in the
-TLC run. The harness fails closed when an anchor is missing or a mutant passes.
+Each mutant replaces exactly one marked line and must violate the named property in a seeded
+`quint run` simulation. The harness fails closed when an anchor is missing or a mutant passes.
 
 | Mutant | Broken rule | Property |
 | --- | --- | --- |

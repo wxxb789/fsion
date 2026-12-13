@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to **fsion** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] - 2026-12-13
+
+### Added
+- **Unified F# build & verification harness (`.harness/`)**: replaced `eng/*.ps1` with a thin `build.fsx` entrypoint backed by testable `.harness/` modules (`Proc`, `Host`, `Client`, `Test`, `LineEndings`, `LockfileHygiene`, `Secrets`, `Gate`, `Formal`, `Package`, `Cli`) and `tests/Fsion.Harness.Tests` (including real-YAML CI-parity and SHA-pinning proofs).
+- **Formal verification with Quint + TLC**:
+  - Goal `0011` (`specs/quint/reactor.qnt`): exhaustive TLC safety verification (15.7M distinct states, depth 45, 0 violations) of `GlobalHooks`, `ProcessStateGate`, `SessionPool`, timeout budget, and named-session ownership, plus 11 reachability traces, 9 mutation witnesses, and `Category=Formal` ITF conformance replay.
+  - Goal `0012` (`specs/quint/endpoint.qnt`): exhaustive TLC safety verification (1.89M distinct states, depth 46, 0 violations) of cold-start lease/probe, endpoint ownership, retirement/draining, stdin multiplexing, named-session generation tombstones, and batch retry boundaries, plus 29 reachability traces, 19 mutation witnesses, and production conformance replay.
+  - Standalone `.github/workflows/formal.yml` (manual `workflow_dispatch` + reusable `workflow_call`) wired into `.github/workflows/release.yml` as a release gate.
+- **Release & CI automation**: added `.github/workflows/release.yml`, `.github/workflows/version-bump.yml`, SHA-pinned actions, gitleaks secret scanning, lockfile/feed hygiene checks, and MIT `LICENSE`.
+
+### Changed
+- **Reactor module deepening & Seams A–D hardening**:
+  - Deepened `SessionHost` into cohesive runtime modules (`FsiEvaluator`, `SessionLifecycle`, `SessionPool`, `ProcessStateGate`, `RuntimeGuards`, `GlobalHooks`, `HandleTracker`, `Log`).
+  - **Seam A**: compiler-exact lexing, typecheck-only diagnostics, and log isolation.
+  - **Seam B**: `AssemblyLoadContext`-scoped `GlobalHooks`, taint-and-retire isolation, private runtime state, and strict `--no-daemon` isolation.
+  - **Seam C**: cross-language TTL, protocol, and BOM parity plus pre-claim working-directory validation.
+  - **Seam D**: transport ownership, multiplexed batch IPC, POSIX autostart locking, and pre-admission cancellation cleanup on daemon retirement (`Server.handleConnection` closes pending requests without spurious exit-1 frames).
+- **Documentation & agent hygiene**: trimmed `AGENTS.md` and consolidated subsystem invariants into `docs/runtime-invariants.md`; repaired relative links across archived goals and plans.
+- **Dependencies**:
+  - Upgraded `FSharp.Compiler.Service` to `43.14.102` (aligned `FSharpCoreImplicitPackageVersion` to `11.0.102`).
+  - Upgraded `xunit.runner.visualstudio` to `4.0.2`, `Microsoft.NET.Test.Sdk` to `18.13.0`, and `YamlDotNet` to `18.1.1`.
+
+## [0.1.0] - 2026-11-30
+
+Initial public release of **fsion** (`fsion` zero-CRT Zig thin client + `fsiond` CoreCLR reactor daemon) with Windows, Linux, and macOS `net10.0` ReadyToRun bundles.
+
+[0.2.0]: https://github.com/wxxb789/fsion/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/wxxb789/fsion/releases/tag/v0.1.0

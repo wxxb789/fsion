@@ -245,6 +245,7 @@ type NamedSessionStore
     let sessionTtlMs =
         if sessionTtlMinutes <= 0.0 then 0L else ttlMilliseconds sessionTtlMinutes
     let namedGate = obj ()
+    let tombstoneGate = obj ()
     let namedSessions = Dictionary<string, NamedSessionEntry>()
 
     let endpointHash =
@@ -262,27 +263,28 @@ type NamedSessionStore
     let reportTombstoneError (context: string) (ex: exn) =
         logError ("named-session tombstone " + context + ": " + ex.Message)
 
-    let ensureTombstoneDirectory () =
-        try
-            Directory.CreateDirectory tombstoneDirectory |> ignore
-        with ex ->
-            reportTombstoneError "directory create failed" ex
+    let tryDeleteEmptyTombstoneDirectoryLocked () =
+        if Directory.Exists tombstoneDirectory && Directory.EnumerateFileSystemEntries tombstoneDirectory |> Seq.isEmpty then
+            Directory.Delete tombstoneDirectory
 
     do
         let threshold = max sessionTtlMs 86400000L
 
-        try
-            if Directory.Exists tombstoneDirectory then
-                let now = DateTime.UtcNow
+        lock tombstoneGate (fun () ->
+            try
+                if Directory.Exists tombstoneDirectory then
+                    let now = DateTime.UtcNow
 
-                for file in Directory.EnumerateFiles(tombstoneDirectory, "*.gen") do
-                    try
-                        if (now - File.GetLastWriteTimeUtc file).TotalMilliseconds > float threshold then
-                            File.Delete file
-                    with ex ->
-                        reportTombstoneError ("stale prune failed for " + file) ex
-        with ex ->
-            reportTombstoneError "startup prune failed" ex
+                    for file in Directory.EnumerateFiles(tombstoneDirectory, "*.gen") do
+                        try
+                            if (now - File.GetLastWriteTimeUtc file).TotalMilliseconds > float threshold then
+                                File.Delete file
+                        with ex ->
+                            reportTombstoneError ("stale prune failed for " + file) ex
+
+                    tryDeleteEmptyTombstoneDirectoryLocked ()
+            with ex ->
+                reportTombstoneError "startup prune failed" ex)
 
     let tombstonePath (sessionId: string) =
         let hash =
@@ -293,22 +295,23 @@ type NamedSessionStore
         Path.Combine(tombstoneDirectory, hash + ".gen")
 
     let readTombstone (sessionId: string) : string option =
-        try
-            let p = tombstonePath sessionId
-            if File.Exists p then Some(File.ReadAllText(p).Trim()) else None
-        with ex ->
-            reportTombstoneError ("read failed for session " + sessionId) ex
-            None
+        lock tombstoneGate (fun () ->
+            try
+                let p = tombstonePath sessionId
+                if File.Exists p then Some(File.ReadAllText(p).Trim()) else None
+            with ex ->
+                reportTombstoneError ("read failed for session " + sessionId) ex
+                None)
 
     let deleteTombstoneIfCurrentGen (sessionId: string) =
-        try
-            let p = tombstonePath sessionId
-            if File.Exists p && File.ReadAllText(p).Trim() = generationId then
-                File.Delete p
-                if Directory.Exists tombstoneDirectory && Directory.EnumerateFileSystemEntries tombstoneDirectory |> Seq.isEmpty then
-                    Directory.Delete tombstoneDirectory
-        with ex ->
-            reportTombstoneError ("delete failed for session " + sessionId) ex
+        lock tombstoneGate (fun () ->
+            try
+                let p = tombstonePath sessionId
+                if File.Exists p && File.ReadAllText(p).Trim() = generationId then
+                    File.Delete p
+                    tryDeleteEmptyTombstoneDirectoryLocked ()
+            with ex ->
+                reportTombstoneError ("delete failed for session " + sessionId) ex)
 
     let getOrCreate (sessionId: string) =
         lock namedGate (fun () ->
@@ -352,35 +355,36 @@ type NamedSessionStore
             | _ -> false
 
     member _.WriteTombstone(sessionId: string) =
-        try
-            ensureTombstoneDirectory ()
-            File.WriteAllText(tombstonePath sessionId, generationId)
-        with ex ->
-            reportTombstoneError ("write failed for session " + sessionId) ex
+        lock tombstoneGate (fun () ->
+            try
+                Directory.CreateDirectory tombstoneDirectory |> ignore
+                File.WriteAllText(tombstonePath sessionId, generationId)
+            with ex ->
+                reportTombstoneError ("write failed for session " + sessionId) ex)
 
     member _.DeleteTombstone(sessionId: string) =
-        try
-            let p = tombstonePath sessionId
-            if File.Exists p then
-                File.Delete p
-                if Directory.Exists tombstoneDirectory && Directory.EnumerateFileSystemEntries tombstoneDirectory |> Seq.isEmpty then
-                    Directory.Delete tombstoneDirectory
-        with ex ->
-            reportTombstoneError ("delete failed for session " + sessionId) ex
+        lock tombstoneGate (fun () ->
+            try
+                let p = tombstonePath sessionId
+                if File.Exists p then
+                    File.Delete p
+                    tryDeleteEmptyTombstoneDirectoryLocked ()
+            with ex ->
+                reportTombstoneError ("delete failed for session " + sessionId) ex)
 
     member _.ClearEndpointTombstones() =
-        try
-            if Directory.Exists tombstoneDirectory then
-                for file in Directory.EnumerateFiles(tombstoneDirectory, "*.gen") do
-                    try
-                        File.Delete file
-                    with ex ->
-                        reportTombstoneError ("shutdown delete failed for " + file) ex
+        lock tombstoneGate (fun () ->
+            try
+                if Directory.Exists tombstoneDirectory then
+                    for file in Directory.EnumerateFiles(tombstoneDirectory, "*.gen") do
+                        try
+                            File.Delete file
+                        with ex ->
+                            reportTombstoneError ("shutdown delete failed for " + file) ex
 
-                if Directory.EnumerateFileSystemEntries tombstoneDirectory |> Seq.isEmpty then
-                    Directory.Delete tombstoneDirectory
-        with ex ->
-            reportTombstoneError "shutdown cleanup failed" ex
+                    tryDeleteEmptyTombstoneDirectoryLocked ()
+            with ex ->
+                reportTombstoneError "shutdown cleanup failed" ex)
 
     member this.Acquire(sessionId: string, remainingGateMs: unit -> int, disconnectToken: CancellationToken) : NamedSessionEntry option =
         let entry = getOrCreate sessionId

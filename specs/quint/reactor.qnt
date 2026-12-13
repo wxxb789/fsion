@@ -11,43 +11,18 @@
 
 module reactor {
   // ---------------------------------------------------------------- constants
-  pure val TURN_COUNT = 3
-  pure val NAMED_TURN = 1
-  pure val NESTED_TURN = 2
-  pure val EPOCH_NONE = 0
-  pure val EPOCH_A = 1
-  pure val EPOCH_B = 2
-  pure val FILE_WAITER = 4
-  pure val NO_TOKEN = 0
-  pure val READ_TOKEN = 1
-  pure val WRITE_TOKEN = 2
-  pure val TAG_BUILTIN = 0
-  pure val TAG_FILE_V1 = 1
-  pure val TAG_FILE_V2 = 2
-
-  pure val IDLE = 0
-  pure val HOOK_WAIT = 1
-  pure val EPOCH_WAIT = 2
-  pure val ADMITTED = 3
-  pure val RELEASE_OK = 4
-  pure val RELEASE_CANCELED = 5
-  pure val RELEASE_TIMEOUT = 6
-  pure val RELEASE_ABORTED = 7
-  pure val RELEASE_INVALID_CWD = 8
-  pure val DONE_OK = 9
-  pure val DONE_CANCELED = 10
-  pure val DONE_TIMEOUT = 11
-  pure val DONE_ABORTED = 12
-  pure val DONE_INVALID_CWD = 13
-  pure val DONE_NESTED = 14
+  pure val TURN_COUNT = 3  pure val NAMED_TURN = 1  pure val NESTED_TURN = 2
+  pure val EPOCH_NONE = 0  pure val EPOCH_A = 1     pure val EPOCH_B = 2
+  pure val FILE_WAITER = 4 pure val NO_TOKEN = 0    pure val READ_TOKEN = 1  pure val WRITE_TOKEN = 2
+  pure val TAG_BUILTIN = 0 pure val TAG_FILE_V1 = 1 pure val TAG_FILE_V2 = 2
+  pure val IDLE = 0        pure val HOOK_WAIT = 1   pure val EPOCH_WAIT = 2  pure val ADMITTED = 3
+  pure val RELEASE_OK = 4  pure val RELEASE_CANCELED = 5 pure val RELEASE_TIMEOUT = 6
+  pure val RELEASE_ABORTED = 7 pure val RELEASE_INVALID_CWD = 8
+  pure val DONE_OK = 9     pure val DONE_CANCELED = 10   pure val DONE_TIMEOUT = 11
+  pure val DONE_ABORTED = 12 pure val DONE_INVALID_CWD = 13 pure val DONE_NESTED = 14
   pure val CLAIM_WAIT = 15
-
-  pure val BUDGET_INF = 0
-  pure val BUDGET_FULL = 1
-  pure val BUDGET_SHARED = 2
-
-  pure val TARGET_WARM = 2
-  pure val MAX_SESSIONS = 4
+  pure val BUDGET_INF = 0  pure val BUDGET_FULL = 1 pure val BUDGET_SHARED = 2
+  pure val TARGET_WARM = 2 pure val MAX_SESSIONS = 4
 
   pure def turns: Set[int] = 0.to(TURN_COUNT - 1)
 
@@ -57,34 +32,12 @@ module reactor {
 
   // ------------------------------------------------------------------- state
   type State = {
-    hookReaders: int,
-    hookWriter: int,
-    activeRuns: int,
-    activeEpoch: int,
-    filePrelude: int,
-    queue: List[int],
-    wedged: int,
-    status: int -> int,
-    token: int -> int,
-    budget: int -> int,
-    namedGate: int,
-    namedSaved: int,
-    attached: int,
-    namedClaim: int,
-    creationGate: int,
-    publishing: int,
-    replenisher: int,
-    creationStale: int,
-    warm: int,
-    sessionsCreated: int,
-    claimers: int,
-    slots: int,
-    claimedSlotPresent: int,
-    poolTag: int,
-    ensureState: int,
-    demandedTag: int,
-    abortDrain: int,
-    finished: int,
+    hookReaders: int, hookWriter: int, activeRuns: int, activeEpoch: int, filePrelude: int,
+    queue: List[int], wedged: int, status: int -> int, token: int -> int, budget: int -> int,
+    namedGate: int, namedSaved: int, attached: int, namedClaim: int,
+    creationGate: int, publishing: int, replenisher: int, creationStale: int,
+    warm: int, sessionsCreated: int, claimers: int, slots: int, claimedSlotPresent: int,
+    poolTag: int, ensureState: int, demandedTag: int, abortDrain: int, finished: int,
   }
 
   var st: State
@@ -162,34 +115,13 @@ module reactor {
   // ---------------------------------------------------------------- actions
   action init = all {
     st' = {
-      hookReaders: 0,
-      hookWriter: 0,
-      activeRuns: 0,
-      activeEpoch: EPOCH_NONE,
-      filePrelude: 0,
-      queue: List(),
-      wedged: 0,
-      status: turns.mapBy(t => IDLE),
-      token: turns.mapBy(t => NO_TOKEN),
-      budget: turns.mapBy(t => BUDGET_INF),
-      namedGate: 0,
-      namedSaved: 0,
-      attached: 0,
-      namedClaim: 0,
-      creationGate: 0,
-      publishing: 0,
-      replenisher: 0,
-      creationStale: 0,
-      warm: 0,
-      sessionsCreated: 0,
-      claimers: 0,
-      slots: 1,
-      claimedSlotPresent: 1,
-      poolTag: TAG_BUILTIN,
-      ensureState: 0,
-      demandedTag: TAG_BUILTIN,
-      abortDrain: 0,
-      finished: 0,
+      hookReaders: 0, hookWriter: 0, activeRuns: 0, activeEpoch: EPOCH_NONE, filePrelude: 0,
+      queue: List(), wedged: 0,
+      status: turns.mapBy(t => IDLE), token: turns.mapBy(t => NO_TOKEN), budget: turns.mapBy(t => BUDGET_INF),
+      namedGate: 0, namedSaved: 0, attached: 0, namedClaim: 0,
+      creationGate: 0, publishing: 0, replenisher: 0, creationStale: 0,
+      warm: 0, sessionsCreated: 0, claimers: 0, slots: 1, claimedSlotPresent: 1,
+      poolTag: TAG_BUILTIN, ensureState: 0, demandedTag: TAG_BUILTIN, abortDrain: 0, finished: 0,
     },
   }
   action startTimeout = all {
@@ -361,28 +293,24 @@ module reactor {
   // The --timeout budget is armed before the hook wait and shared with the gate wait:
   // a hook timeout leaves BUDGET_FULL, while only a turn that reached the gate wait can
   // time out in the queue with BUDGET_SHARED.
+  def hookLeaveState(t: int, doneStatus: int): State =
+    st
+      .with("status", st.status.set(t, doneStatus))
+      .with("namedGate", if (isNamedTurn(t)) 0 else st.namedGate)
+      .with("claimers", if (isNamedTurn(t)) st.claimers else st.claimers - 1)
+      .with("namedClaim", if (isNamedTurn(t)) 1 else st.namedClaim)
   action hookTimeout(t: int): bool = all {
     st.finished == 0,
     st.status.get(t) == HOOK_WAIT,
     st.token.get(t) == NO_TOKEN,
     st.budget.get(t) == BUDGET_FULL,
-    st' =
-      st
-        .with("status", st.status.set(t, DONE_TIMEOUT))
-        .with("namedGate", if (isNamedTurn(t)) 0 else st.namedGate)
-        .with("claimers", if (isNamedTurn(t)) st.claimers else st.claimers - 1)
-        .with("namedClaim", if (isNamedTurn(t)) 1 else st.namedClaim),
+    st' = hookLeaveState(t, DONE_TIMEOUT),
   }
   action hookCancel(t: int): bool = all {
     st.finished == 0,
     st.status.get(t) == HOOK_WAIT,
     st.token.get(t) == NO_TOKEN,
-    st' =
-      st
-        .with("status", st.status.set(t, DONE_CANCELED))
-        .with("namedGate", if (isNamedTurn(t)) 0 else st.namedGate)
-        .with("claimers", if (isNamedTurn(t)) st.claimers else st.claimers - 1)
-        .with("namedClaim", if (isNamedTurn(t)) 1 else st.namedClaim),
+    st' = hookLeaveState(t, DONE_CANCELED),
   }
   action admitUpdate(t: int, nextQueue: List[int]): bool = all {
     st' =
@@ -501,38 +429,17 @@ module reactor {
       .with("namedGate", if (isNamedTurn(t)) 0 else st.namedGate)
       .with("claimers", if (isNamedTurn(t)) st.claimers else st.claimers - 1)
       .with("namedClaim", if (isNamedTurn(t)) 1 else st.namedClaim)
+  action releaseHookCase(t: int, rel: int, done: int): bool = all {
+    st.finished == 0, st.status.get(t) == rel, st.attached == 0,
+    rel != RELEASE_OK or not(isNamedTurn(t)) or st.namedSaved == 1,
+    st' = releasedHookState(t, done),
+  }
   action releaseHook(t: int): bool = any {
-    all {
-      st.finished == 0,
-      st.status.get(t) == RELEASE_OK,
-      st.attached == 0,
-      not(isNamedTurn(t)) or st.namedSaved == 1,
-      st' = releasedHookState(t, DONE_OK),
-    },
-    all {
-      st.finished == 0,
-      st.status.get(t) == RELEASE_CANCELED,
-      st.attached == 0,
-      st' = releasedHookState(t, DONE_CANCELED),
-    },
-    all {
-      st.finished == 0,
-      st.status.get(t) == RELEASE_TIMEOUT,
-      st.attached == 0,
-      st' = releasedHookState(t, DONE_TIMEOUT),
-    },
-    all {
-      st.finished == 0,
-      st.status.get(t) == RELEASE_ABORTED,
-      st.attached == 0,
-      st' = releasedHookState(t, DONE_ABORTED),
-    },
-    all {
-      st.finished == 0,
-      st.status.get(t) == RELEASE_INVALID_CWD,
-      st.attached == 0,
-      st' = releasedHookState(t, DONE_INVALID_CWD),
-    },
+    releaseHookCase(t, RELEASE_OK, DONE_OK),
+    releaseHookCase(t, RELEASE_CANCELED, DONE_CANCELED),
+    releaseHookCase(t, RELEASE_TIMEOUT, DONE_TIMEOUT),
+    releaseHookCase(t, RELEASE_ABORTED, DONE_ABORTED),
+    releaseHookCase(t, RELEASE_INVALID_CWD, DONE_INVALID_CWD),
   }
 
   // AbortWedged is the daemon's non-collateral wedged drain: queued and hook-holding waiters
@@ -641,29 +548,14 @@ module reactor {
       .with("creationStale", if (st.replenisher == 1) 1 else 0)
       .with("namedClaim", if (st.namedClaim == 1) 0 else st.namedClaim)
       .with("claimers", if (st.namedClaim == 1) st.claimers - 1 else st.claimers)
-  action tagChange = any {
-    all {
-      st.finished == 0,
-      st.poolTag != TAG_FILE_V1,
-      st.namedGate == 0,
-      not(claimingStatus(st.status.get(NAMED_TURN))),
-      st' = tagChangedState(TAG_FILE_V1),
-    },
-    all {
-      st.finished == 0,
-      st.poolTag != TAG_FILE_V2,
-      st.namedGate == 0,
-      not(claimingStatus(st.status.get(NAMED_TURN))),
-      st' = tagChangedState(TAG_FILE_V2),
-    },
-    all {
-      st.finished == 0,
-      st.poolTag != TAG_BUILTIN,
-      st.namedGate == 0,
-      not(claimingStatus(st.status.get(NAMED_TURN))),
-      st' = tagChangedState(TAG_BUILTIN),
-    },
+  action tagChangeTo(tag: int): bool = all {
+    st.finished == 0,
+    st.poolTag != tag,
+    st.namedGate == 0,
+    not(claimingStatus(st.status.get(NAMED_TURN))),
+    st' = tagChangedState(tag),
   }
+  action tagChange = any { tagChangeTo(TAG_FILE_V1), tagChangeTo(TAG_FILE_V2), tagChangeTo(TAG_BUILTIN) }
 
   // ActivateSpec/EnsureWarm promotes the desired spec slot at a named-turn boundary. A second
   // distinct spec takes a second slot; a third one is trimmed only when no claim pins a slot,
@@ -681,29 +573,14 @@ module reactor {
       .with("warm", if (tag == st.poolTag) st.warm else 0)
       .with("poolTag", tag)
       .with("claimedSlotPresent", 1)
-  action activateSpec = any {
-    all {
-      st.finished == 0,
-      st.namedGate == 0,
-      not(claimingStatus(st.status.get(NAMED_TURN))),
-      st.status.get(NAMED_TURN) != IDLE or st.namedClaim == 0,
-      st' = activatedState(TAG_BUILTIN),
-    },
-    all {
-      st.finished == 0,
-      st.namedGate == 0,
-      not(claimingStatus(st.status.get(NAMED_TURN))),
-      st.status.get(NAMED_TURN) != IDLE or st.namedClaim == 0,
-      st' = activatedState(TAG_FILE_V1),
-    },
-    all {
-      st.finished == 0,
-      st.namedGate == 0,
-      not(claimingStatus(st.status.get(NAMED_TURN))),
-      st.status.get(NAMED_TURN) != IDLE or st.namedClaim == 0,
-      st' = activatedState(TAG_FILE_V2),
-    },
+  action activateSpecTo(tag: int): bool = all {
+    st.finished == 0,
+    st.namedGate == 0,
+    not(claimingStatus(st.status.get(NAMED_TURN))),
+    st.status.get(NAMED_TURN) != IDLE or st.namedClaim == 0,
+    st' = activatedState(tag),
   }
+  action activateSpec = any { activateSpecTo(TAG_BUILTIN), activateSpecTo(TAG_FILE_V1), activateSpecTo(TAG_FILE_V2) }
   action ensureOk = all {
     st.finished == 0,
     st.ensureState == 1,

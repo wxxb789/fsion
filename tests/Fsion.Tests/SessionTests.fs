@@ -3,9 +3,13 @@ module Fsion.Tests.SessionTests
 open System
 open System.IO
 open System.Threading
+open System.Threading.Tasks
 open Xunit
 open Xunit.Abstractions
 open Fsion.Tests.TestInfra
+open Fsiond.ProcessStateGate
+open Fsiond.RuntimeGuards
+open Fsiond.SessionLifecycle
 
 type SessionTests(output: ITestOutputHelper) =
     [<Fact>]
@@ -132,3 +136,49 @@ type SessionTests(output: ITestOutputHelper) =
 
             Assert.Equal(1, gone.ExitCode)
             Assert.Contains("FS0039", gone.Stderr))
+
+    [<Fact>]
+    member _.``concurrent tombstone writes and TTL or delete empty-dir pruning never drop a written tombstone`` () =
+        let endpointName = "fsion-tombstone-race-" + Guid.NewGuid().ToString("N")
+        let processState = ProcessStateGate(endpointName)
+        use creationGate = new SemaphoreSlim(1, 1)
+        let cleaner =
+            SessionCleaner(creationGate, processState, captureGlobalState(), (fun () -> true), 0.0, ignore)
+        let errors = System.Collections.Concurrent.ConcurrentQueue<string>()
+        try
+            let store = NamedSessionStore(endpointName, "gen-live", 1.0, cleaner, captureGlobalState(), ignore, errors.Enqueue)
+            let nextGen = NamedSessionStore(endpointName, "gen-next", 1.0, cleaner, captureGlobalState(), ignore, errors.Enqueue)
+            let rounds = 150
+            use start = new Barrier(2)
+            let writer =
+                Task.Run(fun () ->
+                    start.SignalAndWait()
+                    for i in 1 .. rounds do
+                        let id = sprintf "writer-%d" i
+                        store.WriteTombstone id
+                        if not (nextGen.IsGenerationLostBeforeAcquire(id, false)) then
+                            failwithf "writer-%d lost its tombstone during concurrent empty-dir pruning" i
+                        store.DeleteTombstone id)
+            let sweeper =
+                Task.Run(fun () ->
+                    start.SignalAndWait()
+                    for i in 1 .. rounds do
+                        let id = sprintf "sweep-%d" i
+                        match store.Acquire(id, (fun () -> 5000), CancellationToken.None) with
+                        | None -> failwith "could not acquire sweep session"
+                        | Some entry ->
+                            store.WriteTombstone id
+                            entry.LastUsedMs <- Environment.TickCount64 - 120000L
+                            entry.Gate.Release() |> ignore
+                        store.SweepExpired())
+            Task.WaitAll([| writer; sweeper |])
+            Assert.Empty(errors)
+            Assert.False(
+                Directory.Exists(endpointTombstoneDirectory endpointName),
+                "empty tombstone directory was not pruned after all tombstones were removed"
+            )
+            store.ClearEndpointTombstones()
+        finally
+            processState.AbortWedged()
+            cleaner.DrainBlocking()
+            tryDeleteEndpointTombstones endpointName

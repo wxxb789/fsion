@@ -527,7 +527,7 @@ module endpoint {
     st' = st.with("batch", BATCH_KILLED).with("batchKilledInFlight", 1) }
   action batchRetryOnce = all {
     st.stage == STAGE_BATCH,
-    st.batch == BATCH_KILLED or st.batch == BATCH_STALE_EOF or st.batch == BATCH_NOT_DELIVERED,   // mutant:batch-retry-cause
+    (st.batch == BATCH_KILLED and st.batchReused == 1) or st.batch == BATCH_STALE_EOF or st.batch == BATCH_NOT_DELIVERED,   // mutant:batch-retry-cause
     st.batchRetries == 0,
     st' = st.with("batch", BATCH_RECONNECTED).with("batchRetries", 1)
       .with("retryFrom", st.batch)
@@ -540,9 +540,9 @@ module endpoint {
       .with("batchExecs", st.batchExecs + 1) }
   action batchRetryImpossible = all {
     st.stage == STAGE_BATCH,
-    st.batch == BATCH_KILLED or st.batch == BATCH_STALE_EOF
-      or st.batch == BATCH_NOT_DELIVERED,
-    st.batchRetries == 0, st.listening != GEN2,
+    (st.batch == BATCH_KILLED and (st.batchReused == 0 or st.listening != GEN2))
+      or ((st.batch == BATCH_STALE_EOF or st.batch == BATCH_NOT_DELIVERED) and st.listening != GEN2),
+    st.batchRetries == 0,
     st' = st.with("batch", BATCH_FAILED) }
   action finishBatchStage = all {
     st.stage == STAGE_BATCH, terminalBatch(st.batch),
@@ -662,7 +662,8 @@ module endpoint {
       or st.batch == BATCH_FAILED,
     st.retryCause == RETRY_NONE or st.retryCause == RETRY_NOT_DELIVERED
       or st.retryCause == RETRY_REUSED_EOF,
-    st.retryCause == RETRY_REUSED_EOF implies (st.retryFrom == BATCH_KILLED or st.retryFrom == BATCH_STALE_EOF),
+    st.retryCause == RETRY_REUSED_EOF implies
+      (st.batchReused == 1 and (st.retryFrom == BATCH_KILLED or st.retryFrom == BATCH_STALE_EOF)),
     st.retryFrom == BATCH_OFF or st.retryFrom == BATCH_KILLED
       or st.retryFrom == BATCH_STALE_EOF or st.retryFrom == BATCH_NOT_DELIVERED,
   }
@@ -685,7 +686,8 @@ module endpoint {
       and st.lateRouted == 0
   val observeSiblingIdleClosed: bool =
     (isWedgedCause(st.retireCause) or st.retireCause == RETIRE_TAINTED)
-      and st.connA == CONN_CLOSED and st.connB == CONN_CLOSED and st.siblingDrained == 0
+      and st.connA == CONN_CLOSED and st.connB == CONN_CLOSED
+      and st.siblingDrained == 0 and st.pendingClosed == 0
   val observeSiblingDraining: bool =
     st.retireCause != RETIRE_NONE and st.connB == CONN_DRAINING
   val observeSiblingDrained: bool =

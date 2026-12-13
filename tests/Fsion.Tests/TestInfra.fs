@@ -156,6 +156,12 @@ let tryDeleteDirectory (directory: string) =
     with _ ->
         ()
 
+let tryDeleteEndpointTombstones (endpointName: string) =
+    try
+        tryDeleteDirectory (Fsiond.SessionLifecycle.endpointTombstoneDirectory endpointName)
+    with _ ->
+        ()
+
 let writeFile (directory: string) (name: string) (content: string) =
     let path = Path.Combine(directory, name)
     let parent = Path.GetDirectoryName path
@@ -205,8 +211,9 @@ type FsionContext(workingDirectory: string) =
         this.Metrics(defaultArg timeoutMs 30000)
         |> Option.defaultWith (fun () -> failwith "fsiond did not answer GetMetrics")
 
-    member _.DaemonPid() : int option =
-        let result = runProcess fsionBinary [ "daemon"; "status" ] workingDirectory baseEnvironment None 30000
+    member _.DaemonPid(?extraEnv: (string * string) list) : int option =
+        let environment = baseEnvironment @ (defaultArg extraEnv [])
+        let result = runProcess fsionBinary [ "daemon"; "status" ] workingDirectory environment None 30000
         let matched = Regex.Match(result.Stdout, "pid=(\\d+)")
 
         if matched.Success then
@@ -214,22 +221,23 @@ type FsionContext(workingDirectory: string) =
         else
             None
 
-    member this.StopOwnDaemon() =
+    member this.StopOwnDaemon(?extraEnv: (string * string) list) =
         if not disposed then
             disposed <- true
-            let pid = this.DaemonPid()
+            let environment = baseEnvironment @ (defaultArg extraEnv [])
+            let pid = this.DaemonPid(?extraEnv = extraEnv)
 
             match pid with
             | None -> ()
             | Some daemonPid ->
-                runProcess fsionBinary [ "daemon"; "stop" ] workingDirectory baseEnvironment None 20000
+                runProcess fsionBinary [ "daemon"; "stop" ] workingDirectory environment None 20000
                 |> ignore
 
                 let deadline = DateTime.UtcNow.AddSeconds 10.0
                 let mutable alive = true
 
                 while alive && DateTime.UtcNow < deadline do
-                    alive <- this.DaemonPid().IsSome
+                    alive <- this.DaemonPid(?extraEnv = extraEnv).IsSome
 
                     if alive then
                         Thread.Sleep 100
@@ -243,7 +251,9 @@ type FsionContext(workingDirectory: string) =
                         ()
 
     interface IDisposable with
-        member this.Dispose() = this.StopOwnDaemon()
+        member this.Dispose() =
+            this.StopOwnDaemon()
+            tryDeleteEndpointTombstones endpoint
 
 let withContext (prefix: string) (body: FsionContext -> string -> unit) =
     let workingDirectory = createTempDir prefix

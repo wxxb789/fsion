@@ -455,8 +455,8 @@ type IsolationTests(output: ITestOutputHelper) =
             let before = context.MetricsOrFail()
             Assert.Equal(2, before.PoolWarm)
             // Arm `block` inside `first` (while `first` holds ProcessStateGate and therefore blocks
-            // file-prelude replenishment) so `first` can never stall behind `block` AND the replenisher
-            // cannot race past `block` before `first` exits ProcessStateGate.
+            // file-prelude replenishment) so `first` never stalls behind `block` and the replenish
+            // race window shrinks to the microseconds after `first` exits ProcessStateGate.
             try
                 let first =
                     run

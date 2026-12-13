@@ -33,7 +33,7 @@ the shipping binaries itself, so a clean checkout works with Zig, Node and JDK 2
 | TLC | `TLC2 Version 2026.12.12.154714` (Quint `--backend=tlc`, 16 workers, 8192 MB heap) |
 | TLA+ compilation | Apalache `0.62.4` (`quint verify` front end for TLC) |
 | JVM | Eclipse Adoptium Temurin `25.0.5.1+2-LTS` (JDK 25 LTS; JDK 21 is rejected) |
-| Models | [specs/quint/reactor.qnt](../../specs/quint/reactor.qnt) (997 LOC, module `reactor`), [specs/quint/endpoint.qnt](../../specs/quint/endpoint.qnt) (747 LOC, module `endpoint`) |
+| Models | [specs/quint/reactor.qnt](../../specs/quint/reactor.qnt) (874 LOC, module `reactor`), [specs/quint/endpoint.qnt](../../specs/quint/endpoint.qnt) (749 LOC, module `endpoint`) |
 
 ## Exhaustive TLC results
 
@@ -42,12 +42,12 @@ The table below is a local Windows measurement (2026-12-13), exhaustive
 
 | Spec | Generated states | Distinct states | Depth | TLC step |
 | --- | ---: | ---: | ---: | ---: |
-| `reactor.qnt` (`0011`) | 103,888,789 | 15,699,705 | 45 | 224.47 s |
-| `endpoint.qnt` (`0012`) | 2,810,040 | 1,891,927 | 46 | 27.25 s |
+| `reactor.qnt` (`0011`) | 110,576,011 | 15,699,705 | 45 | 258.92 s |
+| `endpoint.qnt` (`0012`) | 2,810,032 | 1,891,919 | 46 | 26.03 s |
 
 `endpoint.qnt` is well under the `<= 5,000,000` distinct-state budget. The complete formal run
 (toolchain, both typechecks, both TLC checks, 40 reachability witnesses, 28 mutation witnesses,
-dual-TFM conformance and hygiene) took **1004.43 s (16.74 min)** locally. The formal workflow has a
+dual-TFM conformance and hygiene) took **1051.41 s (17.52 min)** locally. The formal workflow has a
 45-minute timeout and the combined target is <= 30 minutes; the local measurement leaves the
 required headroom. The `ubuntu-latest` `formal` workflow was then measured at
 [run 49006008511](https://github.com/wxxb789/fsion/actions/runs/49006008511): **23m36s** from run
@@ -158,7 +158,7 @@ The 0011 reactor witnesses and 9 reactor mutants remain unchanged and pass in th
 
 ## Implementation conformance
 
-`Fsion.Tests/FormalEndpointReplayTests.fs` (815 LOC, `Category=Formal`) checks every endpoint ITF
+`Fsion.Tests/FormalEndpointReplayTests.fs` (812 LOC, `Category=Formal`) checks every endpoint ITF
 state against the model invariants, enforces repo-relative `#meta.source`, verifies each trace's
 claimed transition, and drives production code on both `net10.0` and `net11.0`:
 
@@ -180,7 +180,7 @@ endpoint) passes on both target frameworks.
 
 ## Repository footprint
 
-- `specs/quint/endpoint.qnt` (747 LOC) and 29 checked-in traces under
+- `specs/quint/endpoint.qnt` (749 LOC) and 29 checked-in traces under
   `specs/quint/traces/endpoint/`, all with `#meta.source = specs/quint/endpoint.qnt`.
 - `.harness/Formal.fs` (540 LOC) verifies both specs, writes per-spec traces/mutants under
   gitignored `artifacts/formal/`, and builds the shipping binaries before conformance.

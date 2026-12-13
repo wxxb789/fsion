@@ -455,12 +455,7 @@ module private EndpointModel =
             | other -> failwithf "unexpected response %A" other
 
     let tombstoneDirectory (endpointName: string) =
-        let identity = endpointDisplay { Name = endpointName }
-        let normalized = if isWindows then identity.ToLowerInvariant() else identity
-        let hash =
-            SHA256.HashData(Encoding.UTF8.GetBytes normalized) |> Convert.ToHexString
-            |> fun value -> value.Substring(0, 16).ToLowerInvariant()
-        Path.Combine(Ipc.runtimeStateDirectory (), hash)
+        Fsiond.SessionLifecycle.endpointTombstoneDirectory endpointName
 
     let tombstoneFile (endpointName: string) (sessionId: string) =
         let hash =

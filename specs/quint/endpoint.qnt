@@ -171,6 +171,12 @@ module endpoint {
   action leaseWaiterTimeout = all {
     st.stage == STAGE_COLD, st.lease == C_FIRST, st.leaseExpired == 0,
     st' = st.with("leaseExpired", 1) }
+  action reprobeFirst = all {
+    st.stage == STAGE_COLD, st.lease == C_FIRST, st.probeFirst == PROBE_NOT_FOUND,
+    st.listening != NONE, st' = st.with("probeFirst", PROBE_CONNECTED) }
+  action reprobeBatch = all {
+    st.stage == STAGE_COLD, st.lease == C_BATCH, st.probeBatch == PROBE_NOT_FOUND,
+    st.listening != NONE, st' = st.with("probeBatch", PROBE_CONNECTED) }
   action spawnGen1 = all {
     st.stage == STAGE_COLD, st.generation == NONE, st.listening == NONE,
     st.probeFirst != PROBE_REJECTED, st.probeBatch != PROBE_REJECTED,
@@ -544,7 +550,7 @@ module endpoint {
 
   action step = any {
     probeFirstNotFound, probeFirstBusy, probeBatchNotFound, probeBatchBusy, probeRejected,
-    acquireLeaseFirst, acquireLeaseBatch, leaseWaiterTimeout,
+    acquireLeaseFirst, acquireLeaseBatch, leaseWaiterTimeout, reprobeFirst, reprobeBatch,
     spawnGen1, acquireOwnerGen1, initializeHostGen1, bindListenerGen1,
     connectExistingFirst, connectExistingBatch, connectBusyBatch, releaseLease, beginServe, finishRejected,
     openA, openB, namedClaim, takeRequestA, takeRequestB, admitA, admitB, admitSiblingB,
@@ -680,7 +686,8 @@ module endpoint {
       and st.lateRouted == 0
   val observeSiblingIdleClosed: bool =
     (isWedgedCause(st.retireCause) or st.retireCause == RETIRE_TAINTED)
-      and st.connA == CONN_CLOSED and st.connB == CONN_CLOSED and st.siblingDrained == 0
+      and st.connA == CONN_CLOSED and st.connB == CONN_CLOSED
+      and st.siblingDrained == 0 and st.pendingClosed == 0
   val observeSiblingDraining: bool =
     st.retireCause != RETIRE_NONE and st.connB == CONN_DRAINING
   val observeSiblingDrained: bool =

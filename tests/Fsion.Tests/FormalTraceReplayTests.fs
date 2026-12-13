@@ -230,7 +230,17 @@ module private FormalModel =
         [ for name, holds in checks do
               if not holds then
                   yield name ]
-    let canonical (state: ModelState) = sprintf "%A" state
+    let canonical (state: ModelState) =
+        String.concat
+            "/"
+            ([ state.HookReaders; state.HookWriter; state.ActiveRuns; state.ActiveEpoch; state.FilePrelude
+               state.Wedged; state.NamedGate; state.NamedSaved; state.Attached; state.NamedClaim
+               state.CreationGate; state.Publishing; state.Replenisher; state.CreationStale
+               state.Warm; state.SessionsCreated; state.Slots; state.ClaimedSlotPresent
+               state.EnsureState; state.AbortDrain ]
+             |> List.map string)
+        + "/"
+        + (state.Status |> List.map string |> String.concat ",")
     let environmentSnapshot =
         lazy
             ([ for entry in Environment.GetEnvironmentVariables() do

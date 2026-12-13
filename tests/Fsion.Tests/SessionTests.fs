@@ -147,14 +147,17 @@ type SessionTests(output: ITestOutputHelper) =
         let errors = System.Collections.Concurrent.ConcurrentQueue<string>()
         try
             let store = NamedSessionStore(endpointName, "gen-live", 1.0, cleaner, captureGlobalState(), ignore, errors.Enqueue)
+            let nextGen = NamedSessionStore(endpointName, "gen-next", 1.0, cleaner, captureGlobalState(), ignore, errors.Enqueue)
             let rounds = 150
-            use start = new Barrier(3)
+            use start = new Barrier(2)
             let writer =
                 Task.Run(fun () ->
                     start.SignalAndWait()
                     for i in 1 .. rounds do
                         let id = sprintf "writer-%d" i
                         store.WriteTombstone id
+                        if not (nextGen.IsGenerationLostBeforeAcquire(id, false)) then
+                            failwithf "writer-%d lost its tombstone during concurrent empty-dir pruning" i
                         store.DeleteTombstone id)
             let sweeper =
                 Task.Run(fun () ->
@@ -168,19 +171,12 @@ type SessionTests(output: ITestOutputHelper) =
                             entry.LastUsedMs <- Environment.TickCount64 - 120000L
                             entry.Gate.Release() |> ignore
                         store.SweepExpired())
-            let survivor =
-                Task.Run(fun () ->
-                    start.SignalAndWait()
-                    for i in 1 .. rounds do
-                        store.WriteTombstone(sprintf "survivor-%d" i))
-            Task.WaitAll([| writer; sweeper; survivor |])
+            Task.WaitAll([| writer; sweeper |])
             Assert.Empty(errors)
-            let nextGen = NamedSessionStore(endpointName, "gen-next", 1.0, cleaner, captureGlobalState(), ignore, errors.Enqueue)
-            for i in 1 .. rounds do
-                Assert.True(
-                    nextGen.IsGenerationLostBeforeAcquire(sprintf "survivor-%d" i, false),
-                    sprintf "survivor-%d lost its tombstone during concurrent directory pruning" i
-                )
+            Assert.False(
+                Directory.Exists(endpointTombstoneDirectory endpointName),
+                "empty tombstone directory was not pruned after all tombstones were removed"
+            )
             store.ClearEndpointTombstones()
         finally
             processState.AbortWedged()

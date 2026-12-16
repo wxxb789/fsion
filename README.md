@@ -194,7 +194,9 @@ file).
   [`docs/runtime-invariants.md`](docs/runtime-invariants.md)).
 - **`--check` is typecheck-only, not offline.** A leading `#r "nuget:"` reference block is
   restored and loaded so the typecheck sees the real API, so a cold cache can touch the
-  network or disk. `--check` rejects `--reset`; named sessions are otherwise read-only.
+  network or disk. `--check` rejects `--reset`; with a named session the leading
+  `#r "nuget:"` block is committed into that session, while ordinary script code is only
+  typechecked.
 - **Explicit `--pipe`/`FSION_PIPE` endpoints are same-fingerprint only.** The 0013
   `Defines`/`CheckOnly` trailing `Execute` extension keeps protocol v7 schema version 7,
   and the default endpoint embeds the build fingerprint. Pointing an 0013 client at a

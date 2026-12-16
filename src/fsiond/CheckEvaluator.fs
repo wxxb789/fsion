@@ -20,7 +20,7 @@ let private formatDiagnostics (diagnostics: ScriptDiagnostic[]) : string =
                 "{0}({1},{2}): {3} {4}: {5}",
                 diagnostic.File,
                 diagnostic.StartLine,
-                diagnostic.StartColumn,
+                diagnostic.StartColumn + 1,
                 diagnostic.Severity,
                 diagnostic.Code,
                 diagnostic.Message

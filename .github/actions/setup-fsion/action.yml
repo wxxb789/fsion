@@ -32,11 +32,12 @@ runs:
       env:
         FSION_RELEASE_INPUT: ${{ inputs.version }}
         FSION_RELEASE_REPO: ${{ inputs.repository }}
+        FSION_GITHUB_SERVER_URL: ${{ github.server_url }}
         GH_TOKEN: ${{ inputs.token }}
       run: |
         set -euo pipefail
         fetch_latest_release() {
-          if [ -n "${GH_TOKEN:-}" ]; then
+          if [ -n "${GH_TOKEN:-}" ] && [ "${FSION_GITHUB_SERVER_URL:-}" = "https://github.com" ]; then
             curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "$1"
           else
             curl -fsSL "$1"

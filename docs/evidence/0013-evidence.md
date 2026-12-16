@@ -58,9 +58,10 @@ Same classes, plus the packaged-archive smoke test:
 
 - Clean script: exit `0`, no stdout, and a script that writes a marker file through
   `System.IO.File.WriteAllText` does not create the marker (`--check` never executed it).
-- Type error `let value: int = "nope"`: plain stderr contains `broken.fsx(1,` and
-  `error FS0001`; `--json` reports `exitCode = 1`, `diagnostics[0].code = "FS0001"`,
-  `startLine = 1`, `endLine = 1`, `severity = "error"`.
+- Type error `let value: int = "nope"`: plain stderr contains `broken.fsx(1,18)`, matching
+  `dotnet fsi --typecheck-only` (the JSON `startColumn` remains the FCS 0-based `17`);
+  `--json` reports `exitCode = 1`, `diagnostics[0].code = "FS0001"`, `startLine = 1`,
+  `startColumn = 17`, `endLine = 1`, `severity = "error"`.
 - `--check -e 'let x: int = 1'` exits `0`; `--check -e 'let x: int = "s"'` exits `1`;
   `--check warmup` is rejected with `--check requires a script file or -e <code>`;
   `--check --session s --reset` is rejected with
@@ -93,8 +94,8 @@ Test class `DaemonIntrospectionTests`:
 - Neither command calls `SessionHost.Metrics()`: the implementation only uses
   `hooks.Status()` (`ExecutedCount`, `IsWarm`) and platform path/env reads. This is a code
   invariant recorded in `docs/runtime-invariants.md`, not a timing claim.
-- Doctor path resolution now mirrors `Prelude.fs`: rooted `FSION_CONFIG_DIR` resolved to a
-  full path, rooted `XDG_CONFIG_HOME` (relative ignored), macOS `Library/Application
+- Doctor path resolution now mirrors `Prelude.fs`: relative `FSION_CONFIG_DIR` resolved to
+  a full path, rooted `XDG_CONFIG_HOME` (relative ignored), macOS `Library/Application
   Support`, HOME/passwd fallback, and Windows `APPDATA`/`LOCALAPPDATA`.
 
 ## 5. Symlink and roll-forward
@@ -197,10 +198,16 @@ the framework-dependent daemon files; canonical RID names
   `<root>\0.1.0`, then installed `<root>\0.2.0`: the new version became the first entry, the
   old `<root>\0.1.0` entry was removed, the raw `%USERPROFILE%` entry stayed literal, and the
   value kind remained `ExpandString`; the original user PATH was restored afterwards.
+  The probe also seeded `<root>\git\bin` and `<root>\tools` (no `fsion.exe`): both survived,
+  so a broad `-InstallDir` no longer deletes unrelated entries. After the registry write the
+  installer broadcasts `WM_SETTINGCHANGE` via `SendMessageTimeoutW`
+  (`HWND_BROADCAST`, `SMTO_ABORTIFHUNG`, 5000 ms); the same P/Invoke returned `1` under
+  Windows PowerShell 5.1 and PowerShell 7.7.1.
 - `.github/actions/setup-fsion/action.yml`: composite action with a `token` input defaulting
-  to `${{ github.token }}` (sent only as an `Authorization` header when querying the API),
-  canonical RID assets, an explicit macOS-Intel rejection before download, and authenticated
-  latest-release lookup. `CiWorkflowParityTests.CompositeActionTests` parses it with
+  to `${{ github.token }}` (sent as an `Authorization` header only when `github.server_url`
+  is `https://github.com`, so GHES runners fall back to the anonymous public API),
+  canonical RID assets, an explicit macOS-Intel rejection before download, and a
+  conditional latest-release lookup. `CiWorkflowParityTests.CompositeActionTests` parses it with
   YamlDotNet, asserts `runs.using = composite`, a `shell` on every run step, and an
   install-directory append to `GITHUB_PATH`.
 
@@ -208,15 +215,15 @@ the framework-dependent daemon files; canonical RID names
 
 `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`:
 
-build PASS (16.74 s), Zig client PASS (5.37 s, 142,848 bytes), `Fsion.Tests` PASS
-202/202 (957.87 s), `Fsion.Harness.Tests` PASS 162/162 (61.04 s), LF PASS (198 tracked and
+build PASS (19.32 s), Zig client PASS (7.78 s, 142,848 bytes), `Fsion.Tests` PASS
+202/202 (998.91 s), `Fsion.Harness.Tests` PASS 162/162 (49.36 s), LF PASS (198 tracked and
 198 non-ignored files clean), lockfile hygiene PASS, LOC PASS (86 source files <= 1000),
 secrets PASS (198 staged files) -> `GATE: PASS`.
 
 `dotnet fsi build.fsx -- gate --framework net11.0 --filter "Category!=Perf"`:
 
-build PASS (18.09 s), Zig client PASS (2.69 s, 142,848 bytes), `Fsion.Tests` PASS 202/202
-(800.99 s), `Fsion.Harness.Tests` PASS 162/162 (54.50 s), LF PASS (198 tracked and 198
+build PASS (18.35 s), Zig client PASS (2.86 s, 142,848 bytes), `Fsion.Tests` PASS 202/202
+(879.05 s), `Fsion.Harness.Tests` PASS 162/162 (48.40 s), LF PASS (198 tracked and 198
 non-ignored files clean), lockfile hygiene PASS, LOC PASS (86 source files <= 1000), secrets
 PASS (198 staged files) -> `GATE: PASS`.
 

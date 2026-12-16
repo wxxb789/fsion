@@ -109,6 +109,20 @@ param(
         }
 
         if (-not $NoPathUpdate) {
+            if (-not ("Fsion.EnvironmentBroadcast" -as [type])) {
+                Add-Type -Namespace Fsion -Name EnvironmentBroadcast -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr hWnd,
+    uint msg,
+    System.UIntPtr wParam,
+    string lParam,
+    uint flags,
+    uint timeout,
+    out System.UIntPtr result);
+"@
+            }
+
             $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
             if ($null -eq $environmentKey) {
                 Fail "could not open the user Environment registry key"
@@ -127,13 +141,17 @@ param(
                 }
 
                 $rootTrimmed = $installRoot.TrimEnd("\")
+                $installDirTrimmed = $installDir.TrimEnd("\")
                 $entries = @($rawPath.Split(";") | Where-Object {
                     if ([string]::IsNullOrWhiteSpace($_)) { return $false }
                     $entry = $_.TrimEnd("\")
-                    return -not (
-                        $entry -ieq $rootTrimmed -or
-                        $entry.StartsWith($rootTrimmed + "\", [StringComparison]::OrdinalIgnoreCase)
-                    )
+                    $expanded = [Environment]::ExpandEnvironmentVariables($entry)
+                    $parent = [IO.Path]::GetDirectoryName($expanded)
+                    $isInstallEntry =
+                        $null -ne $parent -and
+                        $parent.TrimEnd("\") -ieq $rootTrimmed -and
+                        ($expanded -ieq $installDirTrimmed -or [IO.File]::Exists((Join-Path $expanded "fsion.exe")))
+                    return -not $isInstallEntry
                 })
                 $updated = (@($installDir) + $entries) -join ";"
                 $preservedKind = if ($kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
@@ -145,6 +163,17 @@ param(
             } finally {
                 $environmentKey.Dispose()
             }
+
+            $broadcastResult = [UIntPtr]::Zero
+            [void][Fsion.EnvironmentBroadcast]::SendMessageTimeout(
+                [IntPtr]0xffff,
+                [uint32]0x1A,
+                [UIntPtr]::Zero,
+                "Environment",
+                [uint32]0x0002,
+                [uint32]5000,
+                [ref]$broadcastResult
+            )
 
             $env:Path = "$installDir;$env:Path"
             Write-Host "Added $installDir to the user PATH (open a new shell to use it)."

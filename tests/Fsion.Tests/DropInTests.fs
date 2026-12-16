@@ -175,7 +175,9 @@ type CheckCommandTests() =
 
             let plain = context.Run([ "--check"; "broken.fsx" ])
             Assert.Equal(1, plain.ExitCode)
-            Assert.Contains("broken.fsx(1,", plain.Stderr)
+            let oracle = runFsi directory [ "--typecheck-only"; "broken.fsx" ] None
+            Assert.Contains("broken.fsx(1,18)", oracle.Stderr)
+            Assert.Contains("broken.fsx(1,18)", plain.Stderr)
             Assert.Contains("error FS0001", plain.Stderr)
             Assert.Equal("", plain.Stdout)
 
@@ -189,6 +191,7 @@ type CheckCommandTests() =
             let first = diagnostics.[0]
             Assert.Equal("FS0001", first.GetProperty("code").GetString())
             Assert.Equal(1, first.GetProperty("startLine").GetInt32())
+            Assert.Equal(17, first.GetProperty("startColumn").GetInt32())
             Assert.Equal(1, first.GetProperty("endLine").GetInt32())
             Assert.Equal("error", first.GetProperty("severity").GetString())
             Assert.Contains("broken.fsx", first.GetProperty("file").GetString()))

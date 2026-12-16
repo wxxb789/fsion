@@ -95,14 +95,17 @@ actual="$(sha256_of "${tmp_dir}/${asset}")"
 [ "$actual" = "$expected" ] || fail "SHA-256 mismatch for ${asset}: expected ${expected}, got ${actual}"
 
 mkdir -p "$install_dir" || fail "could not create ${install_dir}"
+install_dir="$(cd "$install_dir" && pwd -P)" || fail "could not resolve ${install_dir}"
 tar -xzf "${tmp_dir}/${asset}" -C "$install_dir" || fail "could not extract ${asset}"
 [ -x "${install_dir}/fsion" ] || fail "extracted bundle is missing fsion"
 [ -f "${install_dir}/fsiond" ] || fail "extracted bundle is missing fsiond"
 
 mkdir -p "$bin_dir" || fail "could not create ${bin_dir}"
+bin_dir="$(cd "$bin_dir" && pwd -P)" || fail "could not resolve ${bin_dir}"
 ln -sf "${install_dir}/fsion" "${bin_dir}/fsion" || fail "could not link fsion into ${bin_dir}"
 
 "${install_dir}/fsion" --version >/dev/null 2>&1 || fail "installed fsion did not start; run '${install_dir}/fsion daemon doctor' for details"
+"${bin_dir}/fsion" --version >/dev/null 2>&1 || fail "linked fsion did not start; run '${bin_dir}/fsion daemon doctor' for details"
 
 printf 'Installed fsion %s in %s\n' "$version" "$install_dir"
 case ":${PATH}:" in

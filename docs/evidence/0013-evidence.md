@@ -155,6 +155,10 @@ Observed:
   `nuget package smoke skipped (set FSION_PACKAGE_NUGET_SMOKE=1 to opt in)`.
 - The smoke test canonicalizes the macOS `/var` temp path to `/private/var` before comparing
   the daemon's `Fsion.cwd()` with the smoke work directory, matching `TestInfra.fs`.
+- A forced failure after `warmup` (temporary assertion in a probe run) executed the
+  `daemon stop (cleanup)` path in `finally` before deleting the smoke root: the error was
+  preserved, the endpoint stopped, no `fsiond` process remained, and the temp directory was
+  removed.
 - The same `package` invocation asserted `"rollForward": "Major"` before archiving.
 
 Cross-architecture archive:
@@ -184,7 +188,10 @@ the framework-dependent daemon files; canonical RID names
   in WSL Ubuntu 24.04: happy path exit `0`, `fsion --version` printed `fsion 0.2.0`, the
   symlink `/mnt/q/.../fsion-wsl-bin/fsion` resolved to the versioned install, `fsiond` existed
   beside the client, and no separate chmod was needed because the tar preserved executable
-  modes. With a deliberately wrong `SHA256SUMS.txt` the script exited `1` with
+  modes. A second WSL run used relative `FSION_INSTALL_DIR=rel-install` and
+  `FSION_BIN_DIR=rel-bin`: the created symlink was absolute
+  (`<work>/rel-install/0.2.0/fsion`), `-x` passed, and the linked `fsion --version` printed
+  `fsion 0.2.0`. With a deliberately wrong `SHA256SUMS.txt` the script exited `1` with
   `SHA-256 mismatch ... expected 000... got b17428...` and created neither the install
   directory nor the link.
 - `scripts/install.ps1`: parsed cleanly with the PowerShell parser (0 errors). It accepts

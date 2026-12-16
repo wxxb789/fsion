@@ -239,17 +239,20 @@ module Package =
         let smokeWork = Path.Combine(smokeRoot, "work")
         printfn "==> smoke test from the produced archive in %s" smokeRoot
 
+        let smokeEnvironment: (string * string option) list =
+            [ "FSION_PIPE", Some("fsion-pkg-" + Guid.NewGuid().ToString("N").Substring(0, 16))
+              "FSIOND_PATH", None
+              "FSION_PRELUDE", None
+              "FSION_CONFIG_DIR", Some(Path.Combine(smokeWork, ".fsion-config"))
+              "FSION_CACHE_DIR", Some(Path.Combine(smokeWork, ".fsion-cache")) ]
+
+        let smokeClient = Path.Combine(smokeBundle, clientName)
+        let mutable smokeDaemonStopped = false
+
         try
             Directory.CreateDirectory smokeBundle |> ignore
             Directory.CreateDirectory smokeWork |> ignore
             extractArchive archive smokeBundle
-
-            let smokeEnvironment: (string * string option) list =
-                [ "FSION_PIPE", Some("fsion-pkg-" + Guid.NewGuid().ToString("N").Substring(0, 16))
-                  "FSIOND_PATH", None
-                  "FSION_PRELUDE", None
-                  "FSION_CONFIG_DIR", Some(Path.Combine(smokeWork, ".fsion-config"))
-                  "FSION_CACHE_DIR", Some(Path.Combine(smokeWork, ".fsion-cache")) ]
 
             let script =
                 String.concat
@@ -269,8 +272,17 @@ module Package =
                       "" ]
 
             runtimeSmoke smokeBundle smokeWork clientName daemonName smokeEnvironment script
+            smokeDaemonStopped <- true
             printfn "smoke test passed (archive extract, no FSIOND_PATH, unrelated cwd)"
         finally
+            if not smokeDaemonStopped then
+                try
+                    if File.Exists smokeClient then
+                        runSmokeCommand "daemon stop (cleanup)" smokeClient [ "daemon"; "stop" ] smokeWork smokeEnvironment [ 0 ]
+                        |> ignore
+                with _ ->
+                    ()
+
             try
                 if Directory.Exists smokeRoot then
                     Directory.Delete(smokeRoot, true)

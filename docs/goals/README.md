@@ -6,12 +6,14 @@ Read [Core Design](../core-design.md) for enduring architectural invariants and 
 
 ## Lifecycle Convention
 
-- **Active queue**: none. Completed `0012` is archived alongside the earlier goals.
+- **Active queue**: `0013` (zero-friction install and `dotnet fsi` CLI drop-in).
 - **Archive**: Once a goal's outcome is accepted, move the completed goal file into `docs/goals/archive/` (adjusting relative links for the `archive/` directory depth only). Never rewrite archived contracts (exceptions: owner-authorized privacy/security redaction or relative-link repair, preserving all scope, completion criteria, and measurements verbatim).
 
 ## Active Series
 
-None. The next goal starts from the merged `main` after Goal `0012`.
+Active: [0013-zero-friction-install-and-fsi-cli-dropin.md](0013-zero-friction-install-and-fsi-cli-dropin.md)
+(zero-friction install, verified distribution, and `dotnet fsi` CLI drop-in on the merged `main`
+after Goal `0012`).
 
 The archived Quint series was deliberately contractive: `0011` covered in-process reactor admission and pool ownership, while `0012` covered cross-process endpoint, multiplexed IPC and generation recovery on the harness established by `0011`. Do not add a third goal just to track implementation work. GC, weak-reference and handle cleanup remain covered by `SessionTests`, `IsolationTests` and `StateGuardTests` rather than a separate formal goal. The series is grounded in the [runtime invariants](../runtime-invariants.md) after the Seams A–D remediation, including ALC-scoped hook ownership, taint retirement, startup leases and multiplexed connections. Goal number `0010` is reserved for the existing [unified Zig client benchmark evidence](../evidence/0010-benchmark-report.md); no missing historical goal contract is invented.
 

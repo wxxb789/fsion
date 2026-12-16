@@ -5,6 +5,7 @@ const protocol = @import("protocol.zig");
 const json = @import("json.zig");
 const daemon = @import("daemon.zig");
 const batch = @import("batch.zig");
+const doctor = @import("doctor.zig");
 const win = if (common.is_windows) @import("win32.zig") else struct {};
 const posix = if (!common.is_windows) @import("posix.zig") else struct {};
 
@@ -86,6 +87,9 @@ fn buildExecuteFrame(
     } else {
         req.u8Val(0);
     }
+    req.i32Le(@intCast(options.defines.len));
+    for (options.defines) |define| req.str(define);
+    req.u8Val(if (options.check) 1 else 0);
     req.patchFrameLen();
     return req;
 }
@@ -291,7 +295,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     }
 
     const prelude_path: ?[]const u8 = switch (input) {
-        .daemon_stop, .daemon_status => null,
+        .daemon_stop, .daemon_status, .daemon_doctor => null,
         else => switch (daemon.resolveExplicitPrelude(env_block, options)) {
             .ok => |p| p,
             .err => |msg| {
@@ -339,20 +343,31 @@ pub fn main(init: std.process.Init.Minimal) void {
                 if (st.resp == .status) {
                     var out = Buf{};
                     defer out.deinit();
-                    daemon.formatStatusLine(&out, st.resp.status);
+                    if (options.json) {
+                        json.formatStatusInfo(&out, st.resp.status);
+                        out.u8Val('\n');
+                    } else {
+                        daemon.formatStatusLine(&out, st.resp.status);
+                    }
                     daemon.writeStdout(out.slice());
                     common.osExit(0);
                 }
             }
             var out = Buf{};
             defer out.deinit();
-            out.bytes("fsiond not running (endpoint ");
-            out.bytes(endpoint);
-            out.bytes(")");
-            out.bytes(common.NEWLINE);
+            if (options.json) {
+                json.formatStatusNotRunning(&out, endpoint);
+                out.u8Val('\n');
+            } else {
+                out.bytes("fsiond not running (endpoint ");
+                out.bytes(endpoint);
+                out.bytes(")");
+                out.bytes(common.NEWLINE);
+            }
             daemon.writeStdout(out.slice());
             common.osExit(0);
         },
+        .daemon_doctor => common.osExit(doctor.run(env_block, options, endpoint, null)),
         .daemon_start => common.osExit(daemon.runDaemonStart(env_block, options, prelude_path, endpoint)),
         .daemon_stop => {
             if (daemon.stopDaemon(env_block, endpoint)) {

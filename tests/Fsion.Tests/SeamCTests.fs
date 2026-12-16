@@ -636,7 +636,7 @@ let ``daemon rejects a missing working directory before claiming a session`` () 
                       Reset = false
                       TimeoutMs = 10000
                       PreludePath = None
-                      NoPrelude = true })
+                      NoPrelude = true; Defines = [||]; CheckOnly = false })
 
             match receiveWithTimeout connection 30000 with
             | Some payload ->
@@ -749,7 +749,7 @@ let ``daemon strips a BOM-only first chunk and returns short piped lines without
                   Reset = false
                   TimeoutMs = 30000
                   PreludePath = None
-                  NoPrelude = true }
+                  NoPrelude = true; Defines = [||]; CheckOnly = false }
 
         use bomConnection = connectEndpoint (endpointNameOf context)
 

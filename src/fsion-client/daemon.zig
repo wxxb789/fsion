@@ -57,6 +57,10 @@ pub fn fileExists(path: []const u8) bool {
     return if (is_windows) win.fileExists(path) else posix.fileExists(path);
 }
 
+pub fn readFileAlloc(path: []const u8, max_bytes: usize) ?[]u8 {
+    return if (is_windows) win.readFileAlloc(path, max_bytes) else posix.readFileAlloc(path, max_bytes);
+}
+
 pub fn dirExists(path: []const u8) bool {
     return if (is_windows) win.dirExists(path) else posix.dirExists(path);
 }

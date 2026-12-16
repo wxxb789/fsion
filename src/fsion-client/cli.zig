@@ -12,6 +12,7 @@ pub const Input = union(enum) {
     daemon_stop,
     daemon_restart,
     daemon_status,
+    daemon_doctor,
     show_help,
     show_version,
 };
@@ -28,6 +29,8 @@ pub const Options = struct {
     prelude_path: ?[]const u8 = null,
     no_prelude: bool = false,
     json: bool = false,
+    check: bool = false,
+    defines: [][]const u8 = &.{},
 };
 
 pub const ParseOutcome = union(enum) {
@@ -42,12 +45,15 @@ pub const USAGE: []const u8 =
     "  fsion [options] <script.fsx> [args...]\n" ++
     "  fsion [options] -e <code> [args...]\n" ++
     "  fsion [options] - [args...]\n" ++
+    "  fsion [options] -- <script.fsx> [args...]\n" ++
+    "  fsion [options] --check [--json] <script.fsx>\n" ++
     "  fsion [options] batch\n" ++
     "  fsion [options] warmup\n" ++
-    "  fsion [options] daemon <start|stop|restart|status>\n" ++
+    "  fsion [options] daemon <start|stop|restart|status|doctor>\n" ++
     "\n" ++
     "  --no-daemon           run a single-shot daemon for this invocation only\n" ++
     "  --json                emit a structured JSON result instead of raw streams\n" ++
+    "  --check               typecheck only; never executes script code\n" ++
     "  --pipe <name>         daemon endpoint name (env: FSION_PIPE)\n" ++
     "  --idle-ttl <minutes>  auto-started daemon idle TTL (env: FSION_IDLE_TTL_MINUTES, default 30)\n" ++
     "  --session <id>        reuse a named stateful session inside fsiond\n" ++
@@ -56,6 +62,10 @@ pub const USAGE: []const u8 =
     "  --pool-size <n>       warm session pool size for the auto-started daemon; 0 disables warm sessions\n" ++
     "                        (env: FSION_POOL_SIZE, default 4)\n" ++
     "  --timeout <ms>        cancel after this deadline; scripts observe fsionFsiState.CancellationToken; exit 124\n" ++
+    "  -d:<SYMBOL>           define a conditional compilation symbol (repeatable; dotnet fsi compatible)\n" ++
+    "  --define:<SYMBOL>     same as -d:<SYMBOL>\n" ++
+    "  --exec, --quiet, --nologo\n" ++
+    "                        accepted for dotnet fsi command-line compatibility (fsion has no banner)\n" ++
     "  --prelude <path>      evaluate this prelude.fsx in warm sessions (env: FSION_PRELUDE)\n" ++
     "  --no-prelude          do not load the Fsion module or the user prelude\n" ++
     "  -h, --help            show this help\n" ++
@@ -66,6 +76,49 @@ fn concatErr(prefix: []const u8, detail: []const u8) []const u8 {
     b.bytes(prefix);
     b.bytes(detail);
     return b.slice();
+}
+
+fn stripSeparator(args: [][]const u8) [][]const u8 {
+    if (args.len > 0 and std.mem.eql(u8, args[0], "--")) return args[1..];
+    return args;
+}
+
+fn isDefineSymbol(symbol: []const u8) bool {
+    if (symbol.len == 0) return false;
+    for (symbol) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    return true;
+}
+
+fn appendDefine(options: *Options, symbol: []const u8) void {
+    const old_len = options.defines.len;
+    const raw = common.osAlloc((old_len + 1) * @sizeOf([]const u8));
+    const slots: [*][]const u8 = @ptrCast(@alignCast(raw.ptr));
+    if (old_len > 0) {
+        const old_bytes: [*]u8 = @ptrCast(@constCast(options.defines.ptr));
+        @memcpy(raw[0 .. old_len * @sizeOf([]const u8)], old_bytes[0 .. old_len * @sizeOf([]const u8)]);
+        common.osFree(old_bytes[0 .. old_len * @sizeOf([]const u8)]);
+    }
+    slots[old_len] = symbol;
+    options.defines = slots[0 .. old_len + 1];
+}
+
+fn defineFromColonForm(arg: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, arg, "-d:") and arg.len > 3) return arg[3..];
+    if (std.mem.startsWith(u8, arg, "--define:") and arg.len > 9) return arg[9..];
+    return null;
+}
+
+fn parseTrailingJson(args: [][]const u8, options: *Options) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) {
+            options.json = true;
+        } else {
+            return false;
+        }
+    }
+    return true;
 }
 
 pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
@@ -79,12 +132,33 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             outcome = .{ .ok = .{ .options = options, .input = .show_help } };
         } else if (std.mem.eql(u8, arg, "--version")) {
             outcome = .{ .ok = .{ .options = options, .input = .show_version } };
+        } else if (std.mem.eql(u8, arg, "--")) {
+            if (index + 1 >= argv.len) {
+                outcome = .{ .err = "-- requires a script path" };
+            } else {
+                outcome = .{ .ok = .{ .options = options, .input = .{ .run_script = .{
+                    .path = argv[index + 1],
+                    .args = argv[index + 2 ..],
+                } } } };
+            }
         } else if (std.mem.eql(u8, arg, "--no-daemon")) {
             options.no_daemon = true;
             index += 1;
         } else if (std.mem.eql(u8, arg, "--json")) {
             options.json = true;
             index += 1;
+        } else if (std.mem.eql(u8, arg, "--check")) {
+            options.check = true;
+            index += 1;
+        } else if (std.mem.eql(u8, arg, "--exec") or std.mem.eql(u8, arg, "--quiet") or std.mem.eql(u8, arg, "--nologo")) {
+            index += 1;
+        } else if (defineFromColonForm(arg)) |symbol| {
+            if (!isDefineSymbol(symbol)) {
+                outcome = .{ .err = concatErr("invalid conditional compilation symbol: ", symbol) };
+            } else {
+                appendDefine(&options, symbol);
+                index += 1;
+            }
         } else if (std.mem.eql(u8, arg, "--pipe") and index + 1 < argv.len) {
             const name = argv[index + 1];
             if (common.isBlank(name)) {
@@ -165,9 +239,10 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             outcome = .{ .ok = .{ .options = options, .input = .warmup } };
         } else if (std.mem.eql(u8, arg, "daemon")) {
             if (index + 1 >= argv.len) {
-                outcome = .{ .err = "daemon requires one of: start, stop, restart, status" };
+                outcome = .{ .err = "daemon requires one of: start, stop, restart, status, doctor" };
             } else {
                 const sub = argv[index + 1];
+                const trailing = argv[index + 2 ..];
                 if (std.mem.eql(u8, sub, "start")) {
                     outcome = .{ .ok = .{ .options = options, .input = .daemon_start } };
                 } else if (std.mem.eql(u8, sub, "stop")) {
@@ -175,7 +250,17 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
                 } else if (std.mem.eql(u8, sub, "restart")) {
                     outcome = .{ .ok = .{ .options = options, .input = .daemon_restart } };
                 } else if (std.mem.eql(u8, sub, "status")) {
-                    outcome = .{ .ok = .{ .options = options, .input = .daemon_status } };
+                    if (parseTrailingJson(trailing, &options)) {
+                        outcome = .{ .ok = .{ .options = options, .input = .daemon_status } };
+                    } else {
+                        outcome = .{ .err = "unknown option after 'daemon status': expected --json" };
+                    }
+                } else if (std.mem.eql(u8, sub, "doctor")) {
+                    if (parseTrailingJson(trailing, &options)) {
+                        outcome = .{ .ok = .{ .options = options, .input = .daemon_doctor } };
+                    } else {
+                        outcome = .{ .err = "unknown option after 'daemon doctor': expected --json" };
+                    }
                 } else {
                     outcome = .{ .err = concatErr("unknown daemon subcommand: ", sub) };
                 }
@@ -184,14 +269,22 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             if (index + 1 >= argv.len) {
                 outcome = .{ .err = "-e requires a code argument" };
             } else {
-                outcome = .{ .ok = .{ .options = options, .input = .{ .run_eval = .{ .code = argv[index + 1], .args = argv[index + 2 ..] } } } };
+                outcome = .{ .ok = .{ .options = options, .input = .{ .run_eval = .{
+                    .code = argv[index + 1],
+                    .args = stripSeparator(argv[index + 2 ..]),
+                } } } };
             }
         } else if (std.mem.eql(u8, arg, "-")) {
-            outcome = .{ .ok = .{ .options = options, .input = .{ .run_stdin = .{ .args = argv[index + 1 ..] } } } };
+            outcome = .{ .ok = .{ .options = options, .input = .{ .run_stdin = .{
+                .args = stripSeparator(argv[index + 1 ..]),
+            } } } };
         } else if (arg.len > 0 and arg[0] == '-') {
             outcome = .{ .err = concatErr("unknown option: ", arg) };
         } else {
-            outcome = .{ .ok = .{ .options = options, .input = .{ .run_script = .{ .path = arg, .args = argv[index + 1 ..] } } } };
+            outcome = .{ .ok = .{ .options = options, .input = .{ .run_script = .{
+                .path = arg,
+                .args = stripSeparator(argv[index + 1 ..]),
+            } } } };
         }
     }
 
@@ -217,6 +310,12 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             }
             if (ok.options.no_prelude and ok.options.prelude_path != null) {
                 return .{ .err = "--no-prelude cannot be combined with --prelude <path>" };
+            }
+            if (ok.options.check) {
+                switch (ok.input) {
+                    .run_script, .run_eval => {},
+                    else => return .{ .err = "--check requires a script file or -e <code>" },
+                }
             }
             return res;
         },

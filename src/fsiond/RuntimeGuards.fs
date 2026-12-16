@@ -18,6 +18,15 @@ let private checkerField =
 let private tcConfigBField =
     typeof<FsiEvaluationSession>.GetField("tcConfigB", BindingFlags.Instance ||| BindingFlags.NonPublic)
 
+let private conditionalDefinesProperty =
+    if isNull tcConfigBField then
+        null
+    else
+        tcConfigBField.FieldType.GetProperty(
+            "conditionalDefines",
+            BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
+        )
+
 let private interactionProcessorField =
     typeof<FsiEvaluationSession>.GetField("fsiInteractionProcessor", BindingFlags.Instance ||| BindingFlags.NonPublic)
 
@@ -123,6 +132,30 @@ let tryGetCompilerDirectoryAccessor (session: FsiEvaluationSession) : (string * 
             Some(current, fun directory -> property.SetValue(builder, directory))
         else
             None
+
+// `-d:`/`--define:` defines live in the session's TcConfigBuilder. A warm pooled session is
+// shared across runs, so the previous list is restored after the run and never leaks.
+let withConditionalDefines (session: FsiEvaluationSession) (defines: string[]) (action: unit -> 'T) : 'T =
+    if
+        defines.Length = 0
+        || isNull conditionalDefinesProperty
+        || not conditionalDefinesProperty.CanWrite
+    then
+        action ()
+    else
+        let builder = tcConfigBField.GetValue session
+        let previous = conditionalDefinesProperty.GetValue builder
+        let current = previous :?> string list
+        let extra = defines |> Array.filter (fun define -> not (List.contains define current))
+
+        if extra.Length = 0 then
+            action ()
+        else
+            try
+                conditionalDefinesProperty.SetValue(builder, box (current @ List.ofArray extra))
+                action ()
+            finally
+                conditionalDefinesProperty.SetValue(builder, previous)
 
 // FSI commits typecheck-only interaction state exactly as if the interaction had run. A diagnostic
 // pass must not leave declarations behind whose values were never produced, so the committed state

@@ -90,6 +90,7 @@ extern "kernel32" fn GetModuleFileNameW(hModule: ?HANDLE, lpFilename: [*]u16, nS
 extern "kernel32" fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: ?[*]u16) callconv(.winapi) u32;
 extern "kernel32" fn GetFullPathNameW(lpFileName: [*:0]const u16, nBufferLength: u32, lpBuffer: [*]u16, lpFilePart: ?*?[*]u16) callconv(.winapi) u32;
 extern "kernel32" fn GetFileAttributesW(lpFileName: [*:0]const u16) callconv(.winapi) u32;
+extern "kernel32" fn GetFileSizeEx(h: HANDLE, size: *i64) callconv(.winapi) i32;
 extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: ?[*]u16, nSize: u32) callconv(.winapi) u32;
 extern "kernel32" fn GetEnvironmentStringsW() callconv(.winapi) ?[*]u16;
 extern "kernel32" fn FreeEnvironmentStringsW(penv: [*]u16) callconv(.winapi) i32;
@@ -305,6 +306,28 @@ pub fn dirExists(path: []const u8) bool {
     return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+pub fn readFileAlloc(path: []const u8, max_bytes: usize) ?[]u8 {
+    const wpath = utf8ToUtf16AllocZ(path) orelse return null;
+    defer freeUtf16Z(wpath);
+    const handle = CreateFileW(wpath.ptr, GENERIC_READ, 1 | 2 | 4, null, OPEN_EXISTING, 0, null);
+    if (handle == INVALID_HANDLE_VALUE) return null;
+    defer _ = CloseHandle(handle);
+    var size: i64 = 0;
+    if (GetFileSizeEx(handle, &size) == 0 or size < 0 or @as(u64, @intCast(size)) > max_bytes) return null;
+    const buf = common.osAlloc(@intCast(size));
+    var total: usize = 0;
+    while (total < buf.len) {
+        var got: u32 = 0;
+        if (ReadFile(handle, buf.ptr + total, @intCast(@min(buf.len - total, 1 << 20)), &got, null) == 0) {
+            common.osFree(buf);
+            return null;
+        }
+        if (got == 0) break;
+        total += got;
+    }
+    return buf[0..total];
+}
+
 pub fn getCwdUtf8() []u8 {
     const cwd_len = GetCurrentDirectoryW(0, null);
     if (cwd_len == 0) return &.{};
@@ -469,15 +492,24 @@ pub fn parseArgs() [][]const u8 {
     return ptr[0..argc];
 }
 
-pub fn getExeDirectoryUtf8() ?[]u8 {
+pub fn getExePathUtf8() ?[]u8 {
     var wexe: [32768]u16 = undefined;
     const elen = GetModuleFileNameW(null, &wexe, wexe.len);
     if (elen == 0 or elen >= wexe.len) return null;
-    var sep: usize = elen;
+    return utf16ToUtf8(wexe[0..elen]);
+}
+
+pub fn getExeDirectoryUtf8() ?[]u8 {
+    const path = getExePathUtf8() orelse return null;
+    defer common.osFree(path);
+    var sep: usize = path.len;
     while (sep > 0) : (sep -= 1) {
-        if (wexe[sep - 1] == '\\' or wexe[sep - 1] == '/') break;
+        if (path[sep - 1] == '\\' or path[sep - 1] == '/') break;
     }
-    return utf16ToUtf8(wexe[0..sep]);
+
+    const dir = common.osAlloc(sep);
+    if (sep > 0) @memcpy(dir[0..sep], path[0..sep]);
+    return dir[0..sep];
 }
 
 pub fn findDaemonBinary() ?[]u8 {

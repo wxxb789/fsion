@@ -102,7 +102,9 @@ type ExecuteRequest =
       Reset: bool
       TimeoutMs: int
       PreludePath: string option
-      NoPrelude: bool }
+      NoPrelude: bool
+      Defines: string[]
+      CheckOnly: bool }
 
 type ScriptDiagnostic =
     { Code: string
@@ -217,6 +219,12 @@ let private writeRequestPayloadWithVersion (version: int) (writer: BinaryWriter)
         match payload.PreludePath with
         | Some preludePath -> writer.Write preludePath
         | None -> ()
+        writer.Write payload.Defines.Length
+
+        for define in payload.Defines do
+            writer.Write define
+
+        writer.Write payload.CheckOnly
     | GetStatus -> writer.Write 2uy
     | GetMetrics -> writer.Write 5uy
     | Shutdown -> writer.Write 3uy
@@ -377,6 +385,15 @@ let parseRequestWithVersion (payload: byte[]) : int * Request =
             let noPrelude = readStrictBoolean reader
             let hasPrelude = readStrictBoolean reader
             let preludePath = if hasPrelude then Some(reader.ReadString()) else None
+            // Optional trailing extension: absent bytes mean no defines and a normal run.
+            let defines, checkOnly =
+                if stream.Position < stream.Length then
+                    let defineCount = readCount reader "define"
+                    let defines = Array.init defineCount (fun _ -> reader.ReadString())
+                    let checkOnly = readStrictBoolean reader
+                    defines, checkOnly
+                else
+                    [||], false
             ensureConsumed stream
             version,
             Execute
@@ -390,7 +407,9 @@ let parseRequestWithVersion (payload: byte[]) : int * Request =
                   Reset = reset
                   TimeoutMs = timeoutMs
                   PreludePath = preludePath
-                  NoPrelude = noPrelude }
+                  NoPrelude = noPrelude
+                  Defines = defines
+                  CheckOnly = checkOnly }
         | 5uy ->
             ensureConsumed stream
             version, GetMetrics

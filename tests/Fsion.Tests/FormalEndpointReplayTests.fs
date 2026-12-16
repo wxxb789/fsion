@@ -441,7 +441,7 @@ module private EndpointModel =
         Execute
             { Mode = "eval"; Source = source; WorkingDirectory = directory; Args = [| "eval.fsx" |]
               Environment = environmentSnapshot (); IncludeDiagnostics = false; SessionId = None
-              Reset = false; TimeoutMs = timeoutMs; PreludePath = None; NoPrelude = true }
+              Reset = false; TimeoutMs = timeoutMs; PreludePath = None; NoPrelude = true; Defines = [||]; CheckOnly = false }
 
     let expectExecuted (payload: byte[] option) (exitCode: int) (stdout: string) =
         match payload with

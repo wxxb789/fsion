@@ -647,6 +647,32 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
       Rewritten = rewritten |> Option.map (fun (block, source, _) -> block, source)
       ManagedAssemblies = rewritten |> Option.map (fun (_, _, paths) -> paths) |> Option.defaultValue [] }
 
+let private changeCompilerDirectory (claimed: WarmSession) (session: FsiEvaluationSession) (directory: string) =
+    if not (String.Equals(claimed.CompilerDirectory, directory, StringComparison.Ordinal)) then
+        match claimed.SetCompilerDirectory with
+        | Some setDirectory when Path.IsPathFullyQualified directory && Directory.Exists directory -> setDirectory directory
+        | _ -> session.EvalInteraction("#cd @\"" + Prelude.escapeVerbatim directory + "\"")
+
+        claimed.CompilerDirectory <- directory
+
+let private formatDiagnostics (diagnostics: ScriptDiagnostic[]) : string =
+    if diagnostics.Length = 0 then
+        ""
+    else
+        diagnostics
+        |> Array.map (fun diagnostic ->
+            String.Format(
+                CultureInfo.InvariantCulture,
+                "{0}({1},{2}): {3} {4}: {5}",
+                diagnostic.File,
+                diagnostic.StartLine,
+                diagnostic.StartColumn,
+                diagnostic.Severity,
+                diagnostic.Code,
+                diagnostic.Message
+            ))
+        |> fun lines -> String.Join(Environment.NewLine, lines) + Environment.NewLine
+
 let evaluate
     (claimed: WarmSession)
     (request: ExecuteRequest)
@@ -661,13 +687,7 @@ let evaluate
     claimed.ExitedProperty.Value.SetValue(state, box false)
     claimed.ExitCodeProperty.Value.SetValue(state, box 0)
 
-    let changeDirectory (directory: string) =
-        if not (String.Equals(claimed.CompilerDirectory, directory, StringComparison.Ordinal)) then
-            match claimed.SetCompilerDirectory with
-            | Some setDirectory when Path.IsPathFullyQualified directory && Directory.Exists directory -> setDirectory directory
-            | _ -> session.EvalInteraction("#cd @\"" + Prelude.escapeVerbatim directory + "\"")
-
-            claimed.CompilerDirectory <- directory
+    let changeDirectory (directory: string) = changeCompilerDirectory claimed session directory
 
     let escapedSource = request.Source.Replace("\"", "\"\"")
     let mutable checkedSource = false
@@ -848,3 +868,108 @@ let evaluate
                 1, compileDiagnostics ()
             else
                 1, [||]
+
+// `fsion --check`: compile every interaction with FCS typecheck-only mode so no IL is emitted and
+// no user code runs, while `#load`/`#I`/`#cd` still resolve against the committed warm state.
+let evaluateCheck
+    (claimed: WarmSession)
+    (request: ExecuteRequest)
+    (prepared: PreparedSource)
+    (errWriter: RunTextWriter)
+    (cancellationToken: CancellationToken)
+    : int * ScriptDiagnostic[] =
+    let session = claimed.Session.Value
+    let savedDirectory = claimed.CompilerDirectory
+    let missingTopLevelFile = request.Mode = "file" && not prepared.SourceExists
+    let scriptName = if request.Mode = "file" && prepared.SourceExists then prepared.SourcePath else prepared.SourceName
+    let escapedSource = request.Source.Replace("\"", "\"\"")
+    let collected = ResizeArray<ScriptDiagnostic>()
+
+    let restoreDirectory () =
+        if savedDirectory.Length = 0 then
+            claimed.CompilerDirectory <- savedDirectory
+        elif not (String.Equals(claimed.CompilerDirectory, savedDirectory, StringComparison.Ordinal)) then
+            match claimed.SetCompilerDirectory with
+            | Some setDirectory when Path.IsPathFullyQualified savedDirectory
+                                      && Directory.Exists savedDirectory ->
+                setDirectory savedDirectory
+            | _ ->
+                try
+                    session.EvalInteraction("#cd @\"" + Prelude.escapeVerbatim savedDirectory + "\"")
+                with _ ->
+                    ()
+
+            claimed.CompilerDirectory <- savedDirectory
+
+    let saved = Ambient.get ()
+    let mutable failure: string option = None
+    let mutable typecheckSupported = true
+    Ambient.set { Out = TextWriter.Null; Error = TextWriter.Null; In = TextReader.Null }
+
+    try
+        try
+            let sources =
+                match prepared.Rewritten with
+                | Some (referenceBlock, rewrittenSource) ->
+                    changeCompilerDirectory claimed session prepared.ScriptDirectory
+                    session.EvalInteraction(referenceBlock, "fsion-nuget-refs.fsx")
+                    splitInteractions rewrittenSource scriptName
+                    |> Array.map (fun chunk -> chunk, scriptName)
+                | None when missingTopLevelFile ->
+                    changeCompilerDirectory claimed session request.WorkingDirectory
+                    [| ("#load @\"" + escapedSource + "\"", "stdin") |]
+                | None ->
+                    let directory =
+                        if request.Mode = "file" then prepared.ScriptDirectory else request.WorkingDirectory
+
+                    changeCompilerDirectory claimed session directory
+                    splitInteractions (defaultArg prepared.LoadedText "") scriptName
+                    |> Array.map (fun chunk -> chunk, scriptName)
+
+            match
+                tryRunTypecheckOnly session (fun () ->
+                    for chunk, name in sources do
+                        let _, diagnostics =
+                            session.EvalInteractionNonThrowing(chunk, name, cancellationToken = cancellationToken)
+
+                        for diagnostic in diagnostics do
+                            if
+                                diagnostic.ErrorNumber <> 971
+                                && diagnostic.Severity <> FSharpDiagnosticSeverity.Hidden
+                            then
+                                let mapped = scriptDiagnostic diagnostic
+
+                                if missingTopLevelFile && mapped.File = "stdin" && mapped.StartLine = 1 then
+                                    collected.Add { mapped with StartLine = 0; EndLine = 0 }
+                                else
+                                    collected.Add mapped)
+            with
+            | None -> typecheckSupported <- false
+            | Some () -> ()
+        with
+        | :? OperationCanceledException -> reraise ()
+        | ex -> failure <- Some ex.Message
+
+    finally
+        try
+            restoreDirectory ()
+        with _ ->
+            ()
+
+        match saved with
+        | Some state -> Ambient.set state
+        | None -> Ambient.clear ()
+
+    let diagnostics = collected.ToArray()
+    let hasError = diagnostics |> Array.exists (fun diagnostic -> diagnostic.Severity = "error")
+
+    match failure with
+    | Some message ->
+        errWriter.Write("fsion: typecheck failed: " + message + Environment.NewLine)
+        1, [||]
+    | None when not typecheckSupported ->
+        errWriter.Write("fsion: typecheck-only mode is unavailable in this runtime" + Environment.NewLine)
+        1, [||]
+    | None ->
+        errWriter.Write(formatDiagnostics diagnostics)
+        (if hasError then 1 else 0), diagnostics

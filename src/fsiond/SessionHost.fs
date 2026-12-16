@@ -395,7 +395,11 @@ type SessionHost(options: SessionHostOptions) =
 
                                     let exitCode, diagnostics =
                                         try
-                                            evaluate claimed request prepared outWriter errWriter runCts.Token
+                                            withConditionalDefines claimed.Session.Value request.Defines (fun () ->
+                                                if request.CheckOnly then
+                                                    evaluateCheck claimed request prepared errWriter runCts.Token
+                                                else
+                                                    evaluate claimed request prepared outWriter errWriter runCts.Token)
                                         finally
                                             endTaintTurn ()
 

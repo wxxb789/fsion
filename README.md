@@ -1,16 +1,76 @@
 # fsion
 
+**The fast execution engine for F# scripts, .NET automation, and coding agents.**
+
 `fsion` runs short, freshly generated F# scripts at native-tool latency. It is a fast
 `dotnet fsi` replacement built for coding-agent Code Mode workflows and everyday `.fsx`
 scripting — especially on Windows, where `dotnet fsi` pays roughly 2.6 seconds of
 startup per invocation on loading `FSharp.Compiler.Service`, scanning SDK reference
 assemblies, and importing `FSharp.Core`.
 
-A tiny zero-CRT Zig thin client (`fsion`, ~70–115 KB) talks over a private local IPC endpoint to a warm
+A tiny zero-CRT Zig thin client (`fsion`, ~70–150 KB) talks over a private local IPC endpoint to a warm
 CoreCLR reactor daemon (`fsiond`) that keeps a pool of pre-warmed, collectible
 `FSharp.Compiler.Service` sessions. Stateless runs claim a warm session in ~0 ms,
 evaluate the script in memory, and unload the collectible session; named sessions keep
 bindings alive across agent turns.
+
+## Install
+
+Prebuilt release bundles contain `fsion` and its sibling `fsiond`. `fsiond` is
+framework-dependent and declares `RollForward=LatestMajor`, so a bundle built for .NET 10
+runs on any newer installed major runtime (the .NET 10+ runtime is required once).
+
+```bash
+mise use -g github:wxxb789/fsion
+fsion -e 'printfn "hello"'
+fsion path/to/script.fsx
+```
+
+`mise` selects the release asset for `windows`/`linux`/`macos` and `x64`/`arm64`; pin a
+version with `mise use -g github:wxxb789/fsion@0.2.0`.
+
+### Verified installer scripts
+
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/wxxb789/fsion/main/scripts/install.sh | sh
+
+# Windows (PowerShell 5.1+)
+irm https://raw.githubusercontent.com/wxxb789/fsion/main/scripts/install.ps1 | iex
+```
+
+Both scripts download the matching `fsion-<platform>-<arch>-net10.0` archive and
+`SHA256SUMS.txt` from GitHub Releases, verify SHA-256 before extraction, install `fsion`
+plus sibling `fsiond` under a per-version directory, and make `fsion` discoverable from
+`PATH` (`~/.local/bin` symlink on POSIX; user `PATH` entry on Windows). Override with
+`FSION_VERSION`, `FSION_INSTALL_DIR`, `FSION_BIN_DIR` or the PowerShell parameters.
+
+### GitHub Release archives
+
+Download the archive for the platform from
+[Releases](https://github.com/wxxb789/fsion/releases), verify it against
+`SHA256SUMS.txt`, and extract it; `fsion`/`fsiond` live at the archive root:
+
+| Platform | Asset |
+|---|---|
+| Windows x64 / arm64 | `fsion-windows-x64-net10.0.zip`, `fsion-windows-arm64-net10.0.zip` |
+| Linux x64 / arm64 | `fsion-linux-x64-net10.0.tar.gz`, `fsion-linux-arm64-net10.0.tar.gz` |
+| macOS arm64 | `fsion-macos-arm64-net10.0.tar.gz` |
+
+`fsion` finds `fsiond` next to its real executable path, including when invoked through
+a symlink (Homebrew/mise/`~/.local/bin` style). Set `FSIOND_PATH` only to override it.
+
+### GitHub Actions
+
+```yaml
+- uses: wxxb789/fsion/.github/actions/setup-fsion@<pinned-sha>
+  with:
+    version: 0.2.0   # or omit / "latest"
+- run: fsion -e 'printfn "hello from CI"'
+```
+
+The composite action downloads and verifies `SHA256SUMS.txt`, extracts the bundle, and
+appends its directory to `GITHUB_PATH`.
 
 ## Measured performance
 
@@ -39,7 +99,7 @@ the test suite.
 ## Architecture
 
 ```
-fsion  (Zero-CRT Zig, ~70-115 KB)          fsiond  (CoreCLR reactor)
+fsion  (Zero-CRT Zig, ~70-150 KB)          fsiond  (CoreCLR reactor)
   arg parsing, daemon discovery               named pipe (Windows) / Unix socket
   ── ExecuteRequest ───────────────────▶      pre-warmed collectible FSI session pool
   ◀── ExecutionResult / Response ────         AsyncLocal stdout/stderr routing
@@ -63,67 +123,40 @@ black-box testing seam are in
 - **Agent-friendly output.** Default mode is byte-faithful `stdout`/`stderr`/exit-code
   passthrough; `--json` adds structured diagnostics with file/line/column.
 
-## Install
-
-Requirements: building the multi-targeted solution (`net10.0;net11.0`) from source requires
-the .NET 11 SDK (plus the .NET 10 runtime when running `net10.0` tests) and Zig `0.17.1`
-(for the standalone zero-CRT `fsion` client; no C/C++ toolchain or NativeAOT ILCompiler is needed).
-Running a pre-packaged bundle requires only the matching .NET 10 or .NET 11 runtime for `fsiond`
-(`fsion` itself is a standalone native binary).
-```powershell
-git clone <this repository>; cd fsion
-dotnet build fsion.slnx -c Release
-dotnet fsi build.fsx -- client --output src/fsiond/bin/Release/net10.0   # zero-CRT Zig client
-# daemon: dotnet build already produced src/fsiond/bin/Release/net10.0/fsiond(.exe)
-```
-
-`fsion` looks for `fsiond` next to its own binary; set `FSIOND_PATH` to override. The
-daemon is framework-dependent and needs the matching .NET runtime installed.
-### Packaging a distribution bundle
-
-```bash
-dotnet fsi build.fsx -- package --framework net10.0
-```
-
-Builds the zero-CRT Zig client (`build.fsx`) and publishes the framework-dependent ReadyToRun daemon side by side into
-`artifacts/package/fsion-<rid>-<tfm>/`, archives it (`.zip`/`.tar.gz`), and runs the
-bundle end to end from a fresh temporary directory (warmup, script file, `Fsion` helpers,
-exit-code passthrough, `--json` diagnostics, daemon stop). `--runtime <win-x64|linux-x64|osx-arm64>`
-defaults to the host RID. ReadyToRun applies to this host-RID bundle;
-ordinary builds keep the standard framework-dependent daemon.
-
-### 3-OS CI
-
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs one job per OS and TFM:
-Windows, macOS, and Linux each build, publish, and run correctness tests for `net10.0`
-and `net11.0` in parallel. On each OS, only the `net10.0` job smoke-tests and uploads
-the distribution bundle.
-
 ## Usage
 
 ```powershell
 fsion script.fsx arg1 arg2        # run a script file
+fsion script.fsx -- arg1 arg2     # dotnet fsi style: "--" separates script args
+fsion -- script.fsx arg1          # dotnet fsi style: "--" before the script path
 fsion -e 'printfn "hello"'        # run inline code
 'printfn "hi"' | fsion -          # run code from stdin
+fsion --check script.fsx          # typecheck only; never executes script code
 fsion batch                       # NDJSON streaming batch mode over stdin/stdout
 fsion warmup                      # start the daemon and fill the warm pool
-fsion daemon start|stop|restart|status
+fsion daemon start|stop|restart|status|doctor
+fsion daemon status --json        # lightweight structured daemon status
+fsion daemon doctor --json        # install/runtime/prelude/cache diagnostics
 fsion --json script.fsx           # structured result + compiler diagnostics
 fsion --session alpha -e 'let x = 41'
 fsion --session alpha -e 'printfn "%d" (x + 1)'   # prints 42
 fsion --timeout 2000 slow.fsx     # cooperative cancel, exit 124 on timeout
+fsion -d:MY_SYM script.fsx        # #if MY_SYM ... (repeatable, dotnet fsi compatible)
 ```
 
 ### CLI reference
 
 | Flag | Meaning |
 |---|---|
-| `<script.fsx> [args...]` | Run a script file; `args[0]` is the script path (`fsi.CommandLineArgs` parity) |
+| `<script.fsx> [args...]` | Run a script file; `args[0]` is the script path (`fsi.CommandLineArgs` parity). A `--` before the path ends option parsing; one `--` after the script is stripped before `fsi.CommandLineArgs` |
 | `-e <code> [args...]` | Run inline code; `args[0]` is `eval.fsx` |
 | `- [args...]` | Run code read from redirected stdin; `args[0]` is `stdin.fsx` |
+| `--check` | Typecheck the script (or `-e` code) without executing it; exit 1 on syntax/type errors |
+| `--exec`, `--quiet`, `--nologo` | Accepted for `dotnet fsi` command-line compatibility (`fsion` never prints a banner) |
+| `-d:<SYMBOL>`, `--define:<SYMBOL>` | Conditional compilation define (repeatable); applied to execution and `--check` and restored after the run |
 | `batch` | NDJSON streaming batch mode over stdin/stdout (one JSON request per line, one JSON result per line; eliminates per-call process spawn) |
 | `warmup` | Start the daemon and wait for the pool to fill (`fsiond ready ... warm=True`) |
-| `daemon <start\|stop\|restart\|status>` | Explicit daemon lifecycle management |
+| `daemon <start\|stop\|restart\|status\|doctor>` | Explicit daemon lifecycle/introspection management; `status` and `doctor` accept `--json` |
 | `--no-daemon` | Run a single-shot daemon with one session (cannot combine with `--session`) |
 | `--json` | Emit one JSON document: `exitCode`, `stdout`, `stderr`, `timedOut`, `elapsedMs`, `diagnostics[]` |
 | `--session <id>` | Bind the run to a named stateful session (created on first use) |
@@ -140,6 +173,24 @@ fsion --timeout 2000 slow.fsx     # cooperative cancel, exit 124 on timeout
 Other environment variables: `FSIOND_PATH` (daemon binary), `FSION_CONFIG_DIR` (default
 prelude directory), `FSION_CACHE_DIR` (NuGet resolution cache), `FSIOND_LOG` (daemon log
 file).
+
+### Honest boundary notes
+
+- **`batch` delivery on a reused connection.** The protocol guarantees at-most-once
+  execution after a request is accepted, never exactly-once delivery. If a reused
+  keep-alive connection dies after some response bytes were read (`.no_response`), or a
+  reused connection reports EOF before any response byte, `batch` cannot distinguish a
+  lost response from an unexecuted request; it reports the item as failed rather than
+  silently retrying. The full opt-in non-replay policy is planned for Goal 0014.
+- **`--timeout` starts at evaluation, not at invocation.** Warm-session acquisition,
+  a cold session build, and first-time `#r "nuget:"` restore happen before the timeout
+  timer is armed, so a cold start can outlast the script deadline. Warm runs are the
+  fast path this budget targets; `fsion warmup` pre-pays cold acquisition.
+- **`--no-daemon` is process isolation, not a sandbox.** It starts a private one-shot
+  daemon with one session and refuses to join a shared endpoint, but the script still
+  runs with the invoking user's privileges and full .NET reach. `fsiond` never sandboxes
+  arbitrary .NET code (see the shared-reactor isolation contract in
+  [`docs/runtime-invariants.md`](docs/runtime-invariants.md)).
 
 ### Built-in `Fsion` helpers
 
@@ -167,27 +218,52 @@ Repeated top-level `#r "nuget: ..."` directives resolve through the official
 `%LOCALAPPDATA%/fsion/nuget-cache` (`$XDG_CACHE_HOME/fsion/nuget-cache` elsewhere), with
 source line numbers preserved.
 
-## Repository layout
-
-| Path | Purpose |
-|---|---|
-| `src/Fsion.Protocol` | Wire framing/DTOs and local IPC (named pipe, Unix socket, detached spawn) |
-| `src/fsion-client` | Zero-CRT Zig thin CLI: arguments, daemon discovery/auto-start, IPC client, `--json`, `batch`, output passthrough |
-| `src/fsiond` | Reactor: session pool, `AsyncLocal` console routing, prelude, NuGet cache, drain-and-respawn |
-| `tests/Fsion.Tests` | Black-box tests driving the built `fsion` over real IPC against `dotnet fsi` |
-| `tests/Fsion.Harness.Tests` | Unit tests for the build harness plus the real-YAML `ci.yml` parity proof |
-| `bench/` | Interleaved unseen-script benchmark (`run-bench.py`, `data.json`) |
-| `.harness/` | F# harness modules behind the entrypoint (see [`.harness/README.md`](.harness/README.md)) |
-| `build.fsx` | Thin dispatcher for `dotnet fsi build.fsx -- gate\|client\|package` |
-| `docs/` | Core design, spec, goal contracts, plans, evidence |
-
 ## Development
+
+Building from source requires the .NET 11 SDK (plus the .NET 10 runtime when running
+`net10.0` tests) and Zig `0.17.1` (for the standalone zero-CRT `fsion` client; no C/C++
+toolchain or NativeAOT ILCompiler is needed).
+
+```powershell
+git clone <this repository>; cd fsion
+dotnet build fsion.slnx -c Release
+dotnet fsi build.fsx -- client --output src/fsiond/bin/Release/net10.0   # zero-CRT Zig client
+# daemon: dotnet build already produced src/fsiond/bin/Release/net10.0/fsiond(.exe)
+```
+
+`fsion` looks for `fsiond` next to its own binary; set `FSIOND_PATH` to override. The
+daemon is framework-dependent and needs a .NET 10+ runtime installed.
+
+### Packaging a distribution bundle
+
+```bash
+dotnet fsi build.fsx -- package --framework net10.0
+```
+
+Builds the zero-CRT Zig client (`build.fsx`) and publishes the framework-dependent ReadyToRun daemon side by side into
+`artifacts/package/fsion-<rid>-<tfm>/`, archives it as
+`fsion-<windows|linux|macos>-<x64|arm64>-<tfm>.zip|.tar.gz`, and runs the
+bundle end to end from a fresh temporary directory (warmup, script file, `Fsion` helpers,
+exit-code passthrough, `--check`, `--json` diagnostics, daemon status/doctor, daemon stop).
+The smoke test extracts the produced archive and asserts
+`"rollForward": "LatestMajor"` in `fsiond.runtimeconfig.json`.
+`--runtime <win-x64|win-arm64|linux-x64|linux-arm64|osx-arm64>` can add a cross-architecture
+archive; it requires `--skip-smoke-test` because the bundle cannot execute on the other
+architecture. ReadyToRun applies to the host-architecture bundle only.
+
+### 3-OS CI
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs one job per OS and TFM:
+Windows, macOS, and Linux each build, publish, and run correctness tests for `net10.0`
+and `net11.0` in parallel. On each OS, only the `net10.0` job smoke-tests and uploads
+the distribution bundle plus the cross-architecture `win-arm64`/`linux-arm64` archives.
+The `gate` command:
 
 ```bash
 dotnet fsi build.fsx -- gate
 ```
 
-The gate builds Release for `net10.0` and `net11.0`, builds the standalone zero-CRT Zig `fsion` client,
+builds Release for both TFMs, builds the standalone zero-CRT Zig `fsion` client,
 runs the black-box test suite and the `.harness/` self-tests for both TFMs, and verifies LF line
 endings. F# projects build with `TreatWarningsAsErrors=true`. Keep tracked text files LF-terminated.
 
@@ -199,6 +275,21 @@ dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"
 
 Omit `--filter` to include the latency comparison, or use `--filter "Category=Perf"`
 to run only that comparison.
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `src/Fsion.Protocol` | Wire framing/DTOs and local IPC (named pipe, Unix socket, detached spawn) |
+| `src/fsion-client` | Zero-CRT Zig thin CLI: arguments, daemon discovery/auto-start, IPC client, `--json`, `--check`, `batch`, `doctor`, output passthrough |
+| `src/fsiond` | Reactor: session pool, `AsyncLocal` console routing, prelude, NuGet cache, drain-and-respawn |
+| `scripts/` | Verified end-user installers (`install.sh`, `install.ps1`) |
+| `tests/Fsion.Tests` | Black-box tests driving the built `fsion` over real IPC against `dotnet fsi` |
+| `tests/Fsion.Harness.Tests` | Unit tests for the build harness plus the real-YAML `ci.yml` parity proof |
+| `bench/` | Interleaved unseen-script benchmark (`run-bench.py`, `data.json`) |
+| `.harness/` | F# harness modules behind the entrypoint (see [`.harness/README.md`](.harness/README.md)) |
+| `build.fsx` | Thin dispatcher for `dotnet fsi build.fsx -- gate\|client\|package` |
+| `docs/` | Core design, spec, goal contracts, plans, evidence |
 
 ## License
 

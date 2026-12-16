@@ -50,9 +50,9 @@ module Package =
 
         if
             not (runtimeOptions.TryGetProperty("rollForward", &rollForward))
-            || rollForward.GetString() <> "LatestMajor"
+            || rollForward.GetString() <> "Major"
         then
-            failwith "fsiond.runtimeconfig.json does not declare \"rollForward\": \"LatestMajor\""
+            failwith "fsiond.runtimeconfig.json does not declare \"rollForward\": \"Major\""
 
     let readme (runtime: string) (framework: string) (clientName: string) (daemonName: string) : string =
         let separator = if runtime.StartsWith "win-" then "\\" else "/"
@@ -110,6 +110,18 @@ module Package =
     let private assertTrue (label: string) (condition: bool) (detail: string) : unit =
         if not condition then
             failwithf "%s: %s" label detail
+
+    let private canonicalTempBase () : string =
+        let tempPath = Path.GetTempPath()
+
+        if
+            OperatingSystem.IsMacOS()
+            && tempPath.StartsWith("/var/", StringComparison.Ordinal)
+            && Directory.Exists("/private" + tempPath)
+        then
+            "/private" + tempPath
+        else
+            tempPath
 
     let private runtimeSmoke
         (bundle: string)
@@ -201,7 +213,7 @@ module Package =
         assertTrue "doctor daemon" (daemonInfo.GetProperty("exists").GetBoolean()) "doctor did not find fsiond"
         assertTrue "doctor daemon path" (daemonInfo.GetProperty("path").GetString().EndsWith(daemonName, StringComparison.Ordinal)) "doctor resolved the wrong fsiond"
         assertTrue "doctor endpoint" (doctorDoc.RootElement.GetProperty("endpoint").GetString().Length > 0) "doctor endpoint was empty"
-        assertTrue "doctor runtimeconfig" (doctorDoc.RootElement.GetProperty("runtime").GetProperty("rollForward").GetString() = "LatestMajor") "doctor did not report LatestMajor roll-forward"
+        assertTrue "doctor runtimeconfig" (doctorDoc.RootElement.GetProperty("runtime").GetProperty("rollForward").GetString() = "Major") "doctor did not report Major roll-forward"
 
         match Environment.GetEnvironmentVariable "FSION_PACKAGE_NUGET_SMOKE" with
         | "1" ->
@@ -221,7 +233,8 @@ module Package =
         runSmokeCommand "daemon status after stop" client [ "daemon"; "status" ] work environment [ 0 ] |> ignore
 
     let private smokeTest (archive: string) (runtime: string) (framework: string) (clientName: string) (daemonName: string) : unit =
-        let smokeRoot = Path.Combine(Path.GetTempPath(), "fsion-package-smoke-" + Guid.NewGuid().ToString("N"))
+        let smokeRoot =
+            Path.Combine(canonicalTempBase (), "fsion-package-smoke-" + Guid.NewGuid().ToString("N"))
         let smokeBundle = Path.Combine(smokeRoot, "bundle")
         let smokeWork = Path.Combine(smokeRoot, "work")
         printfn "==> smoke test from the produced archive in %s" smokeRoot

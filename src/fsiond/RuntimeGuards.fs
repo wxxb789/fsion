@@ -136,12 +136,10 @@ let tryGetCompilerDirectoryAccessor (session: FsiEvaluationSession) : (string * 
 // `-d:`/`--define:` defines live in the session's TcConfigBuilder. A warm pooled session is
 // shared across runs, so the previous list is restored after the run and never leaks.
 let withConditionalDefines (session: FsiEvaluationSession) (defines: string[]) (action: unit -> 'T) : 'T =
-    if
-        defines.Length = 0
-        || isNull conditionalDefinesProperty
-        || not conditionalDefinesProperty.CanWrite
-    then
+    if defines.Length = 0 then
         action ()
+    elif isNull conditionalDefinesProperty || not conditionalDefinesProperty.CanWrite || isNull tcConfigBField then
+        failwith "conditional compilation defines are unavailable in this runtime"
     else
         let builder = tcConfigBField.GetValue session
         let previous = conditionalDefinesProperty.GetValue builder

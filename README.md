@@ -17,8 +17,9 @@ bindings alive across agent turns.
 ## Install
 
 Prebuilt release bundles contain `fsion` and its sibling `fsiond`. `fsiond` is
-framework-dependent and declares `RollForward=LatestMajor`, so a bundle built for .NET 10
-runs on any newer installed major runtime (the .NET 10+ runtime is required once).
+framework-dependent and declares `RollForward=Major`, so a bundle built for .NET 10 uses the
+.NET 10 runtime when it is installed and otherwise rolls forward to the next installed major
+runtime (a .NET 10+ runtime is required once).
 
 ```bash
 mise use -g github:wxxb789/fsion
@@ -26,7 +27,7 @@ fsion -e 'printfn "hello"'
 fsion path/to/script.fsx
 ```
 
-`mise` selects the release asset for `windows`/`linux`/`macos` and `x64`/`arm64`; pin a
+`mise` selects the canonical-RID release asset (`win`/`osx`/`linux`, `x64`/`arm64`); pin a
 version with `mise use -g github:wxxb789/fsion@0.2.0`.
 
 ### Verified installer scripts
@@ -39,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/wxxb789/fsion/main/scripts/install.
 irm https://raw.githubusercontent.com/wxxb789/fsion/main/scripts/install.ps1 | iex
 ```
 
-Both scripts download the matching `fsion-<platform>-<arch>-net10.0` archive and
+Both scripts download the matching `fsion-<rid>-net10.0` archive and
 `SHA256SUMS.txt` from GitHub Releases, verify SHA-256 before extraction, install `fsion`
 plus sibling `fsiond` under a per-version directory, and make `fsion` discoverable from
 `PATH` (`~/.local/bin` symlink on POSIX; user `PATH` entry on Windows). Override with
@@ -53,9 +54,9 @@ Download the archive for the platform from
 
 | Platform | Asset |
 |---|---|
-| Windows x64 / arm64 | `fsion-windows-x64-net10.0.zip`, `fsion-windows-arm64-net10.0.zip` |
+| Windows x64 / arm64 | `fsion-win-x64-net10.0.zip`, `fsion-win-arm64-net10.0.zip` |
 | Linux x64 / arm64 | `fsion-linux-x64-net10.0.tar.gz`, `fsion-linux-arm64-net10.0.tar.gz` |
-| macOS arm64 | `fsion-macos-arm64-net10.0.tar.gz` |
+| macOS arm64 | `fsion-osx-arm64-net10.0.tar.gz` |
 
 `fsion` finds `fsiond` next to its real executable path, including when invoked through
 a symlink (Homebrew/mise/`~/.local/bin` style). Set `FSIOND_PATH` only to override it.
@@ -191,6 +192,14 @@ file).
   runs with the invoking user's privileges and full .NET reach. `fsiond` never sandboxes
   arbitrary .NET code (see the shared-reactor isolation contract in
   [`docs/runtime-invariants.md`](docs/runtime-invariants.md)).
+- **`--check` is typecheck-only, not offline.** A leading `#r "nuget:"` reference block is
+  restored and loaded so the typecheck sees the real API, so a cold cache can touch the
+  network or disk. `--check` rejects `--reset`; named sessions are otherwise read-only.
+- **Explicit `--pipe`/`FSION_PIPE` endpoints are same-fingerprint only.** The 0013
+  `Defines`/`CheckOnly` trailing `Execute` extension keeps protocol v7 schema version 7,
+  and the default endpoint embeds the build fingerprint. Pointing an 0013 client at a
+  pre-0013 daemon by name fails the frame's strict trailing-byte check instead of
+  negotiating; restart that daemon or omit `--pipe`.
 
 ### Built-in `Fsion` helpers
 
@@ -242,11 +251,11 @@ dotnet fsi build.fsx -- package --framework net10.0
 
 Builds the zero-CRT Zig client (`build.fsx`) and publishes the framework-dependent ReadyToRun daemon side by side into
 `artifacts/package/fsion-<rid>-<tfm>/`, archives it as
-`fsion-<windows|linux|macos>-<x64|arm64>-<tfm>.zip|.tar.gz`, and runs the
+`fsion-<rid>-<tfm>.zip|.tar.gz`, and runs the
 bundle end to end from a fresh temporary directory (warmup, script file, `Fsion` helpers,
 exit-code passthrough, `--check`, `--json` diagnostics, daemon status/doctor, daemon stop).
 The smoke test extracts the produced archive and asserts
-`"rollForward": "LatestMajor"` in `fsiond.runtimeconfig.json`.
+`"rollForward": "Major"` in `fsiond.runtimeconfig.json`.
 `--runtime <win-x64|win-arm64|linux-x64|linux-arm64|osx-arm64>` can add a cross-architecture
 archive; it requires `--skip-smoke-test` because the bundle cannot execute on the other
 architecture. ReadyToRun applies to the host-architecture bundle only.

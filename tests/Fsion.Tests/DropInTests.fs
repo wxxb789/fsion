@@ -90,6 +90,68 @@ type DotnetFsiDropInTests() =
             Assert.True(result.ExitCode = 0, result.Stderr)
             Assert.Equal("both" + nl, result.Stdout))
 
+    [<Fact>]
+    member _.``invalid define symbols are rejected``() =
+        withContext "defines-invalid" (fun context directory ->
+            writeFile directory "define.fsx" "printfn \"ok\"\n"
+            let result = context.Run([ "-d:1bad"; "define.fsx" ])
+            Assert.NotEqual(0, result.ExitCode)
+            Assert.Contains("invalid conditional compilation symbol", result.Stderr))
+
+    [<Fact>]
+    member _.``define-activated ;; splits interactions like dotnet fsi``() =
+        withContext "define-split" (fun context directory ->
+            writeFile
+                directory
+                "ifrun.fsx"
+                "#if MY_SYM\nprintfn \"in-if\"\n;;\n#endif\nprintfn \"after %d\" 1\n"
+
+            let oracle = runFsi directory [ "-d:MY_SYM"; "ifrun.fsx" ] None
+            let actual = context.Run([ "-d:MY_SYM"; "ifrun.fsx" ])
+            Assert.Equal(oracle.ExitCode, actual.ExitCode)
+            Assert.Equal(oracle.Stdout, actual.Stdout)
+            Assert.Contains("after 1", actual.Stdout)
+
+            let checkedWith = context.Run([ "--check"; "-d:MY_SYM"; "ifrun.fsx" ])
+            Assert.True(checkedWith.ExitCode = 0, checkedWith.Stderr)
+            Assert.Equal("", checkedWith.Stdout))
+
+    [<Fact>]
+    member _.``code and errors after a define-activated ;; match dotnet fsi``() =
+        withContext "define-split-errors" (fun context directory ->
+            writeFile
+                directory
+                "iferror.fsx"
+                "#if MY_SYM\nprintfn \"in-if\"\n;;\n#endif\nlet broken: int = \"nope\"\n"
+
+            let oracle = runFsi directory [ "-d:MY_SYM"; "iferror.fsx" ] None
+            Assert.NotEqual(0, oracle.ExitCode)
+
+            let actual = context.Run([ "-d:MY_SYM"; "iferror.fsx" ])
+            Assert.Equal(oracle.ExitCode, actual.ExitCode)
+            Assert.Contains("FS0001", actual.Stderr)
+
+            let checkedRun = context.Run([ "--check"; "-d:MY_SYM"; "iferror.fsx" ])
+            Assert.Equal(1, checkedRun.ExitCode)
+            Assert.Contains("FS0001", checkedRun.Stderr))
+
+    [<Fact>]
+    member _.``double dash placement matches the dotnet fsi oracle``() =
+        withContext "dash-oracle" (fun context directory ->
+            writeFile directory "args.fsx" argumentProbe
+
+            let cases =
+                [ [ "args.fsx"; "a"; "--"; "b" ]
+                  [ "args.fsx"; "--"; "x"; "y" ]
+                  [ "--"; "args.fsx"; "a"; "b" ]
+                  [ "args.fsx"; "--"; "--"; "z" ] ]
+
+            for arguments in cases do
+                let oracle = runFsi directory arguments None
+                let actual = context.Run arguments
+                Assert.Equal(oracle.ExitCode, actual.ExitCode)
+                Assert.Equal(oracle.Stdout, actual.Stdout))
+
 type CheckCommandTests() =
     [<Fact>]
     member _.``clean --check exits zero without executing side effects or stdout``() =
@@ -147,6 +209,14 @@ type CheckCommandTests() =
             Assert.Contains("--check requires a script file or -e <code>", rejected.Stderr))
 
     [<Fact>]
+    member _.``--check rejects --reset``() =
+        withContext "check-reset" (fun context directory ->
+            writeFile directory "clean.fsx" "let value: int = 1\n"
+            let rejected = context.Run([ "--check"; "--session"; "check-reset"; "--reset"; "clean.fsx" ])
+            Assert.NotEqual(0, rejected.ExitCode)
+            Assert.Contains("--check cannot be combined with --reset", rejected.Stderr))
+
+    [<Fact>]
     member _.``--check does not disturb a later execution on the same warm session``() =
         withContext "check-then-run" (fun context directory ->
             writeFile directory "same.fsx" "let sideEffect = System.DateTime.UtcNow\nprintfn \"ran\"\n"
@@ -193,6 +263,26 @@ type DaemonIntrospectionTests() =
             Assert.Equal(endpointOf context, document.RootElement.GetProperty("endpoint").GetString()))
 
     [<Fact>]
+    member _.``--check does not increment the executed counter``() =
+        withContext "check-executed" (fun context directory ->
+            writeFile directory "clean.fsx" "let value: int = 1\n"
+            let warm = context.Run([ "warmup" ], timeoutMs = 120000)
+            Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+            let before = context.Run([ "daemon"; "status"; "--json" ])
+            Assert.True(before.ExitCode = 0, before.Stderr)
+            use beforeDoc = parseJson before.Stdout
+            let executedBefore = beforeDoc.RootElement.GetProperty("executed").GetInt64()
+
+            let checkedRun = context.Run([ "--check"; "clean.fsx" ])
+            Assert.True(checkedRun.ExitCode = 0, checkedRun.Stderr)
+
+            let after = context.Run([ "daemon"; "status"; "--json" ])
+            Assert.True(after.ExitCode = 0, after.Stderr)
+            use afterDoc = parseJson after.Stdout
+            Assert.Equal(executedBefore, afterDoc.RootElement.GetProperty("executed").GetInt64()))
+
+    [<Fact>]
     member _.``daemon doctor reports real paths runtimeconfig and prelude without leaking env``() =
         withContext "doctor" (fun context directory ->
             let bundle = Path.Combine(directory, "bundle")
@@ -217,7 +307,9 @@ type DaemonIntrospectionTests() =
 
             let environment =
                 context.Environment
-                @ [ "FSIOND_PATH", null; "FSION_TEST_SECRET", "sentinel-value-that-must-not-leak" ]
+                @ [ "FSIOND_PATH", null
+                    "FSION_CONFIG_DIR", ".fsion-config"
+                    "FSION_TEST_SECRET", "sentinel-value-that-must-not-leak" ]
 
             let result =
                 runProcess client [ "daemon"; "doctor"; "--json" ] directory environment None 60000
@@ -233,8 +325,11 @@ type DaemonIntrospectionTests() =
             Assert.EndsWith((if isWindows then "fsiond.exe" else "fsiond"), daemonInfo.GetProperty("path").GetString())
             Assert.Equal(endpointOf context, root.GetProperty("endpoint").GetString())
             Assert.False(root.GetProperty("daemon").GetProperty("running").GetBoolean())
-            Assert.Equal("LatestMajor", root.GetProperty("runtime").GetProperty("rollForward").GetString())
-            Assert.True(root.GetProperty("prelude").GetProperty("configDir").GetString().Length > 0)
+            Assert.Equal("Major", root.GetProperty("runtime").GetProperty("rollForward").GetString())
+            Assert.Equal(
+                Path.Combine(directory, ".fsion-config"),
+                root.GetProperty("prelude").GetProperty("configDir").GetString()
+            )
             Assert.True(root.GetProperty("cacheDir").GetString().Length > 0)
 
             let plain = runProcess client [ "daemon"; "doctor" ] directory environment None 60000
@@ -288,7 +383,7 @@ type InstallationTests() =
                 |> ignore)
 
     [<Fact>]
-    member _.``fsiond runtimeconfig requests LatestMajor roll-forward``() =
+    member _.``fsiond runtimeconfig requests Major roll-forward``() =
         let runtimeConfig =
             Path.Combine(Path.GetDirectoryName fsiondBinary, "fsiond.runtimeconfig.json")
 
@@ -298,7 +393,15 @@ type InstallationTests() =
         Assert.True(document.RootElement.TryGetProperty("runtimeOptions", &runtimeOptions))
         let mutable rollForward = Unchecked.defaultof<JsonElement>
         Assert.True(runtimeOptions.TryGetProperty("rollForward", &rollForward))
-        Assert.Equal("LatestMajor", rollForward.GetString())
+        Assert.Equal("Major", rollForward.GetString())
+
+    [<Fact>]
+    member _.``fsiond runs on the test host runtime major``() =
+        withContext "runtime-major" (fun context _ ->
+            let expected = Environment.Version.Major
+            let result = context.Run([ "-e"; "printfn \"runtime=%d\" System.Environment.Version.Major" ])
+            Assert.True(result.ExitCode = 0, result.Stderr)
+            Assert.Equal(sprintf "runtime=%d" expected, result.Stdout.Trim()))
 
     [<Fact>]
     member _.``doctor fails closed when the sibling fsiond is missing``() =

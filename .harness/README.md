@@ -40,11 +40,11 @@ dotnet fsi build.fsx -- formal
 
 ## Packaging
 
-- `package` publishes the host RID with ReadyToRun and cross-arch RIDs (`win-arm64`, `linux-arm64`) with ReadyToRun off and `--skip-smoke-test`; the host bundle always runs the extracted-archive smoke test. Archives are named for mise's github backend
-  (`fsion-<linux|macos|windows>-<x64|arm64>-<tfm>.zip|.tar.gz`, `fsion`/`fsiond` at the root).
+- `package` publishes the host RID with ReadyToRun and cross-arch RIDs (`win-arm64`, `linux-arm64`) with ReadyToRun off and `--skip-smoke-test`; the host bundle always runs the extracted-archive smoke test. Archives keep the canonical RID
+  (`fsion-<rid>-<tfm>.zip|.tar.gz`, `fsion`/`fsiond` at the root), which both mise and the existing v0.2.0 release assets accept.
 - The smoke test extracts the produced archive into a fresh temp directory outside the repo and runs from an unrelated `cwd` with `FSIOND_PATH` unset; runtime-only checks are mandatory and the
   cold `#r "nuget:"` check runs only with `FSION_PACKAGE_NUGET_SMOKE=1`. It asserts
-  `"rollForward": "LatestMajor"` in `fsiond.runtimeconfig.json`.
+  `"rollForward": "Major"` in `fsiond.runtimeconfig.json`.
 
 ## Formal Verification
 

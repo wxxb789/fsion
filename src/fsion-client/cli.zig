@@ -79,13 +79,23 @@ fn concatErr(prefix: []const u8, detail: []const u8) []const u8 {
 }
 
 fn stripSeparator(args: [][]const u8) [][]const u8 {
-    if (args.len > 0 and std.mem.eql(u8, args[0], "--")) return args[1..];
+    for (args, 0..) |arg, i| {
+        if (!std.mem.eql(u8, arg, "--")) continue;
+        if (i == 0) return args[1..];
+        if (i + 1 == args.len) return args[0..i];
+        const raw = common.osAlloc((args.len - 1) * @sizeOf([]const u8));
+        const slots: [*][]const u8 = @ptrCast(@alignCast(raw.ptr));
+        @memcpy(slots[0..i], args[0..i]);
+        @memcpy(slots[i .. args.len - 1], args[i + 1 ..]);
+        return slots[0 .. args.len - 1];
+    }
     return args;
 }
 
 fn isDefineSymbol(symbol: []const u8) bool {
     if (symbol.len == 0) return false;
-    for (symbol) |c| {
+    if (!std.ascii.isAlphabetic(symbol[0]) and symbol[0] != '_') return false;
+    for (symbol[1..]) |c| {
         if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
     }
     return true;
@@ -307,6 +317,9 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             }
             if (ok.options.no_prelude and ok.options.prelude_path != null) {
                 return .{ .err = "--no-prelude cannot be combined with --prelude <path>" };
+            }
+            if (ok.options.check and ok.options.reset) {
+                return .{ .err = "--check cannot be combined with --reset" };
             }
             if (ok.options.check) {
                 switch (ok.input) {

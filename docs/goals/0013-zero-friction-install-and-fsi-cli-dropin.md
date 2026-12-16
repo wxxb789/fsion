@@ -35,9 +35,11 @@ historical evidence. This goal is implementation work, not a protocol or formal-
   test is POSIX-only because creating Windows symlinks requires elevation, and a junction never
   needed path resolution to find a sibling in the same directory.
 - **Runtime roll-forward**: `src/fsiond/fsiond.fsproj` sets
-  `<RollForward>LatestMajor</RollForward>`, so a `net10.0` release bundle starts on a host that
-  installed only a newer major runtime. The packaged `fsiond.runtimeconfig.json` must contain
-  `"rollForward": "LatestMajor"`.
+  `<RollForward>Major</RollForward>`, so a `net10.0` release bundle uses .NET 10 when that major
+  is installed and otherwise rolls forward to the next installed major (including a host that
+  installed only .NET 11). The packaged `fsiond.runtimeconfig.json` must contain
+  `"rollForward": "Major"`, and the `net10.0` gate leg must observe a daemon on the test host's
+  target major rather than an unconditional jump to the newest major.
 - **Real-archive smoke test**: `.harness/Package.fs` extracts the archive it actually produced
   (`.zip` on Windows, `.tar.gz` elsewhere) into a fresh temporary directory outside the
   repository and runs `fsion` from an unrelated working directory with no `FSIOND_PATH`, no
@@ -52,10 +54,11 @@ historical evidence. This goal is implementation work, not a protocol or formal-
   targets the matching RID with ReadyToRun disabled for cross-architecture legs. Cross-arch
   bundles are archived (not executed) on the host; the host bundle keeps the ReadyToRun +
   smoke-test path. All archives land in `artifacts/package/` and flow into
-  `SHA256SUMS.txt` and the release upload. Archive names use mise's platform vocabulary
-  (`fsion-windows-x64-net10.0.zip`, `fsion-linux-arm64-net10.0.tar.gz`,
-  `fsion-macos-arm64-net10.0.tar.gz`) with `fsion`/`fsiond` at the archive root so
-  `mise use github:wxxb789/fsion` can autodetect an asset.
+  `SHA256SUMS.txt` and the release upload. Archive names keep the canonical RID
+  (`fsion-win-x64-net10.0.zip`, `fsion-linux-arm64-net10.0.tar.gz`,
+  `fsion-osx-arm64-net10.0.tar.gz`) with `fsion`/`fsiond` at the archive root. Both mise
+  (`win`, `osx`, `linux`, `x64`, `arm64`) and the already-published v0.2.0 assets use these
+  names, so `mise use github:wxxb789/fsion` autodetects current and pinned releases.
 - **Verified installers and Action**: `scripts/install.sh` (Linux/macOS, `curl`/`wget`) and
   `scripts/install.ps1` (Windows PowerShell) download the matching archive and
   `SHA256SUMS.txt` from the repository's GitHub Releases, verify SHA-256 before extraction,
@@ -69,9 +72,10 @@ historical evidence. This goal is implementation work, not a protocol or formal-
 ### 2. `dotnet fsi` scripting compatibility
 
 - `src/fsion-client/cli.zig` accepts `--` before the script path (`fsion -- script.fsx arg1`)
-  and after it (`fsion script.fsx -- arg1`, stripped once so `fsi.CommandLineArgs` matches
-  `dotnet fsi`), plus `--exec`, `--quiet`, and `--nologo` as accepted no-ops whose semantics
-  `fsion` already provides (no banner, script mode, quiet output).
+  and anywhere in the script arguments (`fsion script.fsx a -- b`, whose first `--` is stripped
+  so `fsi.CommandLineArgs` matches `dotnet fsi`), plus `--exec`, `--quiet`, and `--nologo` as
+  accepted no-ops whose semantics `fsion` already provides (no banner, script mode, quiet
+  output).
 - `-d:<SYMBOL>` and `--define:<SYMBOL>` are repeatable and forwarded to the daemon. The daemon
   applies them to the warm session's compiler configuration for the duration of the run
   (execution and `--check`), restores the previous defines afterwards, and never lets one run's
@@ -87,6 +91,9 @@ historical evidence. This goal is implementation work, not a protocol or formal-
   `file(line,col): error FSxxxx: message` diagnostics on plain stderr and the existing
   `diagnostics[]` JSON schema under `--json` (`code`, `number`, `severity`, `message`, `file`,
   `startLine`, `startColumn`, `endLine`, `endColumn`). `-d:` defines affect `#if` in `--check`.
+  `--check` rejects `--reset`; a leading `#r "nuget:"` reference block is still restored and
+  loaded so the typecheck sees the real API (a cold cache may touch network/disk), and a clean
+  check does not increment the daemon's `executed` counter.
 - `fsion daemon status --json` emits one document with `running`, `endpoint`, `pid`,
   `uptimeMs`, `idleMs`, `executed`, `warm`, `protocolVersion`, `targetFramework`,
   `buildFingerprint`, `poolSize`, `idleTtlMinutes`, `sessionTtlMinutes`, `generationId`
@@ -130,7 +137,11 @@ is process isolation, not a security sandbox. CLI reference rows cover `--`, `--
   `TreatWarningsAsErrors`.
 - Do not change `ProtocolVersion` or the meaning of existing frames. The new `Defines` /
   `CheckOnly` fields are a strict optional trailing extension of the `Execute` frame: absent
-  bytes decode as `[||]` / `false`, and clients always write them.
+  bytes decode as `[||]` / `false`, and clients always write them. An explicit
+  `--pipe`/`FSION_PIPE` endpoint bypasses the build-fingerprint isolation of the default
+  endpoint; a pre-0013 v7 daemon rejects the trailing bytes in `ensureConsumed` rather than
+  negotiating. README and runtime invariants must state this, and the fix is to restart the
+  named daemon or omit `--pipe`, never to version-bump.
 - Do not make `daemon status`/`doctor` call `Metrics()`, `AwaitAllPoolsWarm`, or
   `GC.Collect`.
 - Do not claim that cross-arch archives were executed or that offline NuGet was verified. Say
@@ -142,7 +153,7 @@ is process isolation, not a security sandbox. CLI reference rows cover `--`, `--
 - A POSIX black-box test creates `real/fsion` and `real/fsiond`, symlinks `link/fsion ->
   real/fsion`, runs `link/fsion` with no `FSIOND_PATH`, and gets the script's stdout and exit
   `0`; Linux and macOS legs run it, Windows skips with a stated reason.
-- The packaged `fsiond.runtimeconfig.json` contains `"rollForward": "LatestMajor"`, asserted by
+- The packaged `fsiond.runtimeconfig.json` contains `"rollForward": "Major"`, asserted by
   `.harness/Package.fs`; the package command extracts the produced archive into a fresh temp
   directory outside the repository, runs every runtime-only smoke check from an unrelated
   `cwd` with `FSIOND_PATH` unset, and never reads the repository or Zig to do so. The NuGet
@@ -160,7 +171,9 @@ is process isolation, not a security sandbox. CLI reference rows cover `--`, `--
   `GITHUB_PATH`; YAML parses under the existing harness tests' pinned-action rules.
 - `fsion -- script.fsx a`, `fsion script.fsx -- a`, `fsion --exec --quiet --nologo script.fsx`
   and both define spellings produce `fsi.CommandLineArgs`/`#if` behavior identical to
-  `dotnet fsi` for the covered cases (black-box tests).
+  `dotnet fsi` for the covered cases (black-box tests use `dotnet fsi` as the oracle,
+  including a `--` in the middle of script arguments and a `;;` inside a define-activated
+  `#if` block with code/errors after `#endif`).
 - `fsion --check` on a clean script exits `0`, writes no marker file, and emits no script
   stdout; on a type error it exits non-zero with the exact continuation-line diagnostic in
   plain and `--json` modes; `-d:MY_SYM` changes both execution and `--check` `#if` results.

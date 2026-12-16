@@ -51,7 +51,7 @@ need awk
 
 case "$(uname -s)" in
     Linux) platform="linux" ;;
-    Darwin) platform="macos" ;;
+    Darwin) platform="osx" ;;
     *) fail "unsupported operating system: $(uname -s)" ;;
 esac
 
@@ -60,6 +60,10 @@ case "$(uname -m)" in
     arm64 | aarch64) arch="arm64" ;;
     *) fail "unsupported architecture: $(uname -m)" ;;
 esac
+
+if [ "$platform" = "osx" ] && [ "$arch" = "x64" ]; then
+    fail "fsion does not publish macOS Intel (x64) archives; build from source instead"
+fi
 
 if [ -n "${FSION_VERSION:-}" ]; then
     version="${FSION_VERSION#v}"
@@ -98,7 +102,7 @@ tar -xzf "${tmp_dir}/${asset}" -C "$install_dir" || fail "could not extract ${as
 mkdir -p "$bin_dir" || fail "could not create ${bin_dir}"
 ln -sf "${install_dir}/fsion" "${bin_dir}/fsion" || fail "could not link fsion into ${bin_dir}"
 
-"${install_dir}/fsion" --version >/dev/null 2>&1 || fail "installed fsion did not start; check the .NET runtime (10 or newer)"
+"${install_dir}/fsion" --version >/dev/null 2>&1 || fail "installed fsion did not start; run '${install_dir}/fsion daemon doctor' for details"
 
 printf 'Installed fsion %s in %s\n' "$version" "$install_dir"
 case ":${PATH}:" in

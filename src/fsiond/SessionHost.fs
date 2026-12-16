@@ -405,7 +405,9 @@ type SessionHost(options: SessionHostOptions) =
                                             endTaintTurn ()
 
                                     evaluateMs <- Stopwatch.GetElapsedTime(evaluateStarted).TotalMilliseconds
-                                    Interlocked.Increment(&executed.contents) |> ignore
+
+                                    if not request.CheckOnly then
+                                        Interlocked.Increment(&executed.contents) |> ignore
 
                                     { ExitCode = exitCode
                                       StandardOut = outWriter.SafeText()

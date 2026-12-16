@@ -5,7 +5,11 @@ const protocol = @import("protocol.zig");
 const json = @import("json.zig");
 const daemon = @import("daemon.zig");
 const win = if (common.is_windows) @import("win32.zig") else struct {};
-const posix = if (!common.is_windows) @import("posix.zig") else struct {};
+const posix = if (!common.is_windows) @import("posix.zig") else struct {
+    pub fn accountHomeDirectory() ?[]u8 {
+        return null;
+    }
+};
 
 const is_windows = common.is_windows;
 const Buf = common.Buf;
@@ -90,16 +94,27 @@ const Values = struct {
     }
 };
 
+fn configuredPath(env_block: EnvSlice, name: []const u8) ?[]u8 {
+    const raw = daemon.getEnvVal(env_block, name) orelse return null;
+    defer common.osFree(raw);
+    return daemon.getFullPath(raw) orelse common.dupBytes(raw);
+}
+
+fn homeDirectory(env_block: EnvSlice) ?[]u8 {
+    if (daemon.getEnvVal(env_block, "HOME")) |home| return home;
+    return posix.accountHomeDirectory();
+}
+
 fn defaultConfigDir(env_block: EnvSlice) ?[]u8 {
-    if (daemon.getEnvVal(env_block, "FSION_CONFIG_DIR")) |configured| return configured;
+    if (configuredPath(env_block, "FSION_CONFIG_DIR")) |configured| return configured;
     if (is_windows) {
         const appdata = daemon.getEnvVal(env_block, "APPDATA") orelse return null;
         defer common.osFree(appdata);
         return joinPath(appdata, "fsion");
     }
-    const home = daemon.getEnvVal(env_block, "HOME") orelse return null;
-    defer common.osFree(home);
     if (common.is_macos) {
+        const home = homeDirectory(env_block) orelse return null;
+        defer common.osFree(home);
         const base = joinPath(home, "Library");
         defer common.osFree(base);
         const support = joinPath(base, "Application Support");
@@ -108,8 +123,10 @@ fn defaultConfigDir(env_block: EnvSlice) ?[]u8 {
     }
     if (daemon.getEnvVal(env_block, "XDG_CONFIG_HOME")) |xdg| {
         defer common.osFree(xdg);
-        return joinPath(xdg, "fsion");
+        if (xdg.len > 0 and xdg[0] == '/') return joinPath(xdg, "fsion");
     }
+    const home = homeDirectory(env_block) orelse return null;
+    defer common.osFree(home);
     const dot_dir = joinPath(home, ".config");
     defer common.osFree(dot_dir);
     return joinPath(dot_dir, "fsion");
@@ -123,7 +140,7 @@ fn defaultCacheDir(env_block: EnvSlice) ?[]u8 {
         base = daemon.getEnvVal(env_block, "LOCALAPPDATA");
     } else if (daemon.getEnvVal(env_block, "XDG_CACHE_HOME")) |xdg| {
         base = xdg;
-    } else if (daemon.getEnvVal(env_block, "HOME")) |home| {
+    } else if (homeDirectory(env_block)) |home| {
         defer common.osFree(home);
         const dot = joinPath(home, ".cache");
         defer common.osFree(dot);

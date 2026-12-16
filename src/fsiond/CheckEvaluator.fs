@@ -64,7 +64,7 @@ let evaluateCheck
                 | Some (referenceBlock, rewrittenSource) ->
                     changeCompilerDirectory claimed session prepared.ScriptDirectory
                     session.EvalInteraction(referenceBlock, "fsion-nuget-refs.fsx")
-                    splitInteractions rewrittenSource scriptName
+                    splitInteractions request.Defines rewrittenSource scriptName
                     |> Array.map (fun chunk -> chunk, scriptName)
                 | None when missingTopLevelFile ->
                     changeCompilerDirectory claimed session request.WorkingDirectory
@@ -74,7 +74,7 @@ let evaluateCheck
                         if request.Mode = "file" then prepared.ScriptDirectory else request.WorkingDirectory
 
                     changeCompilerDirectory claimed session directory
-                    splitInteractions (defaultArg prepared.LoadedText "") scriptName
+                    splitInteractions request.Defines (defaultArg prepared.LoadedText "") scriptName
                     |> Array.map (fun chunk -> chunk, scriptName)
 
             match

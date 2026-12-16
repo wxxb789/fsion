@@ -193,6 +193,34 @@ pub fn readFileAlloc(path: []const u8, max_bytes: usize) ?[]u8 {
     return common.dupBytes(out.slice());
 }
 
+pub fn accountHomeDirectory() ?[]u8 {
+    if (is_macos) {
+        const entry = std.c.getpwuid(std.c.getuid()) orelse return null;
+        const directory = entry.dir orelse return null;
+        return common.dupBytes(std.mem.span(directory));
+    }
+
+    const uid = std.os.linux.getuid();
+    const passwd = readFileAlloc("/etc/passwd", 1024 * 1024) orelse return null;
+    defer common.osFree(passwd);
+    var lines = std.mem.splitScalar(u8, passwd, '\n');
+
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ':');
+        _ = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        const uid_text = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        const directory = fields.next() orelse continue;
+        const parsed = std.fmt.parseInt(u32, uid_text, 10) catch continue;
+
+        if (parsed == uid and directory.len > 0) return common.dupBytes(directory);
+    }
+
+    return null;
+}
+
 pub fn getEnvNonEmpty(env_block: [:null]const ?[*:0]const u8, name: []const u8) ?[]const u8 {
     for (env_block) |maybe_entry| {
         const entry = maybe_entry orelse break;

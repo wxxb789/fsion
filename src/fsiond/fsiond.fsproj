@@ -3,7 +3,7 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>fsiond</AssemblyName>
     <RootNamespace>Fsiond</RootNamespace>
-    <RollForward>LatestMajor</RollForward>
+    <RollForward>Major</RollForward>
     <GarbageCollectionAdaptationMode>1</GarbageCollectionAdaptationMode>
   </PropertyGroup>
   <ItemGroup>

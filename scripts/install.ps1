@@ -7,6 +7,8 @@
 #   -InstallDir <path>  install root; the version is appended (default: %LOCALAPPDATA%\fsion)
 #   -NoPathUpdate       do not add the install directory to the user PATH
 #   -ReleaseBaseUrl <url>  release download root (default: https://github.com/<repo>/releases/download)
+#
+# Environment overrides: FSION_VERSION, FSION_INSTALL_DIR (parameters win when both are set).
 param(
     [string]$Version = "",
     [string]$InstallDir = "",
@@ -15,102 +17,143 @@ param(
     [switch]$NoPathUpdate
 )
 
-$ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+& {
+    $ErrorActionPreference = "Stop"
+    $ProgressPreference = "SilentlyContinue"
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-function Fail([string]$Message) {
-    throw "fsion install: $Message"
-}
-
-$architecture = $env:PROCESSOR_ARCHITECTURE
-switch ($architecture) {
-    "AMD64" { $arch = "x64" }
-    "ARM64" { $arch = "arm64" }
-    default { Fail "unsupported processor architecture: $architecture" }
-}
-
-if ([string]::IsNullOrWhiteSpace($Version)) {
-    $latest = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest" -UseBasicParsing
-    if ($null -eq $latest -or [string]::IsNullOrWhiteSpace($latest.tag_name)) {
-        Fail "could not resolve the latest release for $Repository"
+    function Fail([string]$Message) {
+        throw "fsion install: $Message"
     }
-    $Version = $latest.tag_name
-}
 
-$Version = $Version -replace "^v", ""
-$asset = "fsion-windows-$arch-net10.0.zip"
-$releaseBase = if ([string]::IsNullOrWhiteSpace($ReleaseBaseUrl)) {
-    if ([string]::IsNullOrWhiteSpace($env:FSION_RELEASE_BASE_URL)) {
-        "https://github.com/$Repository/releases/download"
-    } else {
-        $env:FSION_RELEASE_BASE_URL
+    $architecture = $env:PROCESSOR_ARCHITECTURE
+    switch ($architecture) {
+        "AMD64" { $arch = "x64" }
+        "ARM64" { $arch = "arm64" }
+        default { Fail "unsupported processor architecture: $architecture" }
     }
-} else {
-    $ReleaseBaseUrl
-}
-$releaseUrl = "$releaseBase/v$Version"
-$installRoot = if ([string]::IsNullOrWhiteSpace($InstallDir)) {
-    Join-Path $env:LOCALAPPDATA "fsion"
-} else {
-    $InstallDir
-}
-$installDir = Join-Path $installRoot $Version
-$tempDir = Join-Path ([IO.Path]::GetTempPath()) ("fsion-install-" + [Guid]::NewGuid().ToString("N"))
 
-try {
-    New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
-    $archive = Join-Path $tempDir $asset
-    $sums = Join-Path $tempDir "SHA256SUMS.txt"
+    if ([string]::IsNullOrWhiteSpace($Version) -and -not [string]::IsNullOrWhiteSpace($env:FSION_VERSION)) {
+        $Version = $env:FSION_VERSION
+    }
+    if ([string]::IsNullOrWhiteSpace($InstallDir) -and -not [string]::IsNullOrWhiteSpace($env:FSION_INSTALL_DIR)) {
+        $InstallDir = $env:FSION_INSTALL_DIR
+    }
 
-    Write-Host "Downloading $asset from $releaseUrl..."
-    Invoke-WebRequest -Uri "$releaseUrl/$asset" -OutFile $archive -UseBasicParsing
-    Invoke-WebRequest -Uri "$releaseUrl/SHA256SUMS.txt" -OutFile $sums -UseBasicParsing
-
-    $expected = $null
-    foreach ($line in Get-Content -Path $sums) {
-        $parts = $line -split "\s+", 2
-        if ($parts.Length -eq 2 -and ($parts[1] -eq $asset -or $parts[1] -eq "*$asset")) {
-            $expected = $parts[0]
-            break
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        $latest = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest" -UseBasicParsing
+        if ($null -eq $latest -or [string]::IsNullOrWhiteSpace($latest.tag_name)) {
+            Fail "could not resolve the latest release for $Repository"
         }
-    }
-    if ([string]::IsNullOrWhiteSpace($expected)) {
-        Fail "SHA256SUMS.txt has no entry for $asset"
+        $Version = $latest.tag_name
     }
 
-    $actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $expected.ToLowerInvariant()) {
-        Fail "SHA-256 mismatch for ${asset}: expected $expected, got $actual"
+    $Version = $Version -replace "^v", ""
+    $asset = "fsion-win-$arch-net10.0.zip"
+    $releaseBase = if ([string]::IsNullOrWhiteSpace($ReleaseBaseUrl)) {
+        if ([string]::IsNullOrWhiteSpace($env:FSION_RELEASE_BASE_URL)) {
+            "https://github.com/$Repository/releases/download"
+        } else {
+            $env:FSION_RELEASE_BASE_URL
+        }
+    } else {
+        $ReleaseBaseUrl
     }
-
-    New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-    Expand-Archive -Path $archive -DestinationPath $installDir -Force
-
-    $client = Join-Path $installDir "fsion.exe"
-    $daemon = Join-Path $installDir "fsiond.exe"
-    if (-not (Test-Path $client)) { Fail "extracted bundle is missing fsion.exe" }
-    if (-not (Test-Path $daemon)) { Fail "extracted bundle is missing fsiond.exe" }
-
-    & $client --version | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Fail "installed fsion did not start; check the .NET runtime (10 or newer)"
+    $releaseUrl = "$releaseBase/v$Version"
+    $installRoot = if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+        Join-Path $env:LOCALAPPDATA "fsion"
+    } else {
+        $InstallDir
     }
+    $installRoot = [IO.Path]::GetFullPath($installRoot)
+    $installDir = Join-Path $installRoot $Version
+    $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("fsion-install-" + [Guid]::NewGuid().ToString("N"))
 
-    if (-not $NoPathUpdate) {
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if ($null -eq $userPath) { $userPath = "" }
-        $entries = $userPath.Split(";") | Where-Object { $_ -ne "" }
-        if (-not ($entries -contains $installDir)) {
-            $updated = (@($entries) + $installDir) -join ";"
-            [Environment]::SetEnvironmentVariable("Path", $updated, "User")
+    try {
+        New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+        $archive = Join-Path $tempDir $asset
+        $sums = Join-Path $tempDir "SHA256SUMS.txt"
+
+        Write-Host "Downloading $asset from $releaseUrl..."
+        Invoke-WebRequest -Uri "$releaseUrl/$asset" -OutFile $archive -UseBasicParsing
+        Invoke-WebRequest -Uri "$releaseUrl/SHA256SUMS.txt" -OutFile $sums -UseBasicParsing
+
+        $expected = $null
+        foreach ($line in Get-Content -Path $sums) {
+            $parts = $line -split "\s+", 2
+            if ($parts.Length -eq 2 -and ($parts[1] -eq $asset -or $parts[1] -eq "*$asset")) {
+                $expected = $parts[0]
+                break
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($expected)) {
+            Fail "SHA256SUMS.txt has no entry for $asset"
+        }
+
+        $actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected.ToLowerInvariant()) {
+            Fail "SHA-256 mismatch for ${asset}: expected $expected, got $actual"
+        }
+
+        New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+        Expand-Archive -Path $archive -DestinationPath $installDir -Force
+
+        $client = Join-Path $installDir "fsion.exe"
+        $daemon = Join-Path $installDir "fsiond.exe"
+        if (-not (Test-Path $client)) { Fail "extracted bundle is missing fsion.exe" }
+        if (-not (Test-Path $daemon)) { Fail "extracted bundle is missing fsiond.exe" }
+
+        & $client --version | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Fail "installed fsion did not start; run '$client daemon doctor' for details"
+        }
+
+        if (-not $NoPathUpdate) {
+            $environmentKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+            if ($null -eq $environmentKey) {
+                Fail "could not open the user Environment registry key"
+            }
+            try {
+                $rawPath = [string]$environmentKey.GetValue(
+                    "Path",
+                    "",
+                    [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+                )
+                $kind = [Microsoft.Win32.RegistryValueKind]::String
+                try {
+                    $kind = $environmentKey.GetValueKind("Path")
+                } catch {
+                    $kind = [Microsoft.Win32.RegistryValueKind]::String
+                }
+
+                $rootTrimmed = $installRoot.TrimEnd("\")
+                $entries = @($rawPath.Split(";") | Where-Object {
+                    if ([string]::IsNullOrWhiteSpace($_)) { return $false }
+                    $entry = $_.TrimEnd("\")
+                    return -not (
+                        $entry -ieq $rootTrimmed -or
+                        $entry.StartsWith($rootTrimmed + "\", [StringComparison]::OrdinalIgnoreCase)
+                    )
+                })
+                $updated = (@($installDir) + $entries) -join ";"
+                $preservedKind = if ($kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+                    [Microsoft.Win32.RegistryValueKind]::ExpandString
+                } else {
+                    [Microsoft.Win32.RegistryValueKind]::String
+                }
+                $environmentKey.SetValue("Path", $updated, $preservedKind)
+            } finally {
+                $environmentKey.Dispose()
+            }
+
+            $env:Path = "$installDir;$env:Path"
             Write-Host "Added $installDir to the user PATH (open a new shell to use it)."
         }
-        $env:Path = "$installDir;$env:Path"
-    }
 
-    Write-Host "Installed fsion $Version in $installDir"
-} finally {
-    if (Test-Path $tempDir) {
-        Remove-Item -Recurse -Force $tempDir -ErrorAction SilentlyContinue
+        Write-Host "Installed fsion $Version in $installDir"
+    } finally {
+        if (Test-Path $tempDir) {
+            Remove-Item -Recurse -Force $tempDir -ErrorAction SilentlyContinue
+        }
     }
 }

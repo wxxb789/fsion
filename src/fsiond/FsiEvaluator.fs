@@ -237,7 +237,7 @@ let private mayMutateCompilerDirectory (text: string) =
 // `SEMICOLON_SEMICOLON` tokens outside strings/comments/backtick identifiers/inactive `#if` blocks
 // and outside interpolated `{...}` holes, closing/reopening any active `#if` scopes across chunk
 // boundaries and preserving exact diagnostic line and column numbers.
-let internal splitInteractions (source: string) (scriptName: string) : string[] =
+let internal splitInteractions (defines: string[]) (source: string) (scriptName: string) : string[] =
     if
         source.IndexOf(";;", StringComparison.Ordinal) < 0
         && not (source.TrimStart().StartsWith(";", StringComparison.Ordinal))
@@ -264,7 +264,7 @@ let internal splitInteractions (source: string) (scriptName: string) : string[] 
         let finalEnd = if length > curStart && source.[length - 1] = '\r' then length - 1 else length
         lineEnds.Add finalEnd
 
-        let tokenizer = FSharpSourceTokenizer([ "INTERACTIVE" ], Some scriptName, None)
+        let tokenizer = FSharpSourceTokenizer("INTERACTIVE" :: List.ofArray defines, Some scriptName, None)
         let mutable lexState = FSharpTokenizerLexState.Initial
         let mutable hashIfDepth = 0
         let mutable interpDepth = 0
@@ -718,7 +718,7 @@ let evaluate
     let mutable typesBeforeCurrentEval = 0
 
     let evalCode (code: string) (scriptName: string) (normalizeWindowsHeader: bool) =
-        let chunks = splitInteractions code scriptName
+        let chunks = splitInteractions request.Defines code scriptName
 
         try
             for chunk in chunks do

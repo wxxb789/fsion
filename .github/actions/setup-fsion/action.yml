@@ -1,0 +1,133 @@
+name: Setup fsion
+description: Download, verify and install the fsion release bundle, then add it to GITHUB_PATH
+
+inputs:
+  version:
+    description: Release version to install (e.g. 0.2.0); empty or "latest" resolves the latest release
+    required: false
+    default: latest
+  repository:
+    description: GitHub repository that publishes the fsion release
+    required: false
+    default: wxxb789/fsion
+  token:
+    description: GitHub token used for the release lookup (avoids anonymous API rate limits)
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  fsion-path:
+    description: Absolute path of the installed fsion executable
+    value: ${{ steps.install.outputs.fsion-path }}
+  version:
+    description: Installed release version (without the leading v)
+    value: ${{ steps.install.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install fsion
+      id: install
+      shell: bash
+      env:
+        FSION_RELEASE_INPUT: ${{ inputs.version }}
+        FSION_RELEASE_REPO: ${{ inputs.repository }}
+        FSION_GITHUB_SERVER_URL: ${{ github.server_url }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        fetch_latest_release() {
+          if [ -n "${GH_TOKEN:-}" ] && [ "${FSION_GITHUB_SERVER_URL:-}" = "https://github.com" ]; then
+            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "$1"
+          else
+            curl -fsSL "$1"
+          fi
+        }
+
+        version="$FSION_RELEASE_INPUT"
+        if [ -z "$version" ] || [ "$version" = "latest" ]; then
+          tag="$(fetch_latest_release "https://api.github.com/repos/${FSION_RELEASE_REPO}/releases/latest" \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+          [ -n "$tag" ] || { echo "could not resolve the latest fsion release" >&2; exit 1; }
+          version="${tag#v}"
+        else
+          version="${version#v}"
+        fi
+
+        case "$RUNNER_OS" in
+          Linux) platform="linux" ;;
+          macOS) platform="osx" ;;
+          Windows) platform="win" ;;
+          *) echo "unsupported runner OS: $RUNNER_OS" >&2; exit 1 ;;
+        esac
+
+        case "$RUNNER_ARCH" in
+          X64) arch="x64" ;;
+          ARM64) arch="arm64" ;;
+          *) echo "unsupported runner architecture: $RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+
+        if [ "$platform" = "osx" ] && [ "$arch" = "x64" ]; then
+          echo "fsion does not publish macOS Intel (x64) archives; build from source instead" >&2
+          exit 1
+        fi
+
+        if [ "$platform" = "win" ]; then
+          asset="fsion-${platform}-${arch}-net10.0.zip"
+        else
+          asset="fsion-${platform}-${arch}-net10.0.tar.gz"
+        fi
+
+        release_url="https://github.com/${FSION_RELEASE_REPO}/releases/download/v${version}"
+        download_dir="${RUNNER_TEMP}/fsion-download-${version}"
+        install_dir="${RUNNER_TEMP}/fsion-${version}"
+        rm -rf "$download_dir" "$install_dir"
+        mkdir -p "$download_dir" "$install_dir"
+
+        curl -fsSL "${release_url}/${asset}" -o "${download_dir}/${asset}"
+        curl -fsSL "${release_url}/SHA256SUMS.txt" -o "${download_dir}/SHA256SUMS.txt"
+
+        expected="$(awk -v a="$asset" '$2 == a || $2 == "*" a { print $1 }' "${download_dir}/SHA256SUMS.txt")"
+        [ -n "$expected" ] || { echo "SHA256SUMS.txt has no entry for ${asset}" >&2; exit 1; }
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual="$(sha256sum "${download_dir}/${asset}" | awk '{print $1}')"
+        else
+          actual="$(shasum -a 256 "${download_dir}/${asset}" | awk '{print $1}')"
+        fi
+
+        if [ "$actual" != "$expected" ]; then
+          echo "SHA-256 mismatch for ${asset}: expected ${expected}, got ${actual}" >&2
+          exit 1
+        fi
+
+        case "$asset" in
+          *.zip)
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -q "${download_dir}/${asset}" -d "$install_dir"
+            else
+              tar -xf "${download_dir}/${asset}" -C "$install_dir"
+            fi
+            ;;
+          *)
+            tar -xzf "${download_dir}/${asset}" -C "$install_dir"
+            chmod +x "${install_dir}/fsion" "${install_dir}/fsiond"
+            ;;
+        esac
+
+        if [ "$platform" = "win" ]; then
+          fsion_path="${install_dir}/fsion.exe"
+          path_entry="$(cygpath -w "$install_dir" 2>/dev/null || printf '%s' "$install_dir")"
+        else
+          fsion_path="${install_dir}/fsion"
+          path_entry="$install_dir"
+        fi
+
+        [ -x "$fsion_path" ] || { echo "fsion executable missing after extraction" >&2; exit 1; }
+        "$fsion_path" --version
+
+        printf '%s\n' "$path_entry" >> "$GITHUB_PATH"
+        {
+          echo "fsion-path=$fsion_path"
+          echo "version=$version"
+        } >> "$GITHUB_OUTPUT"

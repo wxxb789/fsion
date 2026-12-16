@@ -3,6 +3,7 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>fsiond</AssemblyName>
     <RootNamespace>Fsiond</RootNamespace>
+    <RollForward>Major</RollForward>
     <GarbageCollectionAdaptationMode>1</GarbageCollectionAdaptationMode>
   </PropertyGroup>
   <ItemGroup>
@@ -21,6 +22,7 @@
     <Compile Include="RuntimeGuards.fs" />
     <Compile Include="ProcessStateGate.fs" />
     <Compile Include="FsiEvaluator.fs" />
+    <Compile Include="CheckEvaluator.fs" />
     <Compile Include="SessionLifecycle.fs" />
     <Compile Include="SessionPool.fs" />
     <Compile Include="SessionHost.fs" />

@@ -29,18 +29,23 @@ let private normalizePackage (text: string) =
     |> String.concat ", "
     |> fun value -> value.ToLowerInvariant()
 
-let private parsingOptions (scriptName: string) =
+let private parsingOptions (scriptName: string) (defines: string array) =
     { FSharpParsingOptions.Default with
         SourceFiles = [| scriptName |]
-        ConditionalDefines = [ "INTERACTIVE" ]
+        ConditionalDefines = "INTERACTIVE" :: List.ofArray defines
         IsInteractive = true
         IsExe = true }
 
 // Only a leading, unconditional run of plain `#r "nuget:"` directives is rewritten.
 // Anything after another directive or a declaration keeps FSI's own resolution order.
-let private leadingPackageDirectives (checker: FSharpChecker) (scriptName: string) (source: string) : Directive list option =
+let private leadingPackageDirectives
+    (checker: FSharpChecker)
+    (scriptName: string)
+    (defines: string array)
+    (source: string)
+    : Directive list option =
     let parsed =
-        checker.ParseFile(scriptName, SourceText.ofString source, parsingOptions scriptName)
+        checker.ParseFile(scriptName, SourceText.ofString source, parsingOptions scriptName defines)
         |> Async.RunSynchronously
 
     if parsed.ParseHadErrors then
@@ -300,11 +305,12 @@ let prepare
     (source: string)
     (includeDirectory: string)
     (scriptName: string)
+    (defines: string array)
     : Plan option =
     if source.IndexOf("nuget:", StringComparison.OrdinalIgnoreCase) < 0 then
         None
     else
-        match leadingPackageDirectives checker scriptName source with
+        match leadingPackageDirectives checker scriptName defines source with
         | None -> None
         | Some directives ->
             let packages = directives |> List.map (fun directive -> directive.Normalized) |> List.distinct

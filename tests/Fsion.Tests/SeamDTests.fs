@@ -44,7 +44,7 @@ let private execute (directory: string) (source: string) =
           Reset = false
           TimeoutMs = 30000
           PreludePath = None
-          NoPrelude = true }
+          NoPrelude = true; Defines = [||]; CheckOnly = false }
 
 let private expectExecuted (payload: byte[] option) (expected: string) =
     match payload with

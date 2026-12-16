@@ -1,3 +1,4 @@
+const std = @import("std");
 const common = @import("common.zig");
 const protocol = @import("protocol.zig");
 const Buf = common.Buf;
@@ -73,6 +74,78 @@ pub fn formatExecutionResultWithId(out: *Buf, id: ?[]const u8, elapsed_ms: f64, 
 
 pub fn formatExecutionResult(out: *Buf, elapsed_ms: f64, res: protocol.ExecutionResult) void {
     formatExecutionResultWithId(out, null, elapsed_ms, res);
+}
+
+pub fn formatStatusInfo(out: *Buf, s: protocol.StatusInfo) void {
+    out.bytes("{\"running\":true,\"pid\":");
+    out.appendI64(s.pid);
+    out.bytes(",\"endpoint\":");
+    appendJsonString(out, s.endpoint);
+    out.bytes(",\"uptimeMs\":");
+    out.appendI64(s.uptime_ms);
+    out.bytes(",\"idleMs\":");
+    out.appendI64(s.idle_ms);
+    out.bytes(",\"executed\":");
+    out.appendI64(s.executed);
+    out.bytes(",\"warm\":");
+    out.bytes(if (s.warm) "true" else "false");
+    out.bytes(",\"protocolVersion\":");
+    out.appendI64(s.protocol_version);
+    out.bytes(",\"targetFramework\":");
+    appendJsonString(out, s.target_framework);
+    out.bytes(",\"buildFingerprint\":");
+    appendJsonString(out, s.build_fingerprint);
+    out.bytes(",\"poolSize\":");
+    out.appendI64(s.pool_size);
+    out.bytes(",\"idleTtlMinutes\":");
+    out.appendFloatCompact(s.idle_ttl_minutes);
+    out.bytes(",\"sessionTtlMinutes\":");
+    out.appendFloatCompact(s.session_ttl_minutes);
+    out.bytes(",\"generationId\":");
+    appendJsonString(out, s.generation_id);
+    out.u8Val('}');
+}
+
+pub fn formatStatusNotRunning(out: *Buf, endpoint: []const u8) void {
+    out.bytes("{\"running\":false,\"endpoint\":");
+    appendJsonString(out, endpoint);
+    out.u8Val('}');
+}
+
+/// Minimal `"key": "value"` scanner for the generated fsiond.runtimeconfig.json.
+/// Returns a slice into `doc`; escaped or unterminated strings return null.
+pub fn findJsonStringField(doc: []const u8, key: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < doc.len) {
+        if (doc[i] != '"') {
+            i += 1;
+            continue;
+        }
+        const name_start = i + 1;
+        var j = name_start;
+        while (j < doc.len and doc[j] != '"') {
+            if (doc[j] == '\\') return null;
+            j += 1;
+        }
+        if (j >= doc.len) return null;
+        const name = doc[name_start..j];
+        i = j + 1;
+        if (!std.mem.eql(u8, name, key)) continue;
+        while (i < doc.len and (doc[i] == ' ' or doc[i] == '\t' or doc[i] == '\r' or doc[i] == '\n')) i += 1;
+        if (i >= doc.len or doc[i] != ':') continue;
+        i += 1;
+        while (i < doc.len and (doc[i] == ' ' or doc[i] == '\t' or doc[i] == '\r' or doc[i] == '\n')) i += 1;
+        if (i >= doc.len or doc[i] != '"') return null;
+        i += 1;
+        const value_start = i;
+        while (i < doc.len and doc[i] != '"') {
+            if (doc[i] == '\\') return null;
+            i += 1;
+        }
+        if (i >= doc.len) return null;
+        return doc[value_start..i];
+    }
+    return null;
 }
 
 pub const BatchItem = struct {
@@ -242,11 +315,11 @@ const Parser = struct {
 
     fn parseBool(self: *Parser) ?bool {
         self.skipWs();
-        if (self.pos + 4 <= self.s.len and @import("std").mem.eql(u8, self.s[self.pos .. self.pos + 4], "true")) {
+        if (self.pos + 4 <= self.s.len and std.mem.eql(u8, self.s[self.pos .. self.pos + 4], "true")) {
             self.pos += 4;
             return true;
         }
-        if (self.pos + 5 <= self.s.len and @import("std").mem.eql(u8, self.s[self.pos .. self.pos + 5], "false")) {
+        if (self.pos + 5 <= self.s.len and std.mem.eql(u8, self.s[self.pos .. self.pos + 5], "false")) {
             self.pos += 5;
             return false;
         }
@@ -255,7 +328,7 @@ const Parser = struct {
 
     fn parseNull(self: *Parser) bool {
         self.skipWs();
-        if (self.pos + 4 <= self.s.len and @import("std").mem.eql(u8, self.s[self.pos .. self.pos + 4], "null")) {
+        if (self.pos + 4 <= self.s.len and std.mem.eql(u8, self.s[self.pos .. self.pos + 4], "null")) {
             self.pos += 4;
             return true;
         }
@@ -392,7 +465,6 @@ const Parser = struct {
 };
 
 pub fn parseBatchLine(line: []const u8) BatchParseResult {
-    const std = @import("std");
     var p = Parser{ .s = line };
     if (p.peek() != '{') return .{ .err = "batch request must be a JSON object" };
     p.pos += 1;

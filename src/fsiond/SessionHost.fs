@@ -9,6 +9,7 @@ open System.Threading
 open System.Threading.Tasks
 open Fsion.Protocol
 open Fsiond.Ambient
+open Fsiond.CheckEvaluator
 open Fsiond.FsiEvaluator
 open Fsiond.GlobalHooks
 open Fsiond.HandleTracker
@@ -395,12 +396,18 @@ type SessionHost(options: SessionHostOptions) =
 
                                     let exitCode, diagnostics =
                                         try
-                                            evaluate claimed request prepared outWriter errWriter runCts.Token
+                                            withConditionalDefines claimed.Session.Value request.Defines (fun () ->
+                                                if request.CheckOnly then
+                                                    evaluateCheck claimed request prepared errWriter runCts.Token
+                                                else
+                                                    evaluate claimed request prepared outWriter errWriter runCts.Token)
                                         finally
                                             endTaintTurn ()
 
                                     evaluateMs <- Stopwatch.GetElapsedTime(evaluateStarted).TotalMilliseconds
-                                    Interlocked.Increment(&executed.contents) |> ignore
+
+                                    if not request.CheckOnly then
+                                        Interlocked.Increment(&executed.contents) |> ignore
 
                                     { ExitCode = exitCode
                                       StandardOut = outWriter.SafeText()

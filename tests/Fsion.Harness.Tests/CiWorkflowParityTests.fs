@@ -707,3 +707,29 @@ type TimeoutMutationTests() =
                   "    uses: ./.github/workflows/release.yml" ]
 
         Assert.Empty(timeoutProblems (parseDocument text))
+
+type CompositeActionTests() =
+    [<Fact>]
+    member _.SetupFsionActionIsACompositeThatExportsItsInstallDirectory() =
+        let path =
+            Path.Combine(repositoryRoot, ".github", "actions", "setup-fsion", "action.yml")
+
+        let root = File.ReadAllText path |> parseDocument |> mapping
+        let runs = root |> requiredChild "runs" |> mapping
+        Assert.Equal("composite", runs |> requiredChild "using" |> scalar)
+
+        let steps = runs |> requiredChild "steps" |> sequenceOf
+        Assert.NotEmpty steps
+
+        let mutable exported = false
+
+        for step in steps do
+            let stepMap = mapping step
+            Assert.True((child "shell" stepMap).IsSome, "composite run steps require a shell")
+
+            match child "run" stepMap with
+            | Some node when (scalar node).Contains("GITHUB_PATH", StringComparison.Ordinal) -> exported <- true
+            | Some _ -> ()
+            | None -> failwith "setup-fsion steps must run commands"
+
+        Assert.True(exported, "setup-fsion must append its install directory to GITHUB_PATH")

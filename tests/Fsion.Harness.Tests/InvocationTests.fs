@@ -57,8 +57,30 @@ type PackageArgumentTests() =
               "--self-contained"; "false"
               "-p:PublishReadyToRun=true"
               "-o"; "stage" ],
-            Package.publishArguments repositoryRoot "net10.0" "win-x64" "stage"
+            Package.publishArguments repositoryRoot "net10.0" "win-x64" "stage" true
         )
+
+    [<Fact>]
+    member _.CrossArchitecturePublishDisablesReadyToRun() =
+        let project = Path.Combine(repositoryRoot, "src", "fsiond", "fsiond.fsproj")
+
+        Assert.Contains(
+            "-p:PublishReadyToRun=false",
+            Package.publishArguments repositoryRoot "net10.0" "win-arm64" "stage" false
+        )
+
+        Assert.Contains(
+            project,
+            Package.publishArguments repositoryRoot "net10.0" "win-arm64" "stage" false
+        )
+
+    [<Fact>]
+    member _.ArchiveNamesUseCanonicalRuntimeIdentifiers() =
+        Assert.Equal("fsion-win-x64-net10.0.zip", Package.archiveName "win-x64" "net10.0")
+        Assert.Equal("fsion-win-arm64-net10.0.zip", Package.archiveName "win-arm64" "net10.0")
+        Assert.Equal("fsion-linux-x64-net10.0.tar.gz", Package.archiveName "linux-x64" "net10.0")
+        Assert.Equal("fsion-linux-arm64-net10.0.tar.gz", Package.archiveName "linux-arm64" "net10.0")
+        Assert.Equal("fsion-osx-arm64-net10.0.tar.gz", Package.archiveName "osx-arm64" "net10.0")
 
     [<Fact>]
     member _.BundleReadmeNamesBothBinariesAndTheRuntime() =

@@ -237,7 +237,7 @@ let private mayMutateCompilerDirectory (text: string) =
 // `SEMICOLON_SEMICOLON` tokens outside strings/comments/backtick identifiers/inactive `#if` blocks
 // and outside interpolated `{...}` holes, closing/reopening any active `#if` scopes across chunk
 // boundaries and preserving exact diagnostic line and column numbers.
-let private splitInteractions (source: string) (scriptName: string) : string[] =
+let internal splitInteractions (defines: string[]) (source: string) (scriptName: string) : string[] =
     if
         source.IndexOf(";;", StringComparison.Ordinal) < 0
         && not (source.TrimStart().StartsWith(";", StringComparison.Ordinal))
@@ -264,7 +264,7 @@ let private splitInteractions (source: string) (scriptName: string) : string[] =
         let finalEnd = if length > curStart && source.[length - 1] = '\r' then length - 1 else length
         lineEnds.Add finalEnd
 
-        let tokenizer = FSharpSourceTokenizer([ "INTERACTIVE" ], Some scriptName, None)
+        let tokenizer = FSharpSourceTokenizer("INTERACTIVE" :: List.ofArray defines, Some scriptName, None)
         let mutable lexState = FSharpTokenizerLexState.Initial
         let mutable hashIfDepth = 0
         let mutable interpDepth = 0
@@ -451,7 +451,7 @@ let private evaluateUserPrelude
             session.EvalInteraction("#cd @\"" + Prelude.escapeVerbatim directory + "\"")
 
             let managedAssemblies =
-                match NugetCache.prepare session.InteractiveChecker logPath text directory path with
+                match NugetCache.prepare session.InteractiveChecker logPath text directory path [||] with
                 | Some plan ->
                     session.EvalInteraction(NugetCache.referenceBlock plan, "fsion-prelude-refs.fsx")
                     session.EvalInteraction(plan.RewrittenSource, path)
@@ -635,7 +635,7 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
             let directiveSource =
                 if request.Mode = "file" && sourceExists then sourcePath else sourceName
 
-            NugetCache.prepare checker logPath text scriptDirectory directiveSource
+            NugetCache.prepare checker logPath text scriptDirectory directiveSource request.Defines
             |> Option.map (fun plan -> NugetCache.referenceBlock plan, plan.RewrittenSource, plan.ReferencedAssemblies)
         | _ -> None
 
@@ -646,6 +646,38 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
       LoadedText = loadedText
       Rewritten = rewritten |> Option.map (fun (block, source, _) -> block, source)
       ManagedAssemblies = rewritten |> Option.map (fun (_, _, paths) -> paths) |> Option.defaultValue [] }
+
+let internal changeCompilerDirectory (claimed: WarmSession) (session: FsiEvaluationSession) (directory: string) =
+    if not (String.Equals(claimed.CompilerDirectory, directory, StringComparison.Ordinal)) then
+        match claimed.SetCompilerDirectory with
+        | Some setDirectory when Path.IsPathFullyQualified directory && Directory.Exists directory -> setDirectory directory
+        | _ -> session.EvalInteraction("#cd @\"" + Prelude.escapeVerbatim directory + "\"")
+
+        claimed.CompilerDirectory <- directory
+
+let internal typecheckChunks
+    (session: FsiEvaluationSession)
+    (chunks: (string * string)[])
+    (missingTopLevelFile: bool)
+    (cancellationToken: CancellationToken)
+    : ScriptDiagnostic[] option =
+    tryRunTypecheckOnly session (fun () ->
+        chunks
+        |> Array.collect (fun (chunk, name) ->
+            let _, diagnostics =
+                session.EvalInteractionNonThrowing(chunk, name, cancellationToken = cancellationToken)
+
+            diagnostics
+            |> Array.map (fun diagnostic ->
+                let mapped = scriptDiagnostic diagnostic
+
+                if missingTopLevelFile && mapped.File = "stdin" && mapped.StartLine = 1 then
+                    { mapped with StartLine = 0; EndLine = 0 }
+                else
+                    mapped)))
+    |> Option.map (fun diagnostics ->
+        diagnostics
+        |> Array.filter (fun diagnostic -> diagnostic.Number <> 971))
 
 let evaluate
     (claimed: WarmSession)
@@ -661,13 +693,7 @@ let evaluate
     claimed.ExitedProperty.Value.SetValue(state, box false)
     claimed.ExitCodeProperty.Value.SetValue(state, box 0)
 
-    let changeDirectory (directory: string) =
-        if not (String.Equals(claimed.CompilerDirectory, directory, StringComparison.Ordinal)) then
-            match claimed.SetCompilerDirectory with
-            | Some setDirectory when Path.IsPathFullyQualified directory && Directory.Exists directory -> setDirectory directory
-            | _ -> session.EvalInteraction("#cd @\"" + Prelude.escapeVerbatim directory + "\"")
-
-            claimed.CompilerDirectory <- directory
+    let changeDirectory (directory: string) = changeCompilerDirectory claimed session directory
 
     let escapedSource = request.Source.Replace("\"", "\"\"")
     let mutable checkedSource = false
@@ -692,7 +718,7 @@ let evaluate
     let mutable typesBeforeCurrentEval = 0
 
     let evalCode (code: string) (scriptName: string) (normalizeWindowsHeader: bool) =
-        let chunks = splitInteractions code scriptName
+        let chunks = splitInteractions request.Defines code scriptName
 
         try
             for chunk in chunks do
@@ -792,23 +818,16 @@ let evaluate
 
             try
                 match
-                    tryRunTypecheckOnly session (fun () ->
-                        session.EvalInteractionNonThrowing(attemptedCode, attemptedScriptName))
+                    typecheckChunks
+                        session
+                        [| attemptedCode, attemptedScriptName |]
+                        missingTopLevelFile
+                        cancellationToken
                 with
                 | None -> [||]
-                | Some (_, diagnostics) ->
-                    let diagnostics =
-                        diagnostics |> Array.filter (fun diagnostic -> diagnostic.ErrorNumber <> 971)
-
-                    if diagnostics |> Array.exists (fun diagnostic -> diagnostic.Severity = FSharpDiagnosticSeverity.Error) then
+                | Some diagnostics ->
+                    if diagnostics |> Array.exists (fun diagnostic -> diagnostic.Severity = "error") then
                         diagnostics
-                        |> Array.map (fun diagnostic ->
-                            let mapped = scriptDiagnostic diagnostic
-
-                            if missingTopLevelFile && mapped.File = "stdin" && mapped.StartLine = 1 then
-                                { mapped with StartLine = 0; EndLine = 0 }
-                            else
-                                mapped)
                     else
                         [||]
             finally
@@ -848,3 +867,4 @@ let evaluate
                 1, compileDiagnostics ()
             else
                 1, [||]
+

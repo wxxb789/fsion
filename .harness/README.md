@@ -26,7 +26,7 @@ dotnet fsi build.fsx -- formal
 | `LocGuard.fs` | enforces `<= 1,000 LOC` cap on hand-written source files (skips generated/vendored/binary) |
 | `Test.fs`, `Gate.fs` | per-TFM `dotnet test --no-build`, check registry, human & `--json` (`schema_version: 1`) |
 | `Formal.fs` | pinned Quint + JDK 25 toolchain check, TLC model check, ITF reachability traces, mutation witnesses, ITF conformance replay |
-| `Package.fs`, `Cli.fs` | ReadyToRun bundle + smoke test + `.harness/` exclusion; CLI dispatch |
+| `Package.fs`, `Cli.fs` | ReadyToRun host bundle, cross-arch archive legs, extracted-archive smoke test + `.harness/` exclusion; CLI dispatch |
 | `tests/Fsion.Harness.Tests` | xUnit harness tests + YamlDotNet CI-parity and SHA-pinning proofs |
 
 ## Groups, Statuses & Exit Codes
@@ -37,6 +37,14 @@ dotnet fsi build.fsx -- formal
   Any non-required `SKIP` emits `GATE: PASS (partial: <ids>)`.
 - **Exit codes**: `0` pass / `--help` / `--list`, `1` check failure, `2` invalid flags/group.
 - **No waivers**: committed waivers are absent; `Package.fs` rejects `.harness/` in bundles.
+
+## Packaging
+
+- `package` publishes the host RID with ReadyToRun and cross-arch RIDs (`win-arm64`, `linux-arm64`) with ReadyToRun off and `--skip-smoke-test`; the host bundle always runs the extracted-archive smoke test. Archives keep the canonical RID
+  (`fsion-<rid>-<tfm>.zip|.tar.gz`, `fsion`/`fsiond` at the root), which both mise and the existing v0.2.0 release assets accept.
+- The smoke test extracts the produced archive into a fresh temp directory outside the repo and runs from an unrelated `cwd` with `FSIOND_PATH` unset; runtime-only checks are mandatory and the
+  cold `#r "nuget:"` check runs only with `FSION_PACKAGE_NUGET_SMOKE=1`. It asserts
+  `"rollForward": "Major"` in `fsiond.runtimeconfig.json`.
 
 ## Formal Verification
 

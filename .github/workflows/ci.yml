@@ -64,7 +64,18 @@ jobs:
       - name: Package and verify the host bundle (net10.0)
         if: matrix.tfm == 'net10.0'
         shell: bash
-        run: dotnet fsi build.fsx -- package --framework net10.0
+        env:
+          OS_NAME: ${{ matrix.os }}
+        run: |
+          dotnet fsi build.fsx -- package --framework net10.0
+          if [ "$OS_NAME" != "macos-latest" ]; then
+            if [ "$OS_NAME" = "windows-latest" ]; then
+              rid="win-arm64"
+            else
+              rid="linux-arm64"
+            fi
+            dotnet fsi build.fsx -- package --framework net10.0 --runtime "$rid" --skip-smoke-test
+          fi
 
       - name: Upload distribution archive
         if: matrix.tfm == 'net10.0'

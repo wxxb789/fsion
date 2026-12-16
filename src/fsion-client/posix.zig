@@ -31,6 +31,7 @@ extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, en
 extern "c" fn nanosleep(req: *const std.posix.timespec, rem: ?*std.posix.timespec) i32;
 extern "c" fn clock_gettime(clk_id: i32, tp: *std.posix.timespec) i32;
 extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) i32;
+extern "c" fn realpath(path: [*:0]const u8, resolved_path: [*]u8) ?[*:0]u8;
 extern "c" fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const anyopaque, optlen: u32) i32;
 
 pub fn nowNs() i64 {
@@ -149,6 +150,75 @@ pub fn readAllStdin() []u8 {
         return out.data[3..out.len];
     }
     return out.data[0..out.len];
+}
+
+pub fn readFileAlloc(path: []const u8, max_bytes: usize) ?[]u8 {
+    var z: [4096]u8 = undefined;
+    if (path.len + 1 > z.len) return null;
+    @memcpy(z[0..path.len], path);
+    z[path.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(&z);
+    var fd: i32 = undefined;
+    if (is_linux) {
+        const rc: isize = @bitCast(std.os.linux.open(path_z, .{ .CLOEXEC = true }, 0));
+        if (rc < 0) return null;
+        fd = @intCast(rc);
+    } else {
+        fd = std.c.open(path_z, .{});
+        if (fd < 0) return null;
+    }
+    defer {
+        if (is_linux) {
+            _ = std.os.linux.close(fd);
+        } else {
+            _ = std.c.close(fd);
+        }
+    }
+    var out = Buf{};
+    defer out.deinit();
+    var tmp: [16384]u8 = undefined;
+    while (out.len <= max_bytes) {
+        const rc: isize = if (is_linux)
+            @bitCast(std.os.linux.read(fd, tmp[0..].ptr, tmp.len))
+        else
+            std.c.read(fd, tmp[0..].ptr, tmp.len);
+        if (rc < 0) {
+            if (isEintr(rc)) continue;
+            return null;
+        }
+        if (rc == 0) break;
+        out.bytes(tmp[0..@intCast(rc)]);
+    }
+    if (out.len > max_bytes) return null;
+    return common.dupBytes(out.slice());
+}
+
+pub fn accountHomeDirectory() ?[]u8 {
+    if (is_macos) {
+        const entry = std.c.getpwuid(std.c.getuid()) orelse return null;
+        const directory = entry.dir orelse return null;
+        return common.dupBytes(std.mem.span(directory));
+    }
+
+    const uid = std.os.linux.getuid();
+    const passwd = readFileAlloc("/etc/passwd", 1024 * 1024) orelse return null;
+    defer common.osFree(passwd);
+    var lines = std.mem.splitScalar(u8, passwd, '\n');
+
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ':');
+        _ = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        const uid_text = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        const directory = fields.next() orelse continue;
+        const parsed = std.fmt.parseInt(u32, uid_text, 10) catch continue;
+
+        if (parsed == uid and directory.len > 0) return common.dupBytes(directory);
+    }
+
+    return null;
 }
 
 pub fn getEnvNonEmpty(env_block: [:null]const ?[*:0]const u8, name: []const u8) ?[]const u8 {
@@ -290,20 +360,28 @@ pub fn getFullPath(path: []const u8) ?[]u8 {
     return common.dupBytes(out.slice());
 }
 
-pub fn getExeDirectory(out: []u8) ?[]const u8 {
+pub fn getExePath(out: []u8) ?[]const u8 {
     if (is_linux) {
         const rc: isize = @bitCast(std.os.linux.readlink("/proc/self/exe", out.ptr, out.len - 1));
         if (rc <= 0) return null;
-        var len: usize = @intCast(rc);
-        while (len > 0 and out[len - 1] != '/') len -= 1;
-        return out[0..len];
+        return out[0..@intCast(rc)];
     } else {
-        var sz: u32 = @intCast(out.len - 1);
+        var sz: u32 = @intCast(out.len);
         if (_NSGetExecutablePath(out.ptr, &sz) != 0) return null;
-        var len = std.mem.indexOfScalar(u8, out[0..out.len], 0) orelse return null;
-        while (len > 0 and out[len - 1] != '/') len -= 1;
-        return out[0..len];
+        if (std.mem.indexOfScalar(u8, out[0..out.len], 0) == null) return null;
+        var resolved: [4096]u8 = undefined;
+        if (realpath(@ptrCast(out.ptr), &resolved) == null) return null;
+        const rlen = std.mem.indexOfScalar(u8, resolved[0..], 0) orelse return null;
+        @memcpy(out[0..rlen], resolved[0..rlen]);
+        return out[0..rlen];
     }
+}
+
+pub fn getExeDirectory(out: []u8) ?[]const u8 {
+    const path = getExePath(out) orelse return null;
+    var len = path.len;
+    while (len > 0 and path[len - 1] != '/') len -= 1;
+    return out[0..len];
 }
 
 pub fn findDaemonBinary(env_block: [:null]const ?[*:0]const u8) ?[]u8 {

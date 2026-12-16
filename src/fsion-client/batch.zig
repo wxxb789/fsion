@@ -258,6 +258,9 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
         } else {
             frame.u8Val(0);
         }
+        frame.i32Le(@intCast(base_options.defines.len));
+        for (base_options.defines) |define| frame.str(define);
+        frame.u8Val(0);
         frame.patchFrameLen();
 
         var attempt: usize = 0;

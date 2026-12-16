@@ -19,8 +19,7 @@ $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 function Fail([string]$Message) {
-    Write-Error "fsion install: $Message"
-    exit 1
+    throw "fsion install: $Message"
 }
 
 $architecture = $env:PROCESSOR_ARCHITECTURE

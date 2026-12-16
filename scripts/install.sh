@@ -94,7 +94,6 @@ mkdir -p "$install_dir" || fail "could not create ${install_dir}"
 tar -xzf "${tmp_dir}/${asset}" -C "$install_dir" || fail "could not extract ${asset}"
 [ -x "${install_dir}/fsion" ] || fail "extracted bundle is missing fsion"
 [ -f "${install_dir}/fsiond" ] || fail "extracted bundle is missing fsiond"
-chmod +x "${install_dir}/fsion" "${install_dir}/fsiond" 2>/dev/null || true
 
 mkdir -p "$bin_dir" || fail "could not create ${bin_dir}"
 ln -sf "${install_dir}/fsion" "${bin_dir}/fsion" || fail "could not link fsion into ${bin_dir}"

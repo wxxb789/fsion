@@ -113,8 +113,8 @@ pub fn formatStatusNotRunning(out: *Buf, endpoint: []const u8) void {
 }
 
 /// Minimal `"key": "value"` scanner for the generated fsiond.runtimeconfig.json.
-/// Returns a slice into `doc`; escaped values are unescaped into `scratch`.
-pub fn findJsonStringField(doc: []const u8, key: []const u8, scratch: *Buf) ?[]const u8 {
+/// Returns a slice into `doc`; escaped or unterminated strings return null.
+pub fn findJsonStringField(doc: []const u8, key: []const u8) ?[]const u8 {
     var i: usize = 0;
     while (i < doc.len) {
         if (doc[i] != '"') {
@@ -124,7 +124,7 @@ pub fn findJsonStringField(doc: []const u8, key: []const u8, scratch: *Buf) ?[]c
         const name_start = i + 1;
         var j = name_start;
         while (j < doc.len and doc[j] != '"') {
-            if (doc[j] == '\\') j += 1;
+            if (doc[j] == '\\') return null;
             j += 1;
         }
         if (j >= doc.len) return null;
@@ -138,40 +138,12 @@ pub fn findJsonStringField(doc: []const u8, key: []const u8, scratch: *Buf) ?[]c
         if (i >= doc.len or doc[i] != '"') return null;
         i += 1;
         const value_start = i;
-        var escaped = false;
         while (i < doc.len and doc[i] != '"') {
-            if (doc[i] == '\\') {
-                escaped = true;
-                i += 2;
-            } else {
-                i += 1;
-            }
+            if (doc[i] == '\\') return null;
+            i += 1;
         }
-        if (i > doc.len) return null;
-        if (!escaped) return doc[value_start..i];
-        scratch.len = 0;
-        var k = value_start;
-        while (k < i) {
-            if (doc[k] != '\\') {
-                scratch.u8Val(doc[k]);
-                k += 1;
-                continue;
-            }
-            k += 1;
-            if (k >= i) break;
-            const esc = doc[k];
-            k += 1;
-            switch (esc) {
-                '"' => scratch.u8Val('"'),
-                '\\' => scratch.u8Val('\\'),
-                '/' => scratch.u8Val('/'),
-                'n' => scratch.u8Val('\n'),
-                'r' => scratch.u8Val('\r'),
-                't' => scratch.u8Val('\t'),
-                else => {},
-            }
-        }
-        return scratch.slice();
+        if (i >= doc.len) return null;
+        return doc[value_start..i];
     }
     return null;
 }

@@ -340,12 +340,10 @@ pub fn getExePath(out: []u8) ?[]const u8 {
     } else {
         var sz: u32 = @intCast(out.len);
         if (_NSGetExecutablePath(out.ptr, &sz) != 0) return null;
-        const len = std.mem.indexOfScalar(u8, out[0..out.len], 0) orelse return null;
-        out[len] = 0;
+        if (std.mem.indexOfScalar(u8, out[0..out.len], 0) == null) return null;
         var resolved: [4096]u8 = undefined;
         if (realpath(@ptrCast(out.ptr), &resolved) == null) return null;
         const rlen = std.mem.indexOfScalar(u8, resolved[0..], 0) orelse return null;
-        if (rlen > out.len) return null;
         @memcpy(out[0..rlen], resolved[0..rlen]);
         return out[0..rlen];
     }

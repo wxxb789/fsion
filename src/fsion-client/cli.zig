@@ -91,17 +91,14 @@ fn isDefineSymbol(symbol: []const u8) bool {
     return true;
 }
 
-fn appendDefine(options: *Options, symbol: []const u8) void {
-    const old_len = options.defines.len;
-    const raw = common.osAlloc((old_len + 1) * @sizeOf([]const u8));
-    const slots: [*][]const u8 = @ptrCast(@alignCast(raw.ptr));
-    if (old_len > 0) {
-        const old_bytes: [*]u8 = @ptrCast(@constCast(options.defines.ptr));
-        @memcpy(raw[0 .. old_len * @sizeOf([]const u8)], old_bytes[0 .. old_len * @sizeOf([]const u8)]);
-        common.osFree(old_bytes[0 .. old_len * @sizeOf([]const u8)]);
+fn appendDefine(options: *Options, symbol: []const u8, capacity: usize) void {
+    if (options.defines.len == 0) {
+        const raw = common.osAlloc(capacity * @sizeOf([]const u8));
+        options.defines = @as([*][]const u8, @ptrCast(@alignCast(raw.ptr)))[0..0];
     }
-    slots[old_len] = symbol;
-    options.defines = slots[0 .. old_len + 1];
+    const slots: [*][]const u8 = @ptrCast(@alignCast(@constCast(options.defines.ptr)));
+    slots[options.defines.len] = symbol;
+    options.defines = slots[0 .. options.defines.len + 1];
 }
 
 fn defineFromColonForm(arg: []const u8) ?[]const u8 {
@@ -156,7 +153,7 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             if (!isDefineSymbol(symbol)) {
                 outcome = .{ .err = concatErr("invalid conditional compilation symbol: ", symbol) };
             } else {
-                appendDefine(&options, symbol);
+                appendDefine(&options, symbol, argv.len);
                 index += 1;
             }
         } else if (std.mem.eql(u8, arg, "--pipe") and index + 1 < argv.len) {

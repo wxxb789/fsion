@@ -9,6 +9,7 @@ open System.Threading
 open System.Threading.Tasks
 open Fsion.Protocol
 open Fsiond.Ambient
+open Fsiond.CheckEvaluator
 open Fsiond.FsiEvaluator
 open Fsiond.GlobalHooks
 open Fsiond.HandleTracker

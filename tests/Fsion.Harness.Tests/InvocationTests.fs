@@ -75,12 +75,12 @@ type PackageArgumentTests() =
         )
 
     [<Fact>]
-    member _.ArchiveNamesUseMisePlatformVocabulary() =
-        Assert.Equal("fsion-windows-x64-net10.0.zip", Package.archiveName "win-x64" "net10.0")
-        Assert.Equal("fsion-windows-arm64-net10.0.zip", Package.archiveName "win-arm64" "net10.0")
+    member _.ArchiveNamesUseCanonicalRuntimeIdentifiers() =
+        Assert.Equal("fsion-win-x64-net10.0.zip", Package.archiveName "win-x64" "net10.0")
+        Assert.Equal("fsion-win-arm64-net10.0.zip", Package.archiveName "win-arm64" "net10.0")
         Assert.Equal("fsion-linux-x64-net10.0.tar.gz", Package.archiveName "linux-x64" "net10.0")
         Assert.Equal("fsion-linux-arm64-net10.0.tar.gz", Package.archiveName "linux-arm64" "net10.0")
-        Assert.Equal("fsion-macos-arm64-net10.0.tar.gz", Package.archiveName "osx-arm64" "net10.0")
+        Assert.Equal("fsion-osx-arm64-net10.0.tar.gz", Package.archiveName "osx-arm64" "net10.0")
 
     [<Fact>]
     member _.BundleReadmeNamesBothBinariesAndTheRuntime() =

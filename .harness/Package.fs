@@ -3,7 +3,6 @@ namespace Fsion.Harness
 module Package =
 
     open System
-    open System.Diagnostics
     open System.IO
     open System.IO.Compression
     open System.Text.Json
@@ -18,18 +17,9 @@ module Package =
           (if readyToRun then "-p:PublishReadyToRun=true" else "-p:PublishReadyToRun=false")
           "-o"; stage ]
 
-    /// mise's github backend matches `linux`/`macos`/`windows` and `x64`/`arm64`
-    /// (never `osx`), so release archives use those names while the stage keeps the RID.
-    let platformName (runtime: string) : string =
-        match runtime.Split('-').[0] with
-        | "win" -> "windows"
-        | "osx" -> "macos"
-        | other -> other
-
     let archiveName (runtime: string) (framework: string) : string =
-        let arch = runtime.Split('-').[1]
         let extension = if runtime.StartsWith("win-", StringComparison.Ordinal) then ".zip" else ".tar.gz"
-        sprintf "fsion-%s-%s-%s%s" (platformName runtime) arch framework extension
+        sprintf "fsion-%s-%s%s" runtime framework extension
 
     let harnessArtifacts (stage: string) : string list =
         if Directory.Exists stage then
@@ -213,16 +203,16 @@ module Package =
         assertTrue "doctor endpoint" (doctorDoc.RootElement.GetProperty("endpoint").GetString().Length > 0) "doctor endpoint was empty"
         assertTrue "doctor runtimeconfig" (doctorDoc.RootElement.GetProperty("runtime").GetProperty("rollForward").GetString() = "LatestMajor") "doctor did not report LatestMajor roll-forward"
 
-        let nuget = Path.Combine(work, "nuget-smoke.fsx")
-
-        File.WriteAllText(
-            nuget,
-            "#r \"nuget: Newtonsoft.Json, 13.0.3\"\nopen Newtonsoft.Json\nprintfn \"json=%s\" (JsonConvert.SerializeObject [| 1; 2 |])\n",
-            utf8NoBom
-        )
-
         match Environment.GetEnvironmentVariable "FSION_PACKAGE_NUGET_SMOKE" with
         | "1" ->
+            let nuget = Path.Combine(work, "nuget-smoke.fsx")
+
+            File.WriteAllText(
+                nuget,
+                "#r \"nuget: Newtonsoft.Json, 13.0.3\"\nopen Newtonsoft.Json\nprintfn \"json=%s\" (JsonConvert.SerializeObject [| 1; 2 |])\n",
+                utf8NoBom
+            )
+
             let nugetRun = runSmokeCommand "nuget package (cold #r)" client [ nuget ] work environment [ 0 ]
             assertTrue "nuget output" (nugetRun.Stdout.Contains "json=[1,2]") ("cold #r nuget did not resolve: " + nugetRun.Stdout)
         | _ -> printfn "    nuget package smoke skipped (set FSION_PACKAGE_NUGET_SMOKE=1 to opt in)"
@@ -278,8 +268,9 @@ module Package =
         let hostRuntime = Host.hostRuntimeIdentifier ()
         let runtime = if String.IsNullOrEmpty runtimeArgument then hostRuntime else runtimeArgument
 
-        if Host.runtimeIdentifierProblem runtime |> Option.isSome then
-            failwith (Host.runtimeIdentifierProblem runtime |> Option.defaultValue "")
+        match Host.runtimeIdentifierProblem runtime with
+        | Some problem -> failwith problem
+        | None -> ()
 
         Host.assertHostRuntime runtime
 

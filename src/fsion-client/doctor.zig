@@ -36,10 +36,6 @@ fn dirName(path: []const u8) []const u8 {
     return path[0..len];
 }
 
-fn envPath(env_block: EnvSlice, name: []const u8) ?[]u8 {
-    return daemon.getEnvVal(env_block, name);
-}
-
 fn exePath() ?[]u8 {
     if (is_windows) return win.getExePathUtf8();
     var buf: [4096]u8 = undefined;
@@ -47,12 +43,8 @@ fn exePath() ?[]u8 {
     return common.dupBytes(path);
 }
 
-fn readFileAlloc(path: []const u8, max_bytes: usize) ?[]u8 {
-    return daemon.readFileAlloc(path, max_bytes);
-}
-
 fn findOnPath(env_block: EnvSlice, name: []const u8) bool {
-    const raw = envPath(env_block, "PATH") orelse return false;
+    const raw = daemon.getEnvVal(env_block, "PATH") orelse return false;
     defer common.osFree(raw);
     const separator: u8 = if (is_windows) ';' else ':';
     var it = std.mem.splitScalar(u8, raw, separator);
@@ -99,13 +91,13 @@ const Values = struct {
 };
 
 fn defaultConfigDir(env_block: EnvSlice) ?[]u8 {
-    if (envPath(env_block, "FSION_CONFIG_DIR")) |configured| return configured;
+    if (daemon.getEnvVal(env_block, "FSION_CONFIG_DIR")) |configured| return configured;
     if (is_windows) {
-        const appdata = envPath(env_block, "APPDATA") orelse return null;
+        const appdata = daemon.getEnvVal(env_block, "APPDATA") orelse return null;
         defer common.osFree(appdata);
         return joinPath(appdata, "fsion");
     }
-    const home = envPath(env_block, "HOME") orelse return null;
+    const home = daemon.getEnvVal(env_block, "HOME") orelse return null;
     defer common.osFree(home);
     if (common.is_macos) {
         const base = joinPath(home, "Library");
@@ -114,7 +106,7 @@ fn defaultConfigDir(env_block: EnvSlice) ?[]u8 {
         defer common.osFree(support);
         return joinPath(support, "fsion");
     }
-    if (envPath(env_block, "XDG_CONFIG_HOME")) |xdg| {
+    if (daemon.getEnvVal(env_block, "XDG_CONFIG_HOME")) |xdg| {
         defer common.osFree(xdg);
         return joinPath(xdg, "fsion");
     }
@@ -124,14 +116,14 @@ fn defaultConfigDir(env_block: EnvSlice) ?[]u8 {
 }
 
 fn defaultCacheDir(env_block: EnvSlice) ?[]u8 {
-    if (envPath(env_block, "FSION_CACHE_DIR")) |configured| return configured;
+    if (daemon.getEnvVal(env_block, "FSION_CACHE_DIR")) |configured| return configured;
     var base: ?[]u8 = null;
     defer if (base) |v| common.osFree(v);
     if (is_windows) {
-        base = envPath(env_block, "LOCALAPPDATA");
-    } else if (envPath(env_block, "XDG_CACHE_HOME")) |xdg| {
+        base = daemon.getEnvVal(env_block, "LOCALAPPDATA");
+    } else if (daemon.getEnvVal(env_block, "XDG_CACHE_HOME")) |xdg| {
         base = xdg;
-    } else if (envPath(env_block, "HOME")) |home| {
+    } else if (daemon.getEnvVal(env_block, "HOME")) |home| {
         defer common.osFree(home);
         const dot = joinPath(home, ".cache");
         defer common.osFree(dot);
@@ -149,16 +141,13 @@ fn loadRuntime(values: *Values, daemon_path: ?[]const u8) void {
     const config_path = joinPath(dir, "fsiond.runtimeconfig.json");
     values.runtime_config = config_path;
     values.runtime_config_exists = daemon.fileExists(config_path);
-    if (values.daemon_path) |p| values.daemon_exists = daemon.fileExists(p);
     if (!values.runtime_config_exists) return;
-    const doc = readFileAlloc(config_path, 1024 * 1024) orelse return;
+    const doc = daemon.readFileAlloc(config_path, 1024 * 1024) orelse return;
     defer common.osFree(doc);
-    var scratch = Buf{};
-    defer scratch.deinit();
-    if (json.findJsonStringField(doc, "tfm", &scratch)) |v| values.runtime_tfm = common.dupBytes(v);
-    if (json.findJsonStringField(doc, "rollForward", &scratch)) |v| values.runtime_roll_forward = common.dupBytes(v);
-    if (json.findJsonStringField(doc, "version", &scratch)) |v| values.runtime_framework_version = common.dupBytes(v);
-    if (json.findJsonStringField(doc, "name", &scratch)) |v| values.runtime_framework = common.dupBytes(v);
+    if (json.findJsonStringField(doc, "tfm")) |v| values.runtime_tfm = common.dupBytes(v);
+    if (json.findJsonStringField(doc, "rollForward")) |v| values.runtime_roll_forward = common.dupBytes(v);
+    if (json.findJsonStringField(doc, "version")) |v| values.runtime_framework_version = common.dupBytes(v);
+    if (json.findJsonStringField(doc, "name")) |v| values.runtime_framework = common.dupBytes(v);
 }
 
 fn resolvePrelude(values: *Values, env_block: EnvSlice, options: cli.Options) void {
@@ -183,27 +172,21 @@ fn resolvePrelude(values: *Values, env_block: EnvSlice, options: cli.Options) vo
     if (values.prelude_path) |p| values.prelude_exists = daemon.fileExists(p);
 }
 
-fn writePlainStatus(out: *Buf, running: bool, status: ?protocol.StatusInfo) void {
-    if (!running) {
+fn daemonSourceName(source: DaemonSource) []const u8 {
+    return switch (source) {
+        .env => "FSIOND_PATH",
+        .sibling => "sibling",
+        .missing => "missing",
+    };
+}
+
+fn writePlainStatus(out: *Buf, status: ?protocol.StatusInfo) void {
+    if (status) |s| {
+        daemon.formatStatusLine(out, s);
+    } else {
         out.bytes("daemon: not running");
         out.bytes(common.NEWLINE);
-        return;
     }
-    const s = status.?;
-    out.bytes("daemon: running (pid=");
-    out.appendI64(s.pid);
-    out.bytes(", uptimeMs=");
-    out.appendI64(s.uptime_ms);
-    out.bytes(", idleMs=");
-    out.appendI64(s.idle_ms);
-    out.bytes(", warm=");
-    out.bytes(if (s.warm) "True" else "False");
-    out.bytes(", protocol=");
-    out.appendI64(s.protocol_version);
-    out.bytes(", tfm=");
-    out.bytes(s.target_framework);
-    out.bytes(")");
-    out.bytes(common.NEWLINE);
 }
 
 fn writeJson(out: *Buf, values: *Values, endpoint: []const u8, running: bool, status: ?protocol.StatusInfo) void {
@@ -214,11 +197,7 @@ fn writeJson(out: *Buf, values: *Values, endpoint: []const u8, running: bool, st
     out.bytes(",\"exists\":");
     out.bytes(if (values.daemon_exists) "true" else "false");
     out.bytes(",\"source\":");
-    json.appendJsonString(out, switch (values.daemon_source) {
-        .env => "FSIOND_PATH",
-        .sibling => "sibling",
-        .missing => "missing",
-    });
+    json.appendJsonString(out, daemonSourceName(values.daemon_source));
     out.bytes("},\"endpoint\":");
     json.appendJsonString(out, endpoint);
     out.bytes(",\"daemon\":");
@@ -267,7 +246,7 @@ pub fn run(env_block: EnvSlice, options: cli.Options, endpoint: []const u8, prel
     } else if (values.daemon_path != null) {
         values.daemon_source = .sibling;
     }
-    if (values.daemon_source != .missing and values.daemon_path == null) values.daemon_source = .missing;
+    values.daemon_exists = if (values.daemon_path) |p| daemon.fileExists(p) else false;
     values.config_dir = defaultConfigDir(env_block);
     values.cache_dir = defaultCacheDir(env_block);
     values.dotnet_on_path = findOnPath(env_block, if (is_windows) "dotnet.exe" else "dotnet");
@@ -310,17 +289,13 @@ pub fn run(env_block: EnvSlice, options: cli.Options, endpoint: []const u8, prel
         out.bytes(" (exists=");
         out.bytes(if (values.daemon_exists) "true" else "false");
         out.bytes(", source=");
-        out.bytes(switch (values.daemon_source) {
-            .env => "FSIOND_PATH",
-            .sibling => "sibling",
-            .missing => "missing",
-        });
+        out.bytes(daemonSourceName(values.daemon_source));
         out.bytes(")");
         out.bytes(common.NEWLINE);
         out.bytes("endpoint: ");
         out.bytes(endpoint);
         out.bytes(common.NEWLINE);
-        writePlainStatus(&out, status != null, status);
+        writePlainStatus(&out, status);
         out.bytes("runtimeconfig: ");
         if (values.runtime_config) |p| out.bytes(p) else out.bytes("<none>");
         out.bytes(" (exists=");

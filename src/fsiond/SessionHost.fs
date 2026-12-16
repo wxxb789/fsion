@@ -31,6 +31,11 @@ type ExecutionReport =
       Tainted: bool
       CanceledBeforeExecution: bool }
 
+[<NoComparison; NoEquality>]
+type RunStreamSink =
+    { WriteStdout: string -> unit
+      WriteStderr: string -> unit }
+
 [<NoComparison>]
 type SessionHostOptions =
     { EndpointName: string
@@ -239,7 +244,13 @@ type SessionHost(options: SessionHostOptions) =
 
     member _.ExecutedCount = executed.Value
 
-    member _.Execute(request: ExecuteRequest, disconnectToken: CancellationToken, ?createStdinReader: CancellationToken -> TextReader) : ExecutionReport =
+    member _.Execute
+        (
+            request: ExecuteRequest,
+            disconnectToken: CancellationToken,
+            ?createStdinReader: CancellationToken -> TextReader,
+            ?streamSink: RunStreamSink
+        ) : ExecutionReport =
         let timeoutMs = request.TimeoutMs
         use runCts = new CancellationTokenSource()
 
@@ -366,6 +377,31 @@ type SessionHost(options: SessionHostOptions) =
 
                             try
                                 let prepared = prepareExecution options.LogPath claimed.Session.Value.InteractiveChecker request
+
+                                match streamSink with
+                                | Some sink ->
+                                    let fileName = Path.GetFileName prepared.SourcePath
+                                    let stdinFix (line: string) =
+                                        line.Replace("stdin(1,1): error FS0078", "stdin(0,1): error FS0078")
+                                    let normalizer =
+                                        if request.Mode = "file" && not prepared.SourceExists then
+                                            Some stdinFix
+                                        elif
+                                            request.Mode = "file"
+                                            && prepared.SourceExists
+                                            && OperatingSystem.IsWindows()
+                                            && not (String.Equals(prepared.SourcePath, fileName, StringComparison.Ordinal))
+                                        then
+                                            Some(
+                                                fun line ->
+                                                    stdinFix (normalizeDiagnosticLine prepared.SourcePath fileName line)
+                                            )
+                                        else
+                                            None
+                                    outWriter.EnableStreaming(sink.WriteStdout, claimed.ExitMarker, None)
+                                    errWriter.EnableStreaming(sink.WriteStderr, claimed.ExitMarker, normalizer)
+                                | None -> ()
+
                                 disconnectToken.ThrowIfCancellationRequested()
                                 Volatile.Write(&evaluationStarted.contents, 1)
 
@@ -572,6 +608,28 @@ type SessionHost(options: SessionHostOptions) =
                     StandardError = appendMessage outcome.StandardError (timeoutMessage timeoutMs) }
             | None -> outcome
 
+        // A streaming run already delivered its output through chunk frames. The
+        // terminal frame carries only the unstreamed remainder (timeout text or a
+        // pre-evaluation error message), never a second copy of the stream.
+        let finalizeOutcome (outcome: RunOutcome) =
+            if streamSink.IsNone then
+                outcome
+            else
+                outWriter.CompleteStreaming ()
+                errWriter.CompleteStreaming ()
+
+                let remainder (full: string) (streamedText: string) =
+                    if full.Length = 0 then
+                        ""
+                    elif full.StartsWith(streamedText, StringComparison.Ordinal) then
+                        full.Substring(streamedText.Length)
+                    else
+                        ""
+
+                { outcome with
+                    StandardOut = remainder outcome.StandardOut (outWriter.SafeText())
+                    StandardError = remainder outcome.StandardError (errWriter.SafeText()) }
+
         let worker = runnerPool.Run work
         let canceledFirst = Task.WaitAny(worker, canceledSignal.Task) = 1
 
@@ -592,7 +650,7 @@ type SessionHost(options: SessionHostOptions) =
             drift || loaded
 
         if not canceledFirst then
-            { Outcome = worker.GetAwaiter().GetResult()
+            { Outcome = finalizeOutcome (worker.GetAwaiter().GetResult())
               Wedged = false
               Tainted = tainted ()
               CanceledBeforeExecution = Volatile.Read(&canceledBeforeExecution.contents) = 1 }
@@ -604,7 +662,7 @@ type SessionHost(options: SessionHostOptions) =
                     true
 
             if completedInGrace then
-                { Outcome = worker.GetAwaiter().GetResult()
+                { Outcome = finalizeOutcome (worker.GetAwaiter().GetResult())
                   Wedged = false
                   Tainted = tainted ()
                   CanceledBeforeExecution = Volatile.Read(&canceledBeforeExecution.contents) = 1 }
@@ -621,27 +679,29 @@ type SessionHost(options: SessionHostOptions) =
                     // Only a run that entered evaluation can wedge a session; acquisition waits never drain a healthy daemon.
                     match capturedExit with
                     | Some (code, marker) ->
-                        { Outcome = exitOutcome code marker
+                        { Outcome = finalizeOutcome (exitOutcome code marker)
                           Wedged = true
                           Tainted = true
                           CanceledBeforeExecution = Volatile.Read(&canceledBeforeExecution.contents) = 1 }
                     | None ->
                         { Outcome =
-                            { ExitCode = TimeoutExitCode
-                              StandardOut = outWriter.SafeText()
-                              StandardError = appendMessage (errWriter.SafeText()) message
-                              Diagnostics = [||]
-                              TimedOut = timedOut }
+                            finalizeOutcome
+                                { ExitCode = TimeoutExitCode
+                                  StandardOut = outWriter.SafeText()
+                                  StandardError = appendMessage (errWriter.SafeText()) message
+                                  Diagnostics = [||]
+                                  TimedOut = timedOut }
                           Wedged = true
                           Tainted = true
                           CanceledBeforeExecution = Volatile.Read(&canceledBeforeExecution.contents) = 1 }
                 else
                     { Outcome =
-                        { ExitCode = if timedOut then TimeoutExitCode else 1
-                          StandardOut = outWriter.SafeText()
-                          StandardError = appendMessage (errWriter.SafeText()) message
-                          Diagnostics = [||]
-                          TimedOut = timedOut }
+                        finalizeOutcome
+                            { ExitCode = if timedOut then TimeoutExitCode else 1
+                              StandardOut = outWriter.SafeText()
+                              StandardError = appendMessage (errWriter.SafeText()) message
+                              Diagnostics = [||]
+                              TimedOut = timedOut }
                       Wedged = false
                       Tainted = tainted ()
                       CanceledBeforeExecution = Volatile.Read(&canceledBeforeExecution.contents) = 1 }

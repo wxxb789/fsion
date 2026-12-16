@@ -298,3 +298,63 @@ let private compilerAsyncLocalClearers: (unit -> unit)[] =
 let clearCompilerAsyncLocals () =
     for clear in compilerAsyncLocalClearers do
         clear ()
+
+// Every private FCS handle this module depends on, resolved once at startup. A missing or
+// unwritable handle would silently degrade --json diagnostics or --check to None/[]; fail closed
+// with the exact handle names instead so an FCS upgrade is caught at boot and in tests.
+let reflectionCanaryFailures () : string list =
+    let failures = ResizeArray<string>()
+
+    let require name condition =
+        if not condition then failures.Add name
+
+    let propertyOn (targetType: Type) (name: string) =
+        if isNull targetType then
+            null
+        else
+            targetType.GetProperty(name, BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic)
+
+    require "FsiEvaluationSession.checker" (not (isNull checkerField))
+    require "FsiEvaluationSession.tcConfigB" (not (isNull tcConfigBField))
+    require "FsiEvaluationSession.fsiInteractionProcessor" (not (isNull interactionProcessorField))
+
+    require
+        "TcConfigBuilder.conditionalDefines"
+        (not (isNull conditionalDefinesProperty)
+         && conditionalDefinesProperty.CanRead
+         && conditionalDefinesProperty.CanWrite
+         && conditionalDefinesProperty.PropertyType = typeof<string list>)
+
+    require
+        "FsiInteractionProcessor.currState"
+        (not (isNull interactionStateField) && interactionStateField.FieldType.IsClass)
+
+    require "FxResolver.ClearStaticCaches" (not (isNull fxClearStaticCaches) && fxClearStaticCaches.IsStatic)
+
+    let builderType = if isNull tcConfigBField then null else tcConfigBField.FieldType
+
+    require
+        "TcConfigBuilder.typeCheckOnly"
+        (let property = propertyOn builderType "typeCheckOnly"
+         not (isNull property) && property.CanWrite && property.PropertyType = typeof<bool>)
+
+    require
+        "TcConfigBuilder.implicitIncludeDir"
+        (let property = propertyOn builderType "implicitIncludeDir"
+         not (isNull property) && property.CanWrite && property.PropertyType = typeof<string>)
+
+    require
+        "FSharpChecker.InvalidateAll"
+        (let checkerType = if isNull checkerField then null else checkerField.FieldType
+         not (isNull checkerType) && not (isNull (checkerType.GetMethod("InvalidateAll", Type.EmptyTypes))))
+
+    require
+        "DiagnosticsLogger AsyncLocal clearers"
+        (compilerAsyncLocalClearers.Length = 2)
+
+    List.ofSeq failures
+
+let assertReflectionCanary () =
+    match reflectionCanaryFailures () with
+    | [] -> ()
+    | failures -> failwith ("FCS reflection canary failed: " + String.Join(", ", failures))

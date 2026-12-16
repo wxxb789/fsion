@@ -90,6 +90,7 @@ fn buildExecuteFrame(
     req.i32Le(@intCast(options.defines.len));
     for (options.defines) |define| req.str(define);
     req.u8Val(if (options.check) 1 else 0);
+    req.u8Val(if (options.json) 0 else 1); // StreamOutput
     req.patchFrameLen();
     return req;
 }
@@ -194,7 +195,7 @@ fn executeRequest(
             return emitFailure(options, elapsed_ms, "failed to prepare the IPC connection");
         };
         defer conn.deinit();
-        const delivery = daemon.sendAndReceive(&conn, frame, options.timeout_ms);
+        const delivery = daemon.sendAndReceiveExecute(&conn, frame, options.timeout_ms, !options.json);
         return handleDelivery(options, start_ns, delivery);
     }
 
@@ -225,7 +226,7 @@ fn executeRequest(
             const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - start_ns)) / 1_000_000.0;
             return emitFailure(options, elapsed_ms, "failed to prepare the IPC connection");
         };
-        const delivery = daemon.sendAndReceive(&conn, frame, options.timeout_ms);
+        const delivery = daemon.sendAndReceiveExecute(&conn, frame, options.timeout_ms, !options.json);
         if (delivery == .not_delivered and attempt == 0) {
             conn.deinit();
             continue;

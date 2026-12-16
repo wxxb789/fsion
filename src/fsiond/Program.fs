@@ -9,6 +9,7 @@ open Fsion.Protocol
 open Fsion.PreludeConfig
 open Fsiond.Ambient
 open Fsiond.Prelude
+open Fsiond.RuntimeGuards
 open Fsiond.Server
 
 [<NoComparison>]
@@ -171,6 +172,7 @@ let private runDaemon (options: Options) (releaseOwnership: unit -> unit) =
 [<EntryPoint>]
 let main argv =
     Log.initialize ()
+    RuntimeGuards.assertReflectionCanary ()
     detachPosixSession ()
     Ambient.install ()
     initializeProcessCaches ()

@@ -13,6 +13,10 @@
     <Compile Include="IsolationTests.fs" />
     <Compile Include="JsonTests.fs" />
     <Compile Include="BatchTests.fs" />
+    <Compile Include="BatchSafetyTests.fs" />
+    <Compile Include="StreamingTests.fs" />
+    <Compile Include="LoadGraphTests.fs" />
+    <Compile Include="RuntimeGuardsTests.fs" />
     <Compile Include="SeamCTests.fs" />
     <Compile Include="SeamDTests.fs" />
     <Compile Include="SessionTests.fs" />

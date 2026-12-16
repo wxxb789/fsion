@@ -27,6 +27,55 @@ let private requestPayload (build: BinaryWriter -> unit) : byte[] =
 let private responsePayload (build: BinaryWriter -> unit) : byte[] =
     requestPayload build
 
+[<Fact>]
+let ``protocol v8 encodes StreamOutput and decodes stdout and stderr chunk frames`` () =
+    let request =
+        { Mode = "eval"
+          Source = "printfn \"x\""
+          WorkingDirectory = "."
+          Args = [| "eval.fsx" |]
+          Environment = [||]
+          IncludeDiagnostics = false
+          SessionId = None
+          Reset = false
+          TimeoutMs = 0
+          PreludePath = None
+          NoPrelude = true
+          Defines = [||]
+          CheckOnly = false
+          StreamOutput = true }
+
+    use encoded = new MemoryStream()
+    sendRequest encoded (Execute request)
+    encoded.Position <- 0L
+    let payload = (tryReceiveFrame encoded).Value
+    let version, decoded = parseRequestWithVersion payload
+    Assert.Equal(ProtocolVersion, version)
+
+    match decoded with
+    | Execute value -> Assert.True(value.StreamOutput)
+    | other -> failwithf "unexpected request %A" other
+
+    for kind, chunk in [ 18uy, StdoutChunk "out"B; 19uy, StderrChunk "err"B ] do
+        use stream = new MemoryStream()
+        sendResponse stream chunk
+        stream.Position <- 0L
+        let response = (tryReceiveFrame stream).Value
+        match parseResponse response with
+        | StdoutChunk data -> Assert.Equal<byte[]>("out"B, data)
+        | StderrChunk data -> Assert.Equal<byte[]>("err"B, data)
+        | other -> failwithf "unexpected response %A for kind %d" other kind
+
+    let truncated =
+        responsePayload (fun writer ->
+            writer.Write ProtocolVersion
+            writer.Write 18uy
+            writer.Write 4
+            writer.Write "ab"B)
+
+    let failure = Assert.ThrowsAny<exn>(fun () -> parseResponse truncated |> ignore)
+    Assert.Contains("invalid stdout chunk length 4", failure.Message)
+
 let private writeRawFrame (stream: Stream) (payload: byte[]) =
     let header = BitConverter.GetBytes(int32 payload.Length)
     stream.Write(header, 0, 4)
@@ -636,7 +685,7 @@ let ``daemon rejects a missing working directory before claiming a session`` () 
                       Reset = false
                       TimeoutMs = 10000
                       PreludePath = None
-                      NoPrelude = true; Defines = [||]; CheckOnly = false })
+                      NoPrelude = true; Defines = [||]; CheckOnly = false; StreamOutput = false })
 
             match receiveWithTimeout connection 30000 with
             | Some payload ->
@@ -749,7 +798,7 @@ let ``daemon strips a BOM-only first chunk and returns short piped lines without
                   Reset = false
                   TimeoutMs = 30000
                   PreludePath = None
-                  NoPrelude = true; Defines = [||]; CheckOnly = false }
+                  NoPrelude = true; Defines = [||]; CheckOnly = false; StreamOutput = false }
 
         use bomConnection = connectEndpoint (endpointNameOf context)
 

@@ -1,10 +1,12 @@
 module Fsiond.Prelude
 
 open System
+open System.Collections.Generic
 open System.IO
 open System.Runtime.InteropServices
 open System.Security.Cryptography
 open System.Text
+open System.Text.RegularExpressions
 open Fsion
 open Fsion.Protocol
 
@@ -78,13 +80,99 @@ let hashFile (path: string) : string option =
     with _ ->
         None
 
-// Hash the raw bytes exactly like hashFile while decoding with BOM detection: hashing the
-// decoded text would tag a BOM'd prelude differently from what tagOfSpec computes on claims.
+let private loadStringDirective =
+    Regex("^\\s*#load\\s+\"([^\"]+)\"", RegexOptions.Compiled)
+
+let private loadVerbatimDirective =
+    Regex("^\\s*#load\\s+@\"((?:[^\"]|\"\")*)\"", RegexOptions.Compiled)
+
+let private loadTargets (text: string) : string list =
+    let targets = ResizeArray<string>()
+
+    for line in text.Split '\n' do
+        let matchValue =
+            let verbatim = loadVerbatimDirective.Match line
+            if verbatim.Success then
+                Some(verbatim.Groups.[1].Value.Replace("\"\"", "\""))
+            else
+                let regular = loadStringDirective.Match line
+                if regular.Success then Some regular.Groups.[1].Value else None
+
+        match matchValue with
+        | Some value when value.Length > 0 -> targets.Add value
+        | _ -> ()
+
+    List.ofSeq targets
+
+let private resolveLoadPath (containingFile: string) (literal: string) =
+    try
+        match Path.GetDirectoryName containingFile with
+        | null
+        | "" -> normalizePath literal
+        | directory -> normalizePath (Path.Combine(directory, literal))
+    with _ ->
+        literal
+
+let private graphKey (path: string) =
+    if OperatingSystem.IsWindows() then path.ToLowerInvariant() else path
+
+// Hash the prelude plus every explicitly #load-ed .fs/.fsx reachable from it. The
+// canonical path and raw bytes participate, so editing any file in the graph (or
+// pointing at a different graph) invalidates the tag; a visited set makes cycles
+// terminate. Nothing outside the explicit directive graph is read.
+let private graphHashOf (rootPath: string) (rootBytes: byte[] option) : string option =
+    let visited = HashSet<string>(StringComparer.Ordinal)
+    let builder = StringBuilder()
+    let mutable rootReadable = false
+
+    let rec visit (path: string) (bytes: byte[] option) (isRoot: bool) =
+        if visited.Count < 4096 then
+            let canonical = normalizePath path
+
+            if visited.Add(graphKey canonical) then
+                let content =
+                    match bytes with
+                    | Some value -> Some value
+                    | None ->
+                        try
+                            Some(readAllBytesShared canonical)
+                        with _ ->
+                            None
+
+                if isRoot then
+                    rootReadable <- content.IsSome
+
+                match content with
+                | None -> builder.Append(canonical).Append('\n').Append("unreadable\n") |> ignore
+                | Some value ->
+                    builder.Append(canonical).Append('\n').Append(digest value).Append('\n') |> ignore
+
+                    use reader = new StreamReader(new MemoryStream(value), Encoding.UTF8, true)
+                    let text = reader.ReadToEnd()
+
+                    for literal in loadTargets text do
+                        visit (resolveLoadPath canonical literal) None false
+
+    visit rootPath rootBytes true
+
+    if rootReadable then
+        Some(digest (Encoding.UTF8.GetBytes(builder.ToString())))
+    else
+        None
+
+let hashLoadGraph (path: string) : string option = graphHashOf path None
+
+// Decode with BOM detection and hash the transitive #load graph: a BOM'd prelude
+// must tag exactly like tagOfSpec computes on claims.
 let readAndHashFile (path: string) : (string * string) option =
     try
         let bytes = readAllBytesShared path
         use reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, true)
-        Some(reader.ReadToEnd(), digest bytes)
+        let text = reader.ReadToEnd()
+
+        match graphHashOf path (Some bytes) with
+        | Some contentHash -> Some(text, contentHash)
+        | None -> None
     with _ ->
         None
 
@@ -95,7 +183,7 @@ let tagOfSpec (spec: Spec) : Tag =
     | Spec.File path ->
         let path = normalizePath path
 
-        match hashFile path with
+        match hashLoadGraph path with
         | Some contentHash -> Tag.File(path, contentHash)
         | None -> Tag.File(path, "unreadable")
 

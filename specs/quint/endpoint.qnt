@@ -68,6 +68,11 @@ module endpoint {
   pure val RETRY_NONE = 0
   pure val RETRY_NOT_DELIVERED = 1
   pure val RETRY_REUSED_EOF = 2
+  pure val STREAM_OFF = 0
+  pure val STREAM_OPEN = 1
+  pure val STREAM_CHUNKING = 2
+  pure val STREAM_TERMINAL = 3
+  pure val STREAM_DISCONNECTED = 4
   pure val STAGE_COLD = 0
   pure val STAGE_SERVE = 1
   pure val STAGE_RETIRE = 2
@@ -75,6 +80,7 @@ module endpoint {
   pure val STAGE_ONESHOT = 4
   pure val STAGE_BATCH = 5
   pure val STAGE_DONE = 6
+  pure val STAGE_STREAM = 7
 
   type State = {
     stage: int, probeFirst: int, probeBatch: int, busyAttach: int, lease: int, leaseExpired: int,
@@ -89,7 +95,9 @@ module endpoint {
     oneshot: int, oneshotSpawns: int, oneshotOwner: int,
     batch: int, batchExecs: int, batchResps: int, batchRetries: int,
     batchReused: int, batchAliveProbe: int, batchKilledInFlight: int,
-    retryCause: int, retryFrom: int, finished: int,
+    retryCause: int, retryFrom: int,
+    stream: int, streamChunks: int, streamTerminal: int, streamDisconnected: int,
+    finished: int,
   }
 
   var st: State
@@ -138,7 +146,9 @@ module endpoint {
       batch: BATCH_OFF, batchExecs: 0, batchResps: 0,
       batchRetries: 0, batchReused: 0,
       batchAliveProbe: 0, batchKilledInFlight: 0, retryCause: RETRY_NONE,
-      retryFrom: BATCH_OFF, finished: 0,
+      retryFrom: BATCH_OFF,
+      stream: STREAM_OFF, streamChunks: 0, streamTerminal: 0, streamDisconnected: 0,
+      finished: 0,
     },
   }
 
@@ -485,6 +495,7 @@ module endpoint {
       oneshotOwner: 0, batch: BATCH_OFF, batchExecs: 0, batchResps: 0,
       batchRetries: 0, batchReused: 0, batchAliveProbe: 0,
       batchKilledInFlight: 0, retryCause: RETRY_NONE, retryFrom: BATCH_OFF,
+      stream: STREAM_OFF, streamChunks: 0, streamTerminal: 0, streamDisconnected: 0,
       finished: 0,
     } }
 
@@ -546,6 +557,50 @@ module endpoint {
     st' = st.with("batch", BATCH_FAILED) }
   action finishBatchStage = all {
     st.stage == STAGE_BATCH, terminalBatch(st.batch),
+    st' = {
+      stage: STAGE_STREAM, probeFirst: PROBE_UNKNOWN, probeBatch: PROBE_UNKNOWN, busyAttach: 0,
+      lease: NONE, leaseExpired: 0, spawns: 1, spawnLease: C_FIRST,
+      generation: GEN2, hostReady: GEN2, owner: GEN2, listening: GEN2, socket: GEN2,
+      stopCalls: 0, lateStopped: 0, connA: CONN_ABSENT, connB: CONN_ABSENT,
+      pendingClosed: 0,
+      activeExec: EXEC_NONE, pullDetached: 0, stdinPhase: STDIN_NONE,
+      stdinChunks: 0, lateRouted: 0, lateDiscards: 0, execA: 0, execB: 0, respA: 0, respB: 0,
+      retireCause: RETIRE_NONE, wedged: 0, tainted: 0, respawned: 0,
+      hardKilled: 0, crashKilled: 0, siblingDrained: 0, cooperative: 0,
+      named: NAMED_FREE, tombstone: NONE, clearedBy: CLEAR_NONE, resetUsed: 0,
+      checkedGen: NONE, sweep: SWEEP_NONE, ttlDeletedGen: NONE,
+      oneshot: ONESHOT_OFF, oneshotSpawns: 0, oneshotOwner: 0,
+      batch: BATCH_DELIVERED, batchExecs: 1, batchResps: 1,
+      batchRetries: 0, batchReused: 0, batchAliveProbe: 0,
+      batchKilledInFlight: 0, retryCause: RETRY_NONE, retryFrom: BATCH_OFF,
+      stream: STREAM_OFF, streamChunks: 0, streamTerminal: 0, streamDisconnected: 0,
+      finished: 0,
+    } }
+
+  // Protocol v8 streaming lane. Entered from any terminal batch state with a
+  // canonical reset so the earlier phases do not multiply the stream graph.
+  action streamStart = all {
+    st.stage == STAGE_STREAM, st.stream == STREAM_OFF,
+    st' = st.with("stream", STREAM_OPEN) }
+  action streamChunk = all {
+    st.stage == STAGE_STREAM,
+    (st.stream == STREAM_OPEN or st.stream == STREAM_CHUNKING),
+    st.streamTerminal == 0, st.streamChunks < 2,   // mutant:stream-chunk-bound
+    st' = st.with("stream", STREAM_CHUNKING).with("streamChunks", st.streamChunks + 1) }
+  action streamTerminalFrame = all {
+    st.stage == STAGE_STREAM,
+    (st.stream == STREAM_OPEN or st.stream == STREAM_CHUNKING),
+    st.streamTerminal == 0,
+    st' = st.with("stream", STREAM_TERMINAL).with("streamTerminal", 1) }   // mutant:stream-terminal-state
+  action streamDisconnectMid = all {
+    st.stage == STAGE_STREAM,
+    (st.stream == STREAM_OPEN or st.stream == STREAM_CHUNKING),
+    st.streamTerminal == 0, st.streamDisconnected == 0,
+    st' = st.with("stream", STREAM_DISCONNECTED).with("streamDisconnected", 1)
+      .with("streamTerminal", 0) }   // mutant:stream-disconnect-terminal
+  action finishStreamStage = all {
+    st.stage == STAGE_STREAM,
+    st.stream == STREAM_TERMINAL or st.stream == STREAM_DISCONNECTED,
     st' = st.with("stage", STAGE_DONE).with("finished", 1) }
 
   action step = any {
@@ -566,6 +621,7 @@ module endpoint {
     beginBatchStage, batchStartFresh, batchStartReused, batchProbeAlive, batchExecute, batchDeliver,
     batchStaleEof, batchFreshEof, batchNoResponse, batchDeadline, batchNotDelivered, batchKilled, batchRetryOnce,
     batchRetryExec, batchRetryImpossible, finishBatchStage,
+    streamStart, streamChunk, streamTerminalFrame, streamDisconnectMid, finishStreamStage,
   }
   action stutter = all { st.stage == STAGE_DONE, st' = st }
 
@@ -668,9 +724,24 @@ module endpoint {
       or st.retryFrom == BATCH_STALE_EOF or st.retryFrom == BATCH_NOT_DELIVERED,
   }
 
+  val streamSound: bool = and {
+    st.stream >= STREAM_OFF, st.stream <= STREAM_DISCONNECTED,
+    st.streamChunks >= 0, st.streamChunks <= 2,
+    st.streamTerminal >= 0, st.streamTerminal <= 1,
+    st.streamDisconnected >= 0, st.streamDisconnected <= 1,
+    st.streamChunks > 0 implies st.stream != STREAM_OFF,
+    st.stream == STREAM_OPEN implies st.streamChunks == 0,
+    st.stream == STREAM_TERMINAL implies st.streamTerminal == 1,
+    st.stream == STREAM_DISCONNECTED implies st.streamDisconnected == 1,
+    st.streamTerminal == 1 implies st.stream == STREAM_TERMINAL,
+    st.streamDisconnected == 1 implies st.stream == STREAM_DISCONNECTED,
+    not (st.streamTerminal == 1 and st.streamDisconnected == 1),
+    st.stream == STREAM_TERMINAL implies st.streamChunks <= 2,
+  }
+
   val safety: bool = and {
     endpointExclusive, coldStartSafe, retirementSound, siblingClosure,
-    tombstoneSound, multiplexSound, oneshotIsolation, batchRetrySound,
+    tombstoneSound, multiplexSound, oneshotIsolation, batchRetrySound, streamSound,
   }
 
   val observeColdLease: bool =
@@ -746,4 +817,10 @@ module endpoint {
     st.batch == BATCH_DEADLINE and st.batchRetries == 0 and st.batchReused == 1
   val observeBatchFreshEof: bool =
     st.batch == BATCH_FAILED and st.retryCause == RETRY_NONE and st.batchReused == 0
+  val observeStreamChunks: bool =
+    st.stream == STREAM_TERMINAL and st.streamTerminal == 1 and st.streamChunks >= 1
+      and st.streamDisconnected == 0
+  val observeStreamDisconnect: bool =
+    st.stream == STREAM_DISCONNECTED and st.streamDisconnected == 1
+      and st.streamTerminal == 0 and st.streamChunks >= 1
 }

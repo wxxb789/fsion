@@ -17,11 +17,121 @@ open Fsiond.GlobalHooks
 open Fsiond.HandleTracker
 open Fsiond.RuntimeGuards
 
+let private isLocationHeader (text: string) (startAfterParen: int) =
+    let mutable pos = startAfterParen
+    let len = text.Length
+
+    while pos < len && Char.IsDigit text.[pos] do
+        pos <- pos + 1
+
+    if pos > startAfterParen && pos < len && text.[pos] = ',' then
+        let colStart = pos + 1
+        pos <- colStart
+
+        while pos < len && Char.IsDigit text.[pos] do
+            pos <- pos + 1
+
+        pos > colStart
+        && pos + 3 <= len
+        && text.[pos] = ')'
+        && text.[pos + 1] = ':'
+        && text.[pos + 2] = ' '
+    else
+        false
+
+let normalizeDiagnosticLine (sourcePath: string) (fileName: string) (line: string) =
+    let oldPrefix = sourcePath + "("
+
+    if
+        line.StartsWith(oldPrefix, StringComparison.Ordinal)
+        && isLocationHeader line oldPrefix.Length
+    then
+        fileName + "(" + line.Substring(oldPrefix.Length)
+    else
+        line
+
+let private mapLines (transform: string -> string) (text: string) =
+    if text.Length = 0 then
+        text
+    else
+        let builder = StringBuilder(text.Length)
+        let mutable start = 0
+
+        for index in 0 .. text.Length - 1 do
+            if text.[index] = '\n' then
+                builder.Append(transform (text.Substring(start, index - start))).Append('\n') |> ignore
+                start <- index + 1
+
+        if start < text.Length then
+            builder.Append(transform (text.Substring start)) |> ignore
+
+        builder.ToString()
+
 type RunTextWriter() =
     inherit TextWriter()
 
     let inner = new StringWriter()
     let gate = obj ()
+    let pending = new StringBuilder()
+    let mutable sink: (string -> unit) option = None
+    let mutable marker = ""
+    let mutable stopped = false
+    let mutable lineBuffered = false
+    let mutable lineNormalizer = id
+
+    let emit (text: string) =
+        if text.Length > 0 then
+            match sink with
+            | Some write -> write text
+            | None -> ()
+
+    // Stream only text that cannot be part of the exit marker. Stdout flushes
+    // immediately; stderr holds complete lines so header normalization applies.
+    let pump () =
+        match sink with
+        | None -> ()
+        | Some _ ->
+            let text = pending.ToString()
+            let found = if marker.Length = 0 then -1 else text.IndexOf(marker, StringComparison.Ordinal)
+
+            if found >= 0 then
+                let before = text.Substring(0, found)
+                emit (if lineBuffered then mapLines lineNormalizer before else before)
+                stopped <- true
+                pending.Clear() |> ignore
+            elif lineBuffered then
+                let newline = text.LastIndexOf '\n'
+
+                if newline >= 0 then
+                    emit (mapLines lineNormalizer (text.Substring(0, newline + 1)))
+                    pending.Remove(0, newline + 1) |> ignore
+            elif marker.Length > 0 then
+                // Hold back only a suffix that could still become the marker; a fixed
+                // marker-length tail would delay the first short line by ~48 characters.
+                let maxKeep = min (marker.Length - 1) text.Length
+                let mutable keep = maxKeep
+
+                while keep > 0 && not (text.EndsWith(marker.Substring(0, keep), StringComparison.Ordinal)) do
+                    keep <- keep - 1
+
+                let safeLength = text.Length - keep
+
+                if safeLength > 0 then
+                    emit (text.Substring(0, safeLength))
+                    pending.Remove(0, safeLength) |> ignore
+            else
+                emit text
+                pending.Clear() |> ignore
+
+    let write (text: string) =
+        lock gate (fun () ->
+            inner.Write text
+
+            match sink with
+            | None -> ()
+            | Some _ ->
+                if stopped then () else pending.Append text |> ignore
+                pump ())
 
     member _.SafeText() = lock gate (fun () -> inner.ToString())
 
@@ -35,59 +145,67 @@ type RunTextWriter() =
     member _.ReplaceDiagnosticSource(sourcePath: string, fileName: string) =
         lock gate (fun () ->
             let builder = inner.GetStringBuilder()
-            let oldPrefix = sourcePath + "("
-            let newPrefix = fileName + "("
+            let text = builder.ToString()
+            let normalized = mapLines (normalizeDiagnosticLine sourcePath fileName) text
 
-            let isLocationHeader (startAfterParen: int) =
-                let mutable pos = startAfterParen
-                let len = builder.Length
+            if not (String.Equals(text, normalized, StringComparison.Ordinal)) then
+                builder.Clear().Append normalized |> ignore)
 
-                while pos < len && Char.IsDigit builder.[pos] do
-                    pos <- pos + 1
+    /// Stream every subsequent write to `write`; the exit marker and the trailing
+    /// partial line (when `normalizer` is given) are never emitted.
+    member _.EnableStreaming(write: string -> unit, exitMarker: string, normalizer: (string -> string) option) =
+        lock gate (fun () ->
+            sink <- Some write
+            marker <- exitMarker
+            stopped <- false
+            lineBuffered <- normalizer.IsSome
+            lineNormalizer <- defaultArg normalizer id
+            pending.Clear() |> ignore
+            pending.Append(inner.GetStringBuilder().ToString()) |> ignore
+            pump ())
 
-                if pos > startAfterParen && pos < len && builder.[pos] = ',' then
-                    let colStart = pos + 1
-                    pos <- colStart
-
-                    while pos < len && Char.IsDigit builder.[pos] do
-                        pos <- pos + 1
-
-                    pos > colStart
-                    && pos + 3 <= len
-                    && builder.[pos] = ')'
-                    && builder.[pos + 1] = ':'
-                    && builder.[pos + 2] = ' '
+    member _.CompleteStreaming() =
+        lock gate (fun () ->
+            match sink with
+            | None -> ()
+            | Some _ ->
+                if stopped then pending.Clear() |> ignore
                 else
-                    false
-
-            let mutable index = 0
-
-            while index >= 0 && index <= builder.Length - oldPrefix.Length do
-                let found = builder.ToString().IndexOf(oldPrefix, index, StringComparison.Ordinal)
-
-                if found < 0 then
-                    index <- -1
-                elif
-                    (found = 0 || builder.[found - 1] = '\n' || builder.[found - 1] = '\r')
-                    && isLocationHeader (found + oldPrefix.Length)
-                then
-                    builder.Remove(found, sourcePath.Length).Insert(found, fileName) |> ignore
-                    index <- found + newPrefix.Length
-                else
-                    index <- found + oldPrefix.Length)
+                    let text = pending.ToString()
+                    let found = if marker.Length = 0 then -1 else text.IndexOf(marker, StringComparison.Ordinal)
+                    let before = if found >= 0 then text.Substring(0, found) else text
+                    emit (if lineBuffered then mapLines lineNormalizer before else before)
+                    stopped <- true
+                    pending.Clear() |> ignore)
 
     override _.Encoding = inner.Encoding
 
-    override _.Write(value: char) = lock gate (fun () -> inner.Write value)
+    override _.Write(value: char) =
+        lock gate (fun () ->
+            inner.Write value
 
-    override _.Write(value: string) = lock gate (fun () -> inner.Write value)
+            match sink with
+            | None -> ()
+            | Some _ ->
+                if not stopped then pending.Append(value) |> ignore
+                pump ())
+
+    override _.Write(value: string) =
+        if not (isNull value) then write value
 
     override _.Write(buffer: char[], index: int, count: int) =
-        lock gate (fun () -> inner.Write(buffer, index, count))
+        lock gate (fun () ->
+            inner.Write(buffer, index, count)
 
-    override _.WriteLine(value: string) = lock gate (fun () -> inner.WriteLine value)
+            match sink with
+            | None -> ()
+            | Some _ ->
+                if not stopped then pending.Append(buffer, index, count) |> ignore
+                pump ())
 
-    override _.WriteLine() = lock gate (fun () -> inner.WriteLine())
+    override _.WriteLine(value: string) = write (value + inner.NewLine)
+
+    override _.WriteLine() = write inner.NewLine
 
     override _.Flush() = lock gate (fun () -> inner.Flush())
 
@@ -451,7 +569,7 @@ let private evaluateUserPrelude
             session.EvalInteraction("#cd @\"" + Prelude.escapeVerbatim directory + "\"")
 
             let managedAssemblies =
-                match NugetCache.prepare session.InteractiveChecker logPath text directory path [||] with
+                match NugetCache.prepare session.InteractiveChecker logPath text directory path [||] contentHash with
                 | Some plan ->
                     session.EvalInteraction(NugetCache.referenceBlock plan, "fsion-prelude-refs.fsx")
                     session.EvalInteraction(plan.RewrittenSource, path)
@@ -635,7 +753,7 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
             let directiveSource =
                 if request.Mode = "file" && sourceExists then sourcePath else sourceName
 
-            NugetCache.prepare checker logPath text scriptDirectory directiveSource request.Defines
+            NugetCache.prepare checker logPath text scriptDirectory directiveSource request.Defines ""
             |> Option.map (fun plan -> NugetCache.referenceBlock plan, plan.RewrittenSource, plan.ReferencedAssemblies)
         | _ -> None
 

@@ -156,10 +156,11 @@ fsion -d:MY_SYM script.fsx        # #if MY_SYM ... (repeatable, dotnet fsi compa
 | `--exec`, `--quiet`, `--nologo` | Accepted for `dotnet fsi` command-line compatibility (`fsion` never prints a banner) |
 | `-d:<SYMBOL>`, `--define:<SYMBOL>` | Conditional compilation define (repeatable); applied to execution and `--check` and restored after the run |
 | `batch` | NDJSON streaming batch mode over stdin/stdout (one JSON request per line, one JSON result per line; eliminates per-call process spawn) |
+| `--no-retry` | `batch` only: treat every item as non-replayable unless it sets `"replayable": true` |
 | `warmup` | Start the daemon and wait for the pool to fill (`fsiond ready ... warm=True`) |
 | `daemon <start\|stop\|restart\|status\|doctor>` | Explicit daemon lifecycle/introspection management; `status` and `doctor` accept `--json` |
 | `--no-daemon` | Run a single-shot daemon with one session (cannot combine with `--session`) |
-| `--json` | Emit one JSON document: `exitCode`, `stdout`, `stderr`, `timedOut`, `elapsedMs`, `diagnostics[]` |
+| `--json` | Emit one buffered JSON document (`stdout`/`stderr` are not streamed live): `exitCode`, `stdout`, `stderr`, `timedOut`, `elapsedMs`, `diagnostics[]` |
 | `--session <id>` | Bind the run to a named stateful session (created on first use) |
 | `--reset` | Discard the named session before this run (requires `--session`) |
 | `--timeout <ms>` | Cancel a run after its execution deadline; cooperative scripts use `fsionFsiState.CancellationToken`; exit 124 |
@@ -177,12 +178,21 @@ file).
 
 ### Honest boundary notes
 
-- **`batch` delivery on a reused connection.** The protocol guarantees at-most-once
-  execution after a request is accepted, never exactly-once delivery. If a reused
-  keep-alive connection dies after some response bytes were read (`.no_response`), or a
-  reused connection reports EOF before any response byte, `batch` cannot distinguish a
-  lost response from an unexecuted request; it reports the item as failed rather than
-  silently retrying. The full opt-in non-replay policy is planned for Goal 0014.
+- **`batch` outcomes are replayable by default.** The protocol guarantees at most one
+  terminal response per request, never exactly-once side effects. A default (replayable)
+  item whose reused keep-alive connection dies before any response byte is retried once,
+  so its side effect may run twice while one result returns. Declare
+  `"replayable": false` on a side-effecting item (or pass `--no-retry` for the whole
+  stream) to forbid replay: when the frame was fully written and the daemon disappears
+  before replying, the item is reported with `"error": "outcomeUnknown"` and never
+  retried. `outcomeUnknown` means the item may have taken effect; it is not a promise of
+  exactly-once delivery. `.not_delivered` writes leave an incomplete frame, so they are
+  reconnected and resent even for non-replayable items.
+- **The default lane streams live output.** Plain script runs receive `stdout`/`stderr`
+  chunk frames while the script executes, so long commands show progress immediately and
+  are not bounded by the 64 MiB single-frame cap. `--json` and `batch` remain fully
+  buffered to keep one structured result per invocation. `exit <n>` still truncates at
+  the internal marker, and output ordering/bytes on short scripts match `dotnet fsi`.
 - **`--timeout` starts at evaluation, not at invocation.** Warm-session acquisition,
   a cold session build, and first-time `#r "nuget:"` restore happen before the timeout
   timer is armed, so a cold start can outlast the script deadline. Warm runs are the
@@ -197,10 +207,10 @@ file).
   network or disk. `--check` rejects `--reset`; with a named session the leading
   `#r "nuget:"` block is committed into that session, while ordinary script code is only
   typechecked.
-- **Explicit `--pipe`/`FSION_PIPE` endpoints are same-fingerprint only.** The 0013
-  `Defines`/`CheckOnly` trailing `Execute` extension keeps protocol v7 schema version 7,
-  and the default endpoint embeds the build fingerprint. Pointing an 0013 client at a
-  pre-0013 daemon by name fails the frame's strict trailing-byte check instead of
+- **Explicit `--pipe`/`FSION_PIPE` endpoints are same-fingerprint only.** Protocol v8
+  bundles the `StreamOutput` flag, chunk frames and the existing `Defines`/`CheckOnly`
+  extension, and the default endpoint embeds the build fingerprint. Pointing a v8 client
+  at an older daemon by name fails the strict version/trailing-byte check instead of
   negotiating; restart that daemon or omit `--pipe`.
 
 ### Built-in `Fsion` helpers
@@ -220,8 +230,11 @@ flag → `FSION_PRELUDE` → `<FSION_CONFIG_DIR>/prelude.fsx` → `%APPDATA%/fsi
 on Windows (`~/Library/Application Support/fsion/prelude.fsx` on macOS, or
 `$XDG_CONFIG_HOME/fsion/prelude.fsx` when rooted else `~/.config/fsion/prelude.fsx` on Linux)
 → built-in prelude only. The daemon retains file-backed sessions with the SHA-256 of
-the prelude they evaluated. Content SHA-256 changes trigger a refresh without a
-restart; a broken prelude fails session creation instead of silently running without it.
+the prelude they evaluated plus every `.fs`/`.fsx` reachable through its transitive
+`#load` directives (cycle-safe, canonical paths, only explicitly referenced files).
+Editing any file in that graph triggers a refresh without a restart, and the graph hash
+also keys the prelude's NuGet resolution entry; a broken prelude fails session creation
+instead of silently running without it.
 
 Repeated top-level `#r "nuget: ..."` directives resolve through the official
 `FSharp.Compiler.Service` dependency manager once and are then served from a persistent

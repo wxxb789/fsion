@@ -1,0 +1,137 @@
+module Fsion.Tests.StreamingTests
+
+open System
+open System.Diagnostics
+open System.IO
+open System.Text
+open System.Text.Json
+open System.Threading
+open Xunit
+open Fsion.Tests.TestInfra
+
+let private startFsion (context: FsionContext) (directory: string) (arguments: string list) =
+    let info = ProcessStartInfo(fsionBinary)
+    info.WorkingDirectory <- directory
+    info.UseShellExecute <- false
+    info.CreateNoWindow <- true
+    info.RedirectStandardInput <- true
+    info.RedirectStandardOutput <- true
+    info.RedirectStandardError <- true
+    info.StandardOutputEncoding <- UTF8Encoding(false)
+    info.StandardErrorEncoding <- UTF8Encoding(false)
+
+    for argument in arguments do
+        info.ArgumentList.Add argument
+
+    for key, value in context.Environment do
+        if isNull value then
+            info.Environment.Remove key |> ignore
+        else
+            info.Environment.[key] <- value
+
+    let started = Process.Start info
+    Assert.True(not (isNull started), "failed to start fsion")
+    started
+
+let private readLineWithin (reader: TextReader) (timeoutMs: int) (label: string) =
+    let task = reader.ReadLineAsync()
+
+    if not (task.Wait timeoutMs) then
+        failwith ("streaming did not deliver " + label + " within " + string timeoutMs + " ms")
+
+    if isNull task.Result then failwith ("stdout closed before " + label)
+    task.Result
+
+[<Fact>]
+let ``default lane streams stdout before a blocked script continues`` () =
+    withContext "stream-live" (fun context directory ->
+        // A warm session is required for the proof to be about streaming rather
+        // than the cold-pool ~5s prelude creation.
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        writeFile
+            directory
+            "stream.fsx"
+            ("printfn \"line-1\"\n"
+             + "let deadline = System.DateTime.UtcNow.AddSeconds 30.0\n"
+             + "while not (System.IO.File.Exists \"sync.flag\") && System.DateTime.UtcNow < deadline do\n"
+             + "    System.Threading.Thread.Sleep 20\n"
+             + "printfn \"line-2\"\n")
+
+        use child = startFsion context directory [ "stream.fsx" ]
+        let stderrTask = child.StandardError.ReadToEndAsync()
+
+        let first = readLineWithin child.StandardOutput 20000 "line-1"
+        Assert.Equal("line-1", first)
+        Assert.False(File.Exists(Path.Combine(directory, "sync.flag")), "line-2 was unblocked too early")
+
+        writeFile directory "sync.flag" "go"
+        let second = readLineWithin child.StandardOutput 20000 "line-2"
+        Assert.Equal("line-2", second)
+
+        Assert.True(child.WaitForExit 60000, "fsion did not exit after the script finished")
+        Assert.Equal("", child.StandardOutput.ReadToEnd())
+        Assert.Equal(0, child.ExitCode)
+        Assert.Equal("", stderrTask.Result))
+
+[<Fact>]
+let ``large output streams without the 64 MiB single-frame limit or truncation`` () =
+    withContext "stream-large" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        let text = String('x', 2_500_000)
+        writeFile
+            directory
+            "big.fsx"
+            ("System.Console.Out.Write (System.String('x', 2500000))\n"
+             + "printfn \"\"\n")
+
+        let result = context.Run([ "big.fsx" ], timeoutMs = 180000)
+        Assert.Equal(0, result.ExitCode)
+        Assert.Equal(text.Length + Environment.NewLine.Length, result.Stdout.Length)
+        Assert.StartsWith(text, result.Stdout)
+        Assert.Equal("", result.Stderr))
+
+[<Fact>]
+let ``streamed short scripts match dotnet fsi byte for byte and preserve exit codes`` () =
+    withContext "stream-parity" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        writeFile
+            directory
+            "parity.fsx"
+            ("printfn \"out-1\"\n"
+             + "eprintfn \"err-1\"\n"
+             + "printfn \"out-2\"\n"
+             + "exit 7\n")
+
+        let fsionRun = context.Run([ "parity.fsx" ], timeoutMs = 180000)
+        let fsiRun = runFsi directory [ "parity.fsx" ] None
+
+        Assert.Equal(fsiRun.ExitCode, fsionRun.ExitCode)
+        Assert.Equal(fsiRun.Stdout, fsionRun.Stdout)
+        Assert.Equal(fsiRun.Stderr, fsionRun.Stderr)
+        Assert.DoesNotContain("FSION-EXIT", fsionRun.Stdout + fsionRun.Stderr))
+
+[<Fact>]
+let ``json and batch keep one complete buffered result after v8 streaming`` () =
+    withContext "stream-json" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        let json = context.Run([ "--json"; "-e"; "printfn \"json-live\"; eprintfn \"json-err\"" ], timeoutMs = 180000)
+        Assert.Equal(0, json.ExitCode)
+
+        use document = JsonDocument.Parse json.Stdout
+        Assert.Equal("json-live" + Environment.NewLine, document.RootElement.GetProperty("stdout").GetString())
+        Assert.Equal("json-err" + Environment.NewLine, document.RootElement.GetProperty("stderr").GetString())
+
+        let item = JsonSerializer.Serialize {| id = "batch-live"; code = "printfn \"batch-live\"" |}
+        let batch = context.Run([ "batch" ], stdin = item + "\n", timeoutMs = 180000)
+        Assert.Equal(0, batch.ExitCode)
+
+        use batchDocument = JsonDocument.Parse(batch.Stdout.Trim())
+        Assert.Equal("batch-live" + Environment.NewLine, batchDocument.RootElement.GetProperty("stdout").GetString()))

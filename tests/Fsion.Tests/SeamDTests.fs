@@ -44,7 +44,7 @@ let private execute (directory: string) (source: string) =
           Reset = false
           TimeoutMs = 30000
           PreludePath = None
-          NoPrelude = true; Defines = [||]; CheckOnly = false }
+          NoPrelude = true; Defines = [||]; CheckOnly = false; StreamOutput = false }
 
 let private expectExecuted (payload: byte[] option) (expected: string) =
     match payload with
@@ -445,3 +445,88 @@ let ``client reports disconnect cleanly when server closes at frame boundary aft
         finally
             listener.Stop()
             serverTask.Wait 5000 |> ignore)
+
+let private executeStreaming (directory: string) (source: string) =
+    Execute
+        { Mode = "eval"
+          Source = source
+          WorkingDirectory = directory
+          Args = [| "eval.fsx" |]
+          Environment = environmentSnapshot ()
+          IncludeDiagnostics = false
+          SessionId = None
+          Reset = false
+          TimeoutMs = 30000
+          PreludePath = None
+          NoPrelude = true
+          Defines = [||]
+          CheckOnly = false
+          StreamOutput = true }
+
+let private collectStreamFrames (stream: Stream) (stdout: ResizeArray<byte[]>) (stderr: ResizeArray<byte[]>) (terminals: ResizeArray<ExecutionResult>) =
+    let mutable running = true
+
+    while running do
+        match receiveWithTimeout stream 30000 with
+        | None -> failwith "daemon closed the connection before the terminal frame"
+        | Some payload ->
+            match parseResponse payload with
+            | StdoutChunk data -> stdout.Add data
+            | StderrChunk data -> stderr.Add data
+            | Executed result ->
+                terminals.Add result
+                running <- false
+            | other -> failwithf "unexpected streaming response %A" other
+
+[<Fact>]
+let ``v8 streaming sends chunk frames before exactly one terminal frame`` () =
+    withContext "stream-protocol-frames" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        use connection = connectEndpoint (endpointNameOf context)
+        sendRequest connection (executeStreaming directory "printfn \"chunk-one\"\neprintfn \"err-one\"\nprintfn \"chunk-two\"")
+
+        let stdout = ResizeArray<byte[]>()
+        let stderr = ResizeArray<byte[]>()
+        let terminals = ResizeArray<ExecutionResult>()
+        collectStreamFrames connection stdout stderr terminals
+
+        Assert.True(stdout.Count >= 1, "expected at least one StdoutChunk frame")
+        Assert.True(stderr.Count >= 1, "expected at least one StderrChunk frame")
+        Assert.Equal(1, terminals.Count)
+        Assert.Equal(0, terminals.[0].ExitCode)
+        Assert.Equal("", terminals.[0].StandardOut)
+        Assert.Equal("", terminals.[0].StandardError)
+        Assert.Equal("chunk-one" + nl + "chunk-two" + nl, Encoding.UTF8.GetString(Array.concat (Seq.toList stdout)))
+        Assert.Equal("err-one" + nl, Encoding.UTF8.GetString(Array.concat (Seq.toList stderr))))
+
+[<Fact>]
+let ``a client disconnect after a chunk never fabricates a terminal frame and the daemon keeps serving`` () =
+    withContext "stream-protocol-disconnect" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        let endpoint = endpointNameOf context
+        let connection = connectEndpoint endpoint
+
+        sendRequest
+            connection
+            (executeStreaming directory "printfn \"stream-start\"\nSystem.Threading.Thread.Sleep 300\nprintfn \"stream-end\"")
+
+        let mutable sawChunk = false
+
+        while not sawChunk do
+            match receiveWithTimeout connection 30000 with
+            | Some payload ->
+                match parseResponse payload with
+                | StdoutChunk _ -> sawChunk <- true
+                | _ -> ()
+            | None -> failwith "daemon closed before the first chunk"
+
+        connection.Dispose()
+        Thread.Sleep 1000
+
+        use recovered = connectEndpoint endpoint
+        sendRequest recovered (execute directory "printfn \"RECOVERED\"")
+        expectExecuted (receiveWithTimeout recovered 60000) "RECOVERED")

@@ -30,6 +30,7 @@ pub const Options = struct {
     no_prelude: bool = false,
     json: bool = false,
     check: bool = false,
+    no_retry: bool = false,
     defines: [][]const u8 = &.{},
 };
 
@@ -54,6 +55,7 @@ pub const USAGE: []const u8 =
     "  --no-daemon           run a single-shot daemon for this invocation only\n" ++
     "  --json                emit a structured JSON result instead of raw streams\n" ++
     "  --check               typecheck only; never executes script code\n" ++
+    "  --no-retry            batch only: do not replay an item whose outcome became unknown\n" ++
     "  --pipe <name>         daemon endpoint name (env: FSION_PIPE)\n" ++
     "  --idle-ttl <minutes>  auto-started daemon idle TTL (env: FSION_IDLE_TTL_MINUTES, default 30)\n" ++
     "  --session <id>        reuse a named stateful session inside fsiond\n" ++
@@ -156,6 +158,9 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             index += 1;
         } else if (std.mem.eql(u8, arg, "--check")) {
             options.check = true;
+            index += 1;
+        } else if (std.mem.eql(u8, arg, "--no-retry")) {
+            options.no_retry = true;
             index += 1;
         } else if (std.mem.eql(u8, arg, "--exec") or std.mem.eql(u8, arg, "--quiet") or std.mem.eql(u8, arg, "--nologo")) {
             index += 1;
@@ -325,6 +330,12 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
                 switch (ok.input) {
                     .run_script, .run_eval => {},
                     else => return .{ .err = "--check requires a script file or -e <code>" },
+                }
+            }
+            if (ok.options.no_retry) {
+                switch (ok.input) {
+                    .batch => {},
+                    else => return .{ .err = "--no-retry is only valid with batch" },
                 }
             }
             return res;

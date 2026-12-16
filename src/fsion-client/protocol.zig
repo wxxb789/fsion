@@ -45,6 +45,8 @@ pub const Response = union(enum) {
     pong,
     failure: []const u8,
     stdin_read_request: i32,
+    stdout_chunk: []const u8,
+    stderr_chunk: []const u8,
     invalid,
 };
 
@@ -154,6 +156,15 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
         const max_bytes = common.rdI32(body, &off) orelse return .invalid;
         if (off != body.len) return .invalid;
         return .{ .stdin_read_request = max_bytes };
+    }
+    if (kind == 18 or kind == 19) {
+        const len = common.rdI32(body, &off) orelse return .invalid;
+        if (len < 0 or len > common.MAX_FRAME_LENGTH) return .invalid;
+        const size: usize = @intCast(len);
+        if (off + size != body.len) return .invalid;
+        const data = body[off .. off + size];
+        if (kind == 18) return .{ .stdout_chunk = data };
+        return .{ .stderr_chunk = data };
     }
     if (kind == 11) {
         const exit_code = common.rdI32(body, &off) orelse return .invalid;

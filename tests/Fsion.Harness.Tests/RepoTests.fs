@@ -226,6 +226,7 @@ type RootResolutionTests() =
                       sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "LineEndings.fs").Replace("\\", "\\\\"))
                       sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "Secrets.fs").Replace("\\", "\\\\"))
                       sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "LockfileHygiene.fs").Replace("\\", "\\\\"))
+                      sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "LocGuard.fs").Replace("\\", "\\\\"))
                       sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "Test.fs").Replace("\\", "\\\\"))
                       sprintf "#load \"%s\"" (Path.Combine(repositoryRoot, ".harness", "Gate.fs").Replace("\\", "\\\\"))
                       "open Fsion.Harness"

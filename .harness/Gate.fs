@@ -40,6 +40,7 @@ module Gate =
           { Id = "harness-tests"; Title = "Run Fsion.Harness.Tests suite"; Group = "tests"; Required = true }
           { Id = "line-endings"; Title = "Verify LF line endings"; Group = "hygiene"; Required = true }
           { Id = "lockfile-hygiene"; Title = "Verify lockfile and feed hygiene"; Group = "hygiene"; Required = true }
+          { Id = "loc-guard"; Title = "Verify hand-written source files <= 1000 LOC"; Group = "hygiene"; Required = true }
           { Id = "secrets"; Title = "Scan working tree for secrets (gitleaks)"; Group = "hygiene"; Required = false } ]
 
     let groups: string list = [ "all"; "build"; "tests"; "hygiene" ]
@@ -339,6 +340,13 @@ module Gate =
                 | Error err -> Fail, err, []
                 | Ok(scanned, []) -> Pass, sprintf "%d manifest/lockfile(s) clean" scanned, []
                 | Ok(_, findings) -> Fail, sprintf "%d hygiene violation(s)" findings.Length, findings |> List.truncate 25
+            | "loc-guard" ->
+                match LocGuard.scanRepository repoRoot with
+                | Error err -> Fail, err, []
+                | Ok(scanned, []) -> Pass, sprintf "%d source file(s) <= %d LOC" scanned LocGuard.HardCap, []
+                | Ok(_, findings) ->
+                    let lines = findings |> List.map LocGuard.formatFinding |> List.truncate 25
+                    Fail, sprintf "%d source file(s) exceed %d LOC" findings.Length LocGuard.HardCap, lines
             | "secrets" ->
                 match Secrets.run repoRoot with
                 | Secrets.Pass detail -> Pass, detail, []

@@ -23,6 +23,7 @@ dotnet fsi build.fsx -- formal
 | `LineEndings.fs` | `git ls-files --eol` (`i/lf`, `i/none`) + non-ignored CR-byte scan |
 | `Secrets.fs` | `git ls-files -z` staging with symlink/escape guard + `gitleaks dir -v --redact=100` |
 | `LockfileHygiene.fs` | rejects corporate feeds, `sha1-`, and non-public registries in lockfiles/NuGet.config |
+| `LocGuard.fs` | enforces `<= 1,000 LOC` cap on hand-written source files (skips generated/vendored/binary) |
 | `Test.fs`, `Gate.fs` | per-TFM `dotnet test --no-build`, check registry, human & `--json` (`schema_version: 1`) |
 | `Formal.fs` | pinned Quint + JDK 25 toolchain check, TLC model check, ITF reachability traces, mutation witnesses, ITF conformance replay |
 | `Package.fs`, `Cli.fs` | ReadyToRun bundle + smoke test + `.harness/` exclusion; CLI dispatch |

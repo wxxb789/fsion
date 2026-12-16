@@ -13,6 +13,7 @@ type LockfileHygieneTests() =
     [<InlineData("https://corp.visualstudio.com/_packaging/feed/nuget/v3/index.json")>]
     [<InlineData("https://feed.microsoft.io/nuget/v3/index.json")>]
     [<InlineData("https://internal.packagefeedproxy.corp/simple/")>]
+    [<InlineData("https://ms-feed.corp.example/nuget/v3/index.json")>]
     member _.CorporateMirrorsInLockfilesAreRejected(url: string) =
         let content = sprintf "{\"resolved\": \"%s\"}\n" url
         let findings = LockfileHygiene.scanContent "packages.lock.json" content

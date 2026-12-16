@@ -10,12 +10,12 @@
 #load ".harness/LineEndings.fs"
 #load ".harness/Secrets.fs"
 #load ".harness/LockfileHygiene.fs"
+#load ".harness/LocGuard.fs"
 #load ".harness/Test.fs"
 #load ".harness/Gate.fs"
 #load ".harness/Formal.fs"
 #load ".harness/Package.fs"
 #load ".harness/Cli.fs"
-
 open System
 open Fsion.Harness
 

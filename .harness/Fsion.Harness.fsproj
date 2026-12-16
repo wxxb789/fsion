@@ -16,6 +16,7 @@
     <Compile Include="LineEndings.fs" />
     <Compile Include="Secrets.fs" />
     <Compile Include="LockfileHygiene.fs" />
+    <Compile Include="LocGuard.fs" />
     <Compile Include="Test.fs" />
     <Compile Include="Gate.fs" />
     <Compile Include="Formal.fs" />

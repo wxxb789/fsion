@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: formal-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+
 jobs:
   formal:
     name: formal (quint + tlc)

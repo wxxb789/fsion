@@ -39,7 +39,7 @@ module LockfileHygiene =
 
     let private corporateHostPattern =
         Regex(
-            @"(?<![a-z0-9_.-])(?:[a-z0-9_-]+\.)*(?:pkgs\.dev\.azure\.com|artifacts\.dev\.azure\.com|dev\.azure\.com|visualstudio\.com|microsoft\.io|[a-z0-9_-]*packagefeedproxy[a-z0-9_-]*(?:\.[a-z0-9_-]+)*)(?![a-z0-9_-]|\.[a-z0-9_-])",
+            @"(?<![a-z0-9_.-])(?:[a-z0-9_-]+\.)*(?:pkgs\.dev\.azure\.com|artifacts\.dev\.azure\.com|dev\.azure\.com|visualstudio\.com|microsoft\.io|[a-z0-9_-]*packagefeedproxy[a-z0-9_-]*(?:\.[a-z0-9_-]+)*|[a-z0-9_-]*ms-feed[a-z0-9_-]*(?:\.[a-z0-9_-]+)*)(?![a-z0-9_-]|\.[a-z0-9_-])",
             RegexOptions.Compiled ||| RegexOptions.IgnoreCase
         )
 

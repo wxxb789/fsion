@@ -14,6 +14,7 @@
     <Compile Include="ProcTests.fs" />
     <Compile Include="SecretsTests.fs" />
     <Compile Include="LockfileHygieneTests.fs" />
+    <Compile Include="LocGuardTests.fs" />
     <Compile Include="InvocationTests.fs" />
     <Compile Include="CiWorkflowParityTests.fs" />
   </ItemGroup>

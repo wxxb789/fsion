@@ -361,6 +361,21 @@ type CiWorkflowParityTests() =
         )
 
     [<Fact>]
+    member _.FormalWorkflowDeclaresTopLevelConcurrency() =
+        let concurrency =
+            formalWorkflow ()
+            |> mapping
+            |> requiredChild "concurrency"
+            |> mapping
+
+        Assert.Equal(
+            "formal-${{ inputs.ref || github.ref }}",
+            concurrency |> requiredChild "group" |> scalar
+        )
+
+        Assert.Equal("false", concurrency |> requiredChild "cancel-in-progress" |> scalar)
+
+    [<Fact>]
     member _.EveryJobOutsideReusableCallsDeclaresTimeout() =
         let workflowFiles = workflowFilesIn workflowsDirectory
         Assert.NotEmpty workflowFiles

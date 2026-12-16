@@ -51,6 +51,12 @@ Test class `Fsion.Tests.DropInTests.DotnetFsiDropInTests`:
   `dotnet fsi -d:MY_SYM` oracle, and `code and errors after a define-activated ;; match
   dotnet fsi` asserts that a type error after `#endif` fails with `FS0001` in execution and
   `--check`.
+- `request defines hide inactive nuget directives from directive preparation` puts a valid
+  local package under `#if !SKIP_TINY_NUGET` and a nonexistent package under
+  `#if !SKIP_BAD_NUGET`: the valid-package normal run and the nonexistent-package normal +
+  `--check` runs exit `0` with the expected output, no NuGet cache entry, and no package
+  directory. With defines ignored during directive preparation (reverted temporarily as a
+  probe), the valid-package case fails because the inactive branch was restored.
 
 ## 3. `--check`
 
@@ -222,15 +228,15 @@ the framework-dependent daemon files; canonical RID names
 
 `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`:
 
-build PASS (19.32 s), Zig client PASS (7.78 s, 142,848 bytes), `Fsion.Tests` PASS
-202/202 (998.91 s), `Fsion.Harness.Tests` PASS 162/162 (49.36 s), LF PASS (198 tracked and
+build PASS (21.74 s), Zig client PASS (7.33 s, 142,848 bytes), `Fsion.Tests` PASS
+203/203 (959.28 s), `Fsion.Harness.Tests` PASS 162/162 (45.01 s), LF PASS (198 tracked and
 198 non-ignored files clean), lockfile hygiene PASS, LOC PASS (86 source files <= 1000),
 secrets PASS (198 staged files) -> `GATE: PASS`.
 
 `dotnet fsi build.fsx -- gate --framework net11.0 --filter "Category!=Perf"`:
 
-build PASS (18.35 s), Zig client PASS (2.86 s, 142,848 bytes), `Fsion.Tests` PASS 202/202
-(879.05 s), `Fsion.Harness.Tests` PASS 162/162 (48.40 s), LF PASS (198 tracked and 198
+build PASS (20.09 s), Zig client PASS (2.75 s, 142,848 bytes), `Fsion.Tests` PASS 203/203
+(798.17 s), `Fsion.Harness.Tests` PASS 162/162 (43.55 s), LF PASS (198 tracked and 198
 non-ignored files clean), lockfile hygiene PASS, LOC PASS (86 source files <= 1000), secrets
 PASS (198 staged files) -> `GATE: PASS`.
 

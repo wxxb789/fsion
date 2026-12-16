@@ -451,7 +451,7 @@ let private evaluateUserPrelude
             session.EvalInteraction("#cd @\"" + Prelude.escapeVerbatim directory + "\"")
 
             let managedAssemblies =
-                match NugetCache.prepare session.InteractiveChecker logPath text directory path with
+                match NugetCache.prepare session.InteractiveChecker logPath text directory path [||] with
                 | Some plan ->
                     session.EvalInteraction(NugetCache.referenceBlock plan, "fsion-prelude-refs.fsx")
                     session.EvalInteraction(plan.RewrittenSource, path)
@@ -635,7 +635,7 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
             let directiveSource =
                 if request.Mode = "file" && sourceExists then sourcePath else sourceName
 
-            NugetCache.prepare checker logPath text scriptDirectory directiveSource
+            NugetCache.prepare checker logPath text scriptDirectory directiveSource request.Defines
             |> Option.map (fun plan -> NugetCache.referenceBlock plan, plan.RewrittenSource, plan.ReferencedAssemblies)
         | _ -> None
 

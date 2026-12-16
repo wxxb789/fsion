@@ -296,6 +296,62 @@ type NugetCacheTests() =
                 tryDeleteDirectory cacheDirectory)
 
     [<Fact>]
+    member _.``request defines hide inactive nuget directives from directive preparation`` () =
+        withContext "nuget-define-inactive" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-define-cache"
+            let packagesDirectory = Path.Combine(directory, "packages")
+            let packageId = uniquePackageId "fsiondefined"
+            let environment = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", packagesDirectory ]
+
+            try
+                let feed = createTinyPackage directory packageId
+                writeNugetConfig directory feed
+
+                writeFile
+                    directory
+                    "define-skip.fsx"
+                    ("#if !SKIP_TINY_NUGET\n#r \"nuget: "
+                     + packageId
+                     + ", 1.0.0\"\n#endif\nprintfn \"define-skipped\"\n")
+
+                let skipped =
+                    context.Run([ "-d:SKIP_TINY_NUGET"; "define-skip.fsx" ], timeoutMs = 120000, extraEnv = environment)
+
+                Assert.Equal(0, skipped.ExitCode)
+                Assert.Equal("define-skipped" + Environment.NewLine, skipped.Stdout)
+                Assert.Equal("", skipped.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+                Assert.False(Directory.Exists packagesDirectory, "an inactive define branch restored a package")
+
+                writeFile
+                    directory
+                    "define-missing.fsx"
+                    ("#if !SKIP_BAD_NUGET\n#r \"nuget: NonExistent.Package.NeverExists, 99.0.0\"\n#endif\nprintfn \"missing-skipped\"\n")
+
+                let run =
+                    context.Run([ "-d:SKIP_BAD_NUGET"; "define-missing.fsx" ], timeoutMs = 120000, extraEnv = environment)
+
+                Assert.Equal(0, run.ExitCode)
+                Assert.Equal("missing-skipped" + Environment.NewLine, run.Stdout)
+                Assert.Equal("", run.Stderr)
+
+                let checkedRun =
+                    context.Run(
+                        [ "--check"; "-d:SKIP_BAD_NUGET"; "define-missing.fsx" ],
+                        timeoutMs = 120000,
+                        extraEnv = environment
+                    )
+
+                Assert.Equal(0, checkedRun.ExitCode)
+                Assert.Equal("", checkedRun.Stdout)
+                Assert.Equal("", checkedRun.Stderr)
+                Assert.Empty(cacheEntries cacheDirectory)
+                Assert.False(Directory.Exists packagesDirectory, "an inactive define branch restored a package")
+            finally
+                purgeDependencyManagerCache packageId
+                tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
     member _.``a failed nuget resolution keeps daemon log lines out of script stderr`` () =
         withContext "nuget-log-isolation" (fun context directory ->
             let cacheDirectory = createTempDir "nuget-log-cache"

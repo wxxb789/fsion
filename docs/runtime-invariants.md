@@ -123,7 +123,7 @@ For physical constraints and explicit non-goals, see [docs/core-design.md](core-
   - `--no-prelude` evaluates only the infrastructure prelude.
   - A user `prelude.fsx` is evaluated as an interaction from its own directory after the built-in module (FSI `EvalScript` bindings do not survive into later interactions).
 - **NuGet directive cache (`src/fsiond/NugetCache.fs`)**:
-  - Extracts active top-level `#r "nuget: ..."` directives (case-sensitive `#r`, anonymous module only) from the official FCS syntax tree (`FSharpChecker.ParseFile` with `INTERACTIVE` defines) and only rewrites a leading, unconditional run of them; every other case is left to FSI's own resolution rather than a private scanner.
+  - Extracts active top-level `#r "nuget: ..."` directives (case-sensitive `#r`, anonymous module only) from the official FCS syntax tree (`FSharpChecker.ParseFile` with `INTERACTIVE` plus `Request.Defines`) and only rewrites a leading, unconditional run of them; every other case is left to FSI's own resolution rather than a private scanner.
   - Keys a JSON cache under `FSION_CACHE_DIR` (default `%LOCALAPPDATA%/fsion/nuget-cache`, `$XDG_CACHE_HOME/fsion/nuget-cache` elsewhere) by `(TFM, RID, normalized directives, nuget.config fingerprint)`.
   - Resolves misses via `FSharp.Compiler.DependencyManager.DependencyProvider`; feeds hits as `#r`/`#I` lines and blanks each matched directive range in place with spaces (newlines and columns preserved). User preludes go through the same path during session creation.
   - Known limit: native library probing on cache hits is registered as `#I` directories; a package with native assets is code-reviewed, not black-box tested.

@@ -7,6 +7,9 @@ open System.Runtime.InteropServices
 open System.Security.Cryptography
 open System.Text
 open System.Text.RegularExpressions
+open FSharp.Compiler.CodeAnalysis
+open FSharp.Compiler.Syntax
+open FSharp.Compiler.Text
 open Fsion
 open Fsion.Protocol
 
@@ -80,202 +83,47 @@ let hashFile (path: string) : string option =
     with _ ->
         None
 
-let private startsAt (text: string) (pos: int) (prefix: string) =
-    pos + prefix.Length <= text.Length
-    && String.CompareOrdinal(text, pos, prefix, 0, prefix.Length) = 0
-
-let private hexDigit (c: char) =
-    if c >= '0' && c <= '9' then int c - int '0'
-    elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
-    elif c >= 'A' && c <= 'F' then int c - int 'A' + 10
-    else -1
-
-let private tryHex (text: string) (start: int) (length: int) =
-    if start + length > text.Length then
-        None
-    else
-        let mutable value = 0
-        let mutable valid = true
-
-        for index in start .. start + length - 1 do
-            let digit = hexDigit text.[index]
-
-            if digit < 0 then
-                valid <- false
-            else
-                value <- value * 16 + digit
-
-        if valid then Some value else None
-
-let private tryDecimal (text: string) (start: int) =
-    if start + 3 > text.Length then
-        None
-    else
-        let mutable value = 0
-        let mutable valid = true
-
-        for index in start .. start + 2 do
-            let c = text.[index]
-
-            if c < '0' || c > '9' then valid <- false
-            else value <- value * 10 + (int c - int '0')
-
-        if valid && value <= 255 then Some value else None
-
-// Decode the escapes of a regular F# string literal (not verbatim/triple-quoted).
-let private decodeRegularString (text: string) (start: int) : (string * int) option =
-    let builder = StringBuilder()
-    let mutable index = start
-    let mutable closed = false
-    let mutable valid = true
-
-    while valid && not closed && index < text.Length do
-        let c = text.[index]
-
-        if c = '"' then
-            closed <- true
-            index <- index + 1
-        elif c <> '\\' then
-            builder.Append c |> ignore
-            index <- index + 1
-        elif index + 1 >= text.Length then
-            valid <- false
-        else
-            match text.[index + 1] with
-            | '"'
-            | '\\'
-            | '\'' ->
-                builder.Append text.[index + 1] |> ignore
-                index <- index + 2
-            | 'n' ->
-                builder.Append '\n' |> ignore
-                index <- index + 2
-            | 'r' ->
-                builder.Append '\r' |> ignore
-                index <- index + 2
-            | 't' ->
-                builder.Append '\t' |> ignore
-                index <- index + 2
-            | 'b' ->
-                builder.Append '\b' |> ignore
-                index <- index + 2
-            | 'a' ->
-                builder.Append '\a' |> ignore
-                index <- index + 2
-            | 'f' ->
-                builder.Append '\f' |> ignore
-                index <- index + 2
-            | 'v' ->
-                builder.Append '\v' |> ignore
-                index <- index + 2
-            | 'u' ->
-                match tryHex text (index + 2) 4 with
-                | Some value ->
-                    builder.Append(char value) |> ignore
-                    index <- index + 6
-                | None -> valid <- false
-            | 'U' ->
-                match tryHex text (index + 2) 8 with
-                | Some value when value <= 0x10FFFF &&
-                                  not (value >= 0xD800 && value <= 0xDFFF) ->
-                    builder.Append(Char.ConvertFromUtf32 value) |> ignore
-                    index <- index + 10
-                | _ -> valid <- false
-            | 'x' ->
-                match tryHex text (index + 2) 2 with
-                | Some value ->
-                    builder.Append(char value) |> ignore
-                    index <- index + 4
-                | None -> valid <- false
-            | digit when Char.IsDigit digit ->
-                match tryDecimal text (index + 1) with
-                | Some value ->
-                    builder.Append(char value) |> ignore
-                    index <- index + 4
-                | None -> valid <- false
-            | other ->
-                builder.Append other |> ignore
-                index <- index + 2
-
-    if valid && closed then Some(builder.ToString(), index) else None
-
 type private GraphDirective =
     | IncludeDirectory of string
     | LoadFile of string
 
-let private readDirectiveValues (rest: string) : string list =
-    let values = ResizeArray<string>()
-    let mutable pos = 0
-    let mutable stopped = false
+let private checker = lazy (FSharpChecker.Create())
 
-    while not stopped && pos < rest.Length do
-        if Char.IsWhiteSpace rest.[pos] then
-            pos <- pos + 1
-        elif startsAt rest pos "\"\"\"" then
-            let start = pos + 3
-            let finish = rest.IndexOf("\"\"\"", start, StringComparison.Ordinal)
-
-            if finish < 0 then
-                stopped <- true
-            else
-                let value = rest.Substring(start, finish - start)
-                if value.Length > 0 then values.Add value
-                pos <- finish + 3
-        elif startsAt rest pos "@\"" then
-            let builder = StringBuilder()
-            let mutable index = pos + 2
-            let mutable closed = false
-
-            while not closed && index < rest.Length do
-                if rest.[index] = '"' then
-                    if index + 1 < rest.Length && rest.[index + 1] = '"' then
-                        builder.Append('"') |> ignore
-                        index <- index + 2
-                    else
-                        closed <- true
-                        index <- index + 1
-                else
-                    builder.Append(rest.[index]) |> ignore
-                    index <- index + 1
-
-            if not closed then
-                stopped <- true
-            else
-                if builder.Length > 0 then values.Add(builder.ToString())
-                pos <- index
-        elif rest.[pos] = '"' then
-            match decodeRegularString rest (pos + 1) with
-            | None -> stopped <- true
-            | Some (value, next) ->
-                if value.Length > 0 then values.Add value
-                pos <- next
-        else
-            stopped <- true
-
-    List.ofSeq values
+let private parsingOptions =
+    { FSharpParsingOptions.Default with
+        SourceFiles = [| "prelude.fsx" |]
+        ConditionalDefines = [ "INTERACTIVE" ]
+        IsInteractive = true
+        IsExe = true }
 
 let private graphDirectives (text: string) : GraphDirective list =
-    let directives = ResizeArray<GraphDirective>()
+    let parsed =
+        checker.Value.ParseFile("prelude.fsx", SourceText.ofString text, parsingOptions)
+        |> Async.RunSynchronously
 
-    for line in text.Split '\n' do
-        let directive = line.TrimStart()
+    match parsed.ParseTree with
+    | ParsedInput.ImplFile(ParsedImplFileInput(_, _, _, _, contents, _, _, _)) ->
+        let directives = ResizeArray<GraphDirective>()
 
-        if
-            directive.StartsWith("#load", StringComparison.Ordinal)
-            && directive.Length > 5
-            && Char.IsWhiteSpace directive.[5]
-        then
-            for value in readDirectiveValues (directive.Substring(5)) do
-                directives.Add(LoadFile value)
-        elif
-            directive.StartsWith("#I", StringComparison.Ordinal)
-            && directive.Length > 2
-            && Char.IsWhiteSpace directive.[2]
-        then
-            for value in readDirectiveValues (directive.Substring(2)) do
-                directives.Add(IncludeDirectory value)
+        for SynModuleOrNamespace(_, _, _, declarations, _, _, _, _, _) in contents do
+            for declaration in declarations do
+                match declaration with
+                | SynModuleDecl.HashDirective(ParsedHashDirective(ident, arguments, _), _) ->
+                    let addDirective directive =
+                        for argument in arguments do
+                            match argument with
+                            | ParsedHashDirectiveArgument.String(value, _, _) when value.Length > 0 ->
+                                directives.Add(directive value)
+                            | _ -> ()
 
-    List.ofSeq directives
+                    if String.Equals(ident, "load", StringComparison.Ordinal) then
+                        addDirective LoadFile
+                    elif String.Equals(ident, "I", StringComparison.Ordinal) then
+                        addDirective IncludeDirectory
+                | _ -> ()
+
+        List.ofSeq directives
+    | _ -> []
 
 let private directoryOf (path: string) =
     match Path.GetDirectoryName path with

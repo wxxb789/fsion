@@ -233,12 +233,12 @@ recorded pass.
 ## 7. Gate, package and hygiene commands
 
 - `dotnet fsi build.fsx -- gate --framework net11.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 25.61 s; Zig client 8.54 s; product tests **240 passed / 0 failed**
-  (16 m 49 s); harness tests **162 passed / 0 failed** (54 s); LF `209 tracked and 209
+  (8/8 checks): build 31.46 s; Zig client 4.74 s; product tests **242 passed / 0 failed**
+  (23 m 12 s); harness tests **162 passed / 0 failed** (104 s); LF `209 tracked and 209
   non-ignored files clean`; lockfile-hygiene clean; `92 source file(s) <= 1000 LOC`; secrets clean.
 - `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 19.73 s; Zig client 7.64 s; product tests **240 passed / 0 failed**
-  (20 m 59 s); harness tests **162 passed / 0 failed** (51 s); the same LF and LOC checks passed.
+  (8/8 checks): build 21.66 s; Zig client 8.77 s; product tests **242 passed / 0 failed**
+  (20 m 14 s); harness tests **162 passed / 0 failed** (85 s); the same LF and LOC checks passed.
 - `dotnet fsi build.fsx -- package --framework net10.0`: **PACKAGE OK** (`win-x64`, net10.0;
   ReadyToRun publish, zero-CRT client, archive extract smoke from an unrelated `cwd` with
   `FSIOND_PATH` unset). Warmup, script file/helpers/`__SOURCE_DIRECTORY__`, exit 7 passthrough,
@@ -378,7 +378,24 @@ recorded pass.
 - **Verification**: net10.0 and net11.0 each passed 240 product and 162 harness tests; the focused
   PullStdinStream tests passed 4/4 and the PreludeConcurrency background test passed.
 
-## 14. Caveats
+## 14. PR #46 review fixes (R8)
+
+- **Directive lexical fidelity**: `Prelude.graphDirectives` now parses each prelude/load file with
+  `FSharpChecker.ParseFile` and reads active `SynModuleDecl.HashDirective` entries, replacing the
+  line-based scanner and its hand-written string decoder. Comments (including nested block
+  comments), string literals, inactive `#if` branches, and escape decoding are handled by FCS, so
+  only directives FSI would execute participate in the graph. Load and include values retain their
+  source order, empty values stay ignored, and `#r` remains NuGetCache's responsibility.
+- **Regression coverage**: `LoadGraphTests` covers a multiline block-commented `#I "decoy"` before
+  active `#I "actual"` and `#load "dep.fsx"` (editing `actual/dep.fsx` refreshes; `decoy/dep.fsx`
+  is ignored), plus nested-block and multiline triple-quoted decoys. Both focused suites passed
+  8/8 on net10.0 and net11.0.
+- **Verification**: net10.0 and net11.0 each passed 242 product and 162 harness tests; the read of
+  `IsolationTests`' single-producer test found no Goal 0014 dependency: its 60 s `awaitCondition`
+  waits on a pre-existing replenishment scheduling race, and the changed prelude hashing adds only
+  a parse of the prelude graph.
+
+## 15. Caveats
 
 - The black-box kill test intentionally terminates the test's own `fsiond` with
   `Process.GetCurrentProcess().Kill()` inside the script; it never kills processes by name.

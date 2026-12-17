@@ -156,3 +156,66 @@ let ``include directories resolve load targets and refresh on edit`` () =
         Assert.True(second.ExitCode = 0, second.Stderr)
         Assert.Equal("dep=v2", second.Stdout.Trim())
         Assert.Equal(pidBefore, context.DaemonPid(extraEnv = environment)))
+
+[<Fact>]
+let ``block comments do not contribute include directories to the load graph`` () =
+    withContext "load-graph-comment" (fun context directory ->
+        let prelude = Path.Combine(directory, "prelude.fsx")
+        let environment = preludeEnv prelude
+
+        writeFile directory "prelude.fsx" "(*\n#I \"decoy\"\n*)\n#I \"actual\"\n#load \"dep.fsx\"\n"
+        writeFile directory "actual/dep.fsx" "module Dep\n\nlet version = \"actual-1\"\n"
+        writeFile directory "decoy/dep.fsx" "module Dep\n\nlet version = \"decoy-1\"\n"
+
+        let first = context.Run([ "-e"; "printfn \"dep=%s\" Dep.version" ], timeoutMs = 240000, extraEnv = environment)
+        Assert.True(first.ExitCode = 0, first.Stderr)
+        Assert.Equal("dep=actual-1", first.Stdout.Trim())
+
+        let pidBefore = context.DaemonPid(extraEnv = environment)
+        Assert.True(pidBefore.IsSome)
+
+        writeFile directory "actual/dep.fsx" "module Dep\n\nlet version = \"actual-2\"\n"
+
+        let second = context.Run([ "-e"; "printfn \"dep=%s\" Dep.version" ], timeoutMs = 240000, extraEnv = environment)
+        Assert.True(second.ExitCode = 0, second.Stderr)
+        Assert.Equal("dep=actual-2", second.Stdout.Trim())
+        Assert.Equal(pidBefore, context.DaemonPid(extraEnv = environment)))
+
+[<Fact>]
+let ``nested comments and triple-quoted strings do not contribute load directives`` () =
+    withContext "load-graph-nested-comment" (fun context directory ->
+        let prelude = Path.Combine(directory, "prelude.fsx")
+        let environment = preludeEnv prelude
+
+        writeFile
+            directory
+            "prelude.fsx"
+            ("(* outer\n"
+             + "(* nested *)\n"
+             + "#load \"decoy.fsx\"\n"
+             + "#I \"decoy\"\n"
+             + "*)\n"
+             + "let ignored = \"\"\"\n"
+             + "#load \"decoy.fsx\"\n"
+             + "#I \"decoy\"\n"
+             + "\"\"\"\n"
+             + "#I \"actual\"\n"
+             + "#load \"dep.fsx\"\n")
+
+        writeFile directory "actual/dep.fsx" "module Dep\n\nlet version = \"actual-1\"\n"
+        writeFile directory "decoy/dep.fsx" "module Dep\n\nlet version = \"decoy-1\"\n"
+        writeFile directory "decoy.fsx" "module Decoy\n\nlet value = \"decoy\"\n"
+
+        let first = context.Run([ "-e"; "printfn \"dep=%s\" Dep.version" ], timeoutMs = 240000, extraEnv = environment)
+        Assert.True(first.ExitCode = 0, first.Stderr)
+        Assert.Equal("dep=actual-1", first.Stdout.Trim())
+
+        let pidBefore = context.DaemonPid(extraEnv = environment)
+        Assert.True(pidBefore.IsSome)
+
+        writeFile directory "actual/dep.fsx" "module Dep\n\nlet version = \"actual-2\"\n"
+
+        let second = context.Run([ "-e"; "printfn \"dep=%s\" Dep.version" ], timeoutMs = 240000, extraEnv = environment)
+        Assert.True(second.ExitCode = 0, second.Stderr)
+        Assert.Equal("dep=actual-2", second.Stdout.Trim())
+        Assert.Equal(pidBefore, context.DaemonPid(extraEnv = environment)))

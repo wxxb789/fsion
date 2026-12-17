@@ -122,7 +122,10 @@ module Formal =
               "batch-hardkill-retry", "observeBatchHardkillRetry", "1", 120
               "batch-no-response", "observeBatchNoRetry", "1", 120
               "batch-deadline", "observeBatchDeadline", "1", 120
-              "batch-fresh-eof", "observeBatchFreshEof", "1", 120 ]
+              "batch-fresh-eof", "observeBatchFreshEof", "1", 120
+              "batch-outcome-unknown", "observeBatchOutcomeUnknown", "1", 140
+              "stream-chunks", "observeStreamChunks", "1", 140
+              "stream-disconnect", "observeStreamDisconnect", "1", 140 ]
           Mutations =
             [ "cold-start-lease", "true,   // mutant:cold-start-lease", "coldStartSafe"
               "bind-after-init", "true,   // mutant:bind-after-init", "endpointExclusive"
@@ -162,6 +165,9 @@ module Formal =
               "batch-retry-cause",
               "st.batch == BATCH_NO_RESPONSE,   // mutant:batch-retry-cause",
               "batchRetrySound"
+              "batch-non-replayable-retry",
+              "true,   // mutant:batch-non-replayable-retry",
+              "batchOutcomeSound"
               "duplicate-execution",
               "st.stage == STAGE_SERVE, true,   // mutant:duplicate-execution",
               "multiplexSound"
@@ -170,7 +176,13 @@ module Formal =
               "multiplexSound"
               "pending-exit1",
               "st' = st.with(\"connA\", CONN_CLOSED).with(\"respA\", 1) }   // mutant:pending-exit1",
-              "multiplexSound" ] }
+              "multiplexSound"
+              "stream-chunk-bound",
+              "st.streamTerminal == 0, st.streamChunks < 4,   // mutant:stream-chunk-bound",
+              "streamSound"
+              "stream-terminal-state",
+              "st' = st.with(\"stream\", STREAM_CHUNKING).with(\"streamTerminal\", 1) }   // mutant:stream-terminal-state",
+              "streamSound" ] }
 
     let specs = [ reactorSpec; endpointSpec ]
 

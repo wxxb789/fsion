@@ -16,6 +16,9 @@ const EnvSlice = daemon.EnvSlice;
 const StdinLineReader = struct {
     buf: Buf = .{},
     pos: usize = 0,
+    // Absolute index into `buf` up to which a newline has already been ruled
+    // out. Only newly read bytes are scanned, so an N-byte line costs O(N).
+    scanned: usize = 0,
     eof: bool = false,
 
     fn deinit(self: *StdinLineReader) void {
@@ -24,21 +27,27 @@ const StdinLineReader = struct {
 
     fn nextLine(self: *StdinLineReader) ?[]const u8 {
         while (true) {
-            if (self.pos < self.buf.len) {
-                const rem = self.buf.data[self.pos..self.buf.len];
-                if (std.mem.indexOfScalar(u8, rem, '\n')) |nl| {
-                    var line = rem[0..nl];
-                    self.pos += nl + 1;
+            if (self.scanned < self.buf.len) {
+                const start = @max(self.pos, self.scanned);
+
+                if (std.mem.indexOfScalar(u8, self.buf.data[start..self.buf.len], '\n')) |offset| {
+                    const nl = start + offset;
+                    var line = self.buf.data[self.pos..nl];
+                    self.pos = nl + 1;
+                    self.scanned = self.pos;
                     if (line.len > 0 and line[line.len - 1] == '\r') {
                         line = line[0 .. line.len - 1];
                     }
                     return line;
                 }
+
+                self.scanned = self.buf.len;
             }
             if (self.eof) {
                 if (self.pos < self.buf.len) {
                     var line = self.buf.data[self.pos..self.buf.len];
                     self.pos = self.buf.len;
+                    self.scanned = self.buf.len;
                     if (line.len > 0 and line[line.len - 1] == '\r') {
                         line = line[0 .. line.len - 1];
                     }
@@ -53,6 +62,7 @@ const StdinLineReader = struct {
                 }
                 self.buf.len = leftover;
                 self.pos = 0;
+                self.scanned = leftover;
             }
             var tmp: [8192]u8 = undefined;
             const got: usize = if (is_windows)
@@ -93,6 +103,40 @@ fn emitBatchError(id: ?[]const u8, elapsed_ms: f64, message: []const u8) void {
     });
 }
 
+fn emitBatchOutcomeUnknown(id: ?[]const u8, elapsed_ms: f64, message: []const u8) void {
+    var msg_buf = Buf{};
+    defer msg_buf.deinit();
+    msg_buf.bytes("fsion: ");
+    msg_buf.bytes(message);
+    msg_buf.bytes(common.NEWLINE);
+    var jbuf = Buf{};
+    defer jbuf.deinit();
+    json.formatOutcomeUnknown(&jbuf, id, elapsed_ms, .{
+        .exit_code = 1,
+        .stdout = "",
+        .stderr = msg_buf.slice(),
+        .timed_out = false,
+        .diagnostics = &.{},
+    });
+    jbuf.u8Val('\n');
+    daemon.writeStdout(jbuf.slice());
+}
+
+fn probeConnection(conn: *Conn) bool {
+    var frame = protocol.buildGetStatusFrame(common.PROTOCOL_VERSION);
+    defer frame.deinit();
+    switch (daemon.sendAndReceiveImpl(conn, frame.slice(), 5000, .{ .allow_stdin = false })) {
+        .delivered => |delivery| {
+            defer protocol.freeDiagnostics(delivery.diags);
+            return switch (delivery.resp) {
+                .status => true,
+                else => false,
+            };
+        },
+        else => return false,
+    }
+}
+
 pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]const u8, endpoint: []const u8) i32 {
     var cached_env = Buf{};
     defer cached_env.deinit();
@@ -116,6 +160,11 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
     var reenabled_prelude: ?[]const u8 = null;
     var reenabled_error: ?[]const u8 = null;
     defer if (reenabled_prelude) |p| common.osFree(@constCast(p));
+    // Set after an item loses its connection. A newly connected socket may
+    // still belong to the dying generation on POSIX, so prove it answers a
+    // control request before sending a non-replayable frame.
+    var reconnect_probe = false;
+    var probe_attempts: usize = 0;
 
     var first_line = true;
     while (reader.nextLine()) |raw_line| {
@@ -133,6 +182,12 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
             .err => |msg| {
                 const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - item_start_ns)) / 1_000_000.0;
                 emitBatchError(null, elapsed_ms, msg);
+                continue;
+            },
+            .owned_err => |owned| {
+                defer common.osFree(owned.data);
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - item_start_ns)) / 1_000_000.0;
+                emitBatchError(null, elapsed_ms, owned.slice());
                 continue;
             },
             .ok => |v| v,
@@ -260,12 +315,17 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
         }
         frame.i32Le(@intCast(base_options.defines.len));
         for (base_options.defines) |define| frame.str(define);
-        frame.u8Val(0);
+        frame.u8Val(0); // CheckOnly
+        frame.u8Val(0); // StreamOutput: batch keeps one buffered NDJSON result
         frame.patchFrameLen();
 
+        // One replay of an ambiguous accepted request, plus reconnect attempts for a
+        // write that never reached a live daemon. Non-replayable items never retry.
+        const item_replayable = item.replayable orelse !base_options.no_retry;
         var attempt: usize = 0;
+        probe_attempts = 0;
         var delivered = false;
-        while (attempt < 2 and !delivered) : (attempt += 1) {
+        while (attempt < 8 and !delivered) : (attempt += 1) {
             // Detect peer close on an idle reused connection before writing any
             // request bytes so mid-stream daemon stop/retirement reconnects
             // cleanly without ever duplicating an accepted request.
@@ -273,8 +333,6 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
                 conn.deinit();
                 conn_live = false;
             }
-            const reused_conn = conn_live;
-
             if (!conn_live) {
                 const raw: RawConn = blk: {
                     if (attempt == 0) {
@@ -308,23 +366,55 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
                     break;
                 };
                 conn_live = true;
+
+                if (reconnect_probe and !item_replayable) {
+                    if (probe_attempts >= 3) {
+                        const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - item_start_ns)) / 1_000_000.0;
+                        emitBatchError(item.id, elapsed_ms, "fsiond did not become ready after reconnect");
+                        delivered = true;
+                        break;
+                    }
+                    probe_attempts += 1;
+                    if (!probeConnection(&conn)) {
+                        conn.deinit();
+                        conn_live = false;
+                        daemon.sleepMs(50);
+                        continue;
+                    }
+                }
             }
 
-            const delivery = daemon.sendAndReceiveImpl(&conn, frame.slice(), eff_timeout, false);
-            // Reconnect once if a write failed, or if a reused keep-alive
-            // connection closed immediately before any response frame arrived
-            // (e.g. retiring daemon closed the pipe right after our write hit kernel buffers).
-            const retry_stale_eof = reused_conn and delivery == .eof_before_response;
-            if (delivery == .not_delivered or retry_stale_eof) {
-                // The daemon may have retired between items; reconnect once.
+            const delivery = daemon.sendAndReceiveImpl(&conn, frame.slice(), eff_timeout, .{ .allow_stdin = false });
+            // Reconnect when a write left an incomplete frame (safe for every item) or
+            // when a complete write was followed by EOF before any response frame
+            // (a replay only allowed for replayable items).
+            const ambiguous_eof = delivery == .eof_before_response;
+            const replayable = item_replayable;
+            // A non-replayable item whose frame was fully written must not be replayed:
+            // the daemon may have run its side effect before the connection died. A
+            // .not_delivered write leaves an incomplete frame, which no daemon executes,
+            // so it is safe to reconnect even for a non-replayable item.
+            if (delivery == .not_delivered or (ambiguous_eof and replayable)) {
                 conn.deinit();
                 conn_live = false;
-                if (attempt == 0) continue;
+                reconnect_probe = true;
+                const retryable = if (ambiguous_eof) attempt == 0 else attempt < 2;
+                if (retryable) {
+                    // Give a dying generation's pipe instance time to disappear.
+                    daemon.sleepMs(50);
+                    continue;
+                }
             } else if (delivery == .no_response or delivery == .eof_before_response or delivery == .deadline_expired) {
                 // A half-read frame or an expired deadline leaves the stream
                 // out of sync: never reuse this connection for the next item.
                 conn.deinit();
                 conn_live = false;
+            }
+
+            if (delivery == .no_response or delivery == .eof_before_response or delivery == .not_delivered) {
+                reconnect_probe = true;
+            } else if (delivery == .delivered) {
+                reconnect_probe = false;
             }
 
             const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - item_start_ns)) / 1_000_000.0;
@@ -337,7 +427,14 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
                         else => emitBatchError(item.id, elapsed_ms, "unexpected daemon response"),
                     }
                 },
-                .no_response, .eof_before_response => emitBatchError(item.id, elapsed_ms, "fsiond closed the connection without a response"),
+                .no_response, .eof_before_response => if (replayable)
+                    emitBatchError(item.id, elapsed_ms, "fsiond closed the connection without a response")
+                else
+                    emitBatchOutcomeUnknown(
+                        item.id,
+                        elapsed_ms,
+                        "the item was dispatched but fsiond disconnected before replying; it was not replayed and may have taken effect",
+                    ),
                 .not_delivered => emitBatchError(item.id, elapsed_ms, "fsiond did not accept the request"),
                 .deadline_expired => |tms| {
                     var msg = Buf{};

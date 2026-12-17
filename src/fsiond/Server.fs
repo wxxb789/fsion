@@ -1,6 +1,7 @@
 module Fsiond.Server
 
 open System
+open System.Buffers
 open System.Diagnostics
 open System.Globalization
 open System.IO
@@ -11,6 +12,7 @@ open Fsion.Ipc
 open Fsion.Protocol
 open Fsiond.Prelude
 open Fsiond.SessionHost
+open Fsiond.StreamSink
 
 [<NoComparison>]
 type Options =
@@ -24,7 +26,12 @@ type Options =
       Prelude: Prelude.Spec }
 type [<NoEquality; NoComparison>] private Hooks =
     { EnsureWarm: Prelude.Spec -> unit
-      Execute: ExecuteRequest -> CancellationToken -> (CancellationToken -> TextReader) -> ExecutionReport
+      Execute:
+          ExecuteRequest ->
+          CancellationToken ->
+          (CancellationToken -> TextReader) ->
+          RunStreamSink option ->
+          ExecutionReport
       Status: unit -> StatusInfo
       Metrics: unit -> MetricsInfo
       Retire: unit -> unit
@@ -38,11 +45,14 @@ type internal PullStdinStream
     (
         connection: Stream,
         sendGate: obj,
-        readChunk: unit -> (byte[] * bool) option
+        runToken: CancellationToken,
+        readChunk: CancellationToken -> (byte[] * bool) option
     ) =
     inherit Stream()
 
     let bomPrefix = [| 0xEFuy; 0xBBuy; 0xBFuy |]
+    let stateGate = obj ()
+    let detachCts = CancellationTokenSource.CreateLinkedTokenSource(runToken)
     let mutable eof = false
     let mutable bomChecked = false
     let mutable prefixCount = 0
@@ -52,21 +62,38 @@ type internal PullStdinStream
     let mutable pendingOffset = 0
     let mutable detached = false
 
+    let isDetached () = lock stateGate (fun () -> detached)
+
     let pullChunk () =
-        try
-            lock sendGate (fun () ->
-                if detached then
+        let sent =
+            if isDetached () then
+                false
+            else
+                try
+                    lock sendGate (fun () ->
+                        if isDetached () then
+                            false
+                        else
+                            sendResponse connection (StdinReadRequest(64 * 1024))
+                            true)
+                with _ ->
                     eof <- true
-                else
-                    sendResponse connection (StdinReadRequest (64 * 1024)))
-        with _ ->
+                    false
+
+        if not sent then
             eof <- true
 
-        if not eof then
-            match readChunk () with
+        if not eof && not (isDetached ()) then
+            let chunk =
+                try
+                    readChunk detachCts.Token
+                with _ ->
+                    None
+
+            match chunk with
             | None -> eof <- true
             | Some (data, isEof) ->
-                if data.Length = 0 then
+                if isDetached () || data.Length = 0 then
                     eof <- true
                 else
                     pending <- data
@@ -74,7 +101,26 @@ type internal PullStdinStream
                     endAfterPending <- isEof
 
     member _.Detach() =
-        lock sendGate (fun () -> detached <- true)
+        let cancel =
+            lock stateGate (fun () ->
+                if detached then
+                    false
+                else
+                    detached <- true
+                    true)
+
+        if cancel then
+            try detachCts.Cancel ()
+            with _ -> ()
+
+    override _.Dispose(disposing) =
+        if disposing then
+            try detachCts.Cancel ()
+            with _ -> ()
+
+            detachCts.Dispose ()
+
+        base.Dispose(disposing)
 
     override _.CanRead = true
     override _.CanSeek = false
@@ -143,6 +189,25 @@ type internal PullStdinStream
 
             written
 
+// stdin-free runs never construct the pull stream, its StreamReader, or the chunk
+// channel; the first read on this wrapper does.
+type internal LazyPullReader(factory: unit -> TextReader) =
+    inherit TextReader()
+
+    let mutable inner: TextReader = null
+
+    member private this.Inner =
+        if isNull inner then
+            inner <- factory ()
+
+        inner
+
+    override this.Peek() = this.Inner.Peek()
+    override this.Read() = this.Inner.Read()
+    override this.Read(buffer: char[], index: int, count: int) = this.Inner.Read(buffer, index, count)
+    override this.ReadLine() = this.Inner.ReadLine()
+    override this.ReadToEnd() = this.Inner.ReadToEnd()
+
 let private handleConnection
     (options: Options)
     (hooks: Hooks)
@@ -194,27 +259,31 @@ let private handleConnection
             try
                 try
                     let rec loop () =
-                        match tryReceiveFrame connection with
+                        match tryReceiveFramePooled connection with
                         | None -> ()
                         | Some frame ->
-                            let reqVer, req = parseRequestWithVersion frame
+                            try
+                                let reqVer, req =
+                                    parseRequestWithVersionSegment(
+                                        ArraySegment<byte>(frame.Buffer, 0, frame.Length)
+                                    )
 
-                            match req with
-                            | StdinChunk (data, isEof) ->
-                                let target = lock stdinLock (fun () -> stdinTarget)
+                                match req with
+                                | StdinChunk (data, isEof) ->
+                                    let target = lock stdinLock (fun () -> stdinTarget)
 
-                                (match target with
-                                 | Some chunks ->
-                                     try
-                                         chunks.Add(Some(data, isEof))
-                                     with _ ->
-                                         ()
-                                 | None -> ())
+                                    (match target with
+                                     | Some chunks ->
+                                         try
+                                             chunks.Add(Some(data, isEof))
+                                         with _ ->
+                                             ()
+                                     | None -> ())
+                                | request -> requests.Add(Some(reqVer, request))
+                            finally
+                                ArrayPool<byte>.Shared.Return frame.Buffer
 
-                                loop ()
-                            | request ->
-                                requests.Add(Some(reqVer, request))
-                                loop ()
+                            loop ()
 
                     loop ()
                 with ex ->
@@ -226,7 +295,8 @@ let private handleConnection
 
     let execute (request: ExecuteRequest) : bool =
         use disconnects = new CancellationTokenSource()
-        use stdinChunks = new System.Collections.Concurrent.BlockingCollection<(byte[] * bool) option>()
+        let mutable stdinChannel: System.Collections.Concurrent.BlockingCollection<(byte[] * bool) option> option =
+            None
 
         let alreadyClosed =
             lock stdinLock (fun () ->
@@ -234,50 +304,96 @@ let private handleConnection
                     true
                 else
                     activeDisconnect <- Some disconnects
-                    stdinTarget <- Some stdinChunks
+                    stdinTarget <- None
                     activePullStream <- None
                     false)
 
-        if alreadyClosed then
-            disconnects.Cancel ()
-            stdinChunks.CompleteAdding ()
+        if alreadyClosed then disconnects.Cancel ()
+
+        let streamSink =
+            if not request.StreamOutput then
+                None
+            else
+                let writeChunk (kind: byte) (segment: ArraySegment<byte>) =
+                    lock sendGate (fun () ->
+                        if kind = 18uy then
+                            sendStdoutChunk connection segment
+                        else
+                            sendStderrChunk connection segment)
+
+                let sender =
+                    new StreamSender(
+                        connection,
+                        writeChunk,
+                        65536,
+                        32 * 1024 * 1024,
+                        disconnects.Token,
+                        fun message -> Log.error options.LogPath message
+                    )
+
+                Some
+                    { WriteStdout = fun text -> sender.Submit(18uy, text)
+                      WriteStderr = fun text -> sender.Submit(19uy, text)
+                      Flush = fun () -> sender.Flush()
+                      Abort = fun () -> sender.Abort()
+                      Complete = fun writeTerminal -> sender.Complete writeTerminal }
 
         let createStdinReader (runToken: CancellationToken) : TextReader =
             if request.Mode = "stdin" then
                 TextReader.Null
             else
-                let pullStream =
-                    new PullStdinStream(
-                        connection,
-                        sendGate,
-                        fun () ->
-                            let target = lock stdinLock (fun () -> stdinTarget)
+                new LazyPullReader(fun () ->
+                    match streamSink with
+                    | Some sink -> sink.Flush() |> ignore
+                    | None -> ()
 
-                            match target with
-                            | None -> None
-                            | Some chunks ->
+                    let channel =
+                        new System.Collections.Concurrent.BlockingCollection<(byte[] * bool) option>()
+
+                    stdinChannel <- Some channel
+
+                    let pullStream =
+                        new PullStdinStream(
+                            connection,
+                            sendGate,
+                            runToken,
+                            fun token ->
                                 try
-                                    chunks.Take runToken
+                                    channel.Take token
                                 with _ ->
                                     None
-                    )
+                        )
 
-                let stillActive =
-                    lock stdinLock (fun () ->
-                        if stdinTarget.IsSome then
-                            activePullStream <- Some pullStream
-                            true
-                        else
-                            false)
+                    let stillActive =
+                        lock stdinLock (fun () ->
+                            match activeDisconnect with
+                            | Some current ->
+                                if Object.ReferenceEquals(current, disconnects) && stdinTarget.IsNone then
+                                    stdinTarget <- Some channel
+                                    activePullStream <- Some pullStream
+                                    true
+                                else
+                                    false
+                            | _ -> false)
 
-                if not stillActive then
-                    pullStream.Detach ()
+                    if not stillActive then
+                        pullStream.Detach ()
+                        try
+                            channel.CompleteAdding ()
+                        with _ ->
+                            ()
 
-                new StreamReader(pullStream, UTF8Encoding(false), detectEncodingFromByteOrderMarks = false, bufferSize = 4096) :> TextReader
+                    new StreamReader(
+                        pullStream,
+                        UTF8Encoding(false),
+                        detectEncodingFromByteOrderMarks = false,
+                        bufferSize = 4096
+                    ) :> TextReader)
+                :> TextReader
 
         try
             let started = Stopwatch.GetTimestamp()
-            let report = hooks.Execute request disconnects.Token createStdinReader
+            let report = hooks.Execute request disconnects.Token createStdinReader streamSink
             if report.CanceledBeforeExecution then
                 true
             else
@@ -308,15 +424,20 @@ let private handleConnection
 
                 clearExecuteState ()
 
-                lock sendGate (fun () ->
-                    sendResponse
-                        connection
-                        (Executed
-                            { ExitCode = report.Outcome.ExitCode
-                              StandardOut = report.Outcome.StandardOut
-                              StandardError = report.Outcome.StandardError
-                              Diagnostics = report.Outcome.Diagnostics
-                              TimedOut = report.Outcome.TimedOut }))
+                let sendExecuted () =
+                    lock sendGate (fun () ->
+                        sendResponse
+                            connection
+                            (Executed
+                                { ExitCode = report.Outcome.ExitCode
+                                  StandardOut = report.Outcome.StandardOut
+                                  StandardError = report.Outcome.StandardError
+                                  Diagnostics = report.Outcome.Diagnostics
+                                  TimedOut = report.Outcome.TimedOut }))
+
+                match streamSink with
+                | Some sink -> sink.Complete sendExecuted |> ignore
+                | None -> sendExecuted ()
 
                 logExecuted ()
 
@@ -326,6 +447,18 @@ let private handleConnection
                 retiring || options.Oneshot
         finally
             clearExecuteState ()
+
+            match streamSink with
+            | Some sink -> sink.Abort()
+            | None -> ()
+
+            match stdinChannel with
+            | Some channel ->
+                try
+                    channel.Dispose ()
+                with _ ->
+                    ()
+            | None -> ()
 
     let mutable running = true
 
@@ -512,8 +645,10 @@ let run (options: Options) (startListener: unit -> IListener) (releaseOwnership:
                 session.EnsureWarm spec
                 touchActivity ()
           Execute =
-            fun request disconnectToken createStdinReader ->
-                let report = session.Execute(request, disconnectToken, createStdinReader)
+            fun request disconnectToken createStdinReader streamSink ->
+                let report =
+                    session.Execute(request, disconnectToken, createStdinReader, ?streamSink = streamSink)
+
                 touchActivity ()
                 report
           Status =

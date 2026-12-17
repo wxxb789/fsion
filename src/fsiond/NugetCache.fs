@@ -168,8 +168,10 @@ let private configFingerprint (startDirectory: string) =
            | None -> "missing"))
     |> String.concat "\n"
 
-let private cacheKey (tfm: string) (rid: string) (packages: string list) (fingerprint: string) =
-    Fsiond.Prelude.hashText (String.concat "\n" ("fsion-nuget-cache-v2" :: tfm :: rid :: (packages @ [ fingerprint ])))
+let private cacheKey (tfm: string) (rid: string) (packages: string list) (fingerprint: string) (graphFingerprint: string) =
+    Fsiond.Prelude.hashText (
+        String.concat "\n" ("fsion-nuget-cache-v2" :: tfm :: rid :: (packages @ [ fingerprint; graphFingerprint ]))
+    )
 let private tryReadEntry (cachePath: string) : (string list * string list) option =
     try
         use document = JsonDocument.Parse(File.ReadAllText cachePath)
@@ -306,6 +308,7 @@ let prepare
     (includeDirectory: string)
     (scriptName: string)
     (defines: string array)
+    (graphFingerprint: string)
     : Plan option =
     if source.IndexOf("nuget:", StringComparison.OrdinalIgnoreCase) < 0 then
         None
@@ -318,7 +321,8 @@ let prepare
             let tfm = targetFramework ()
             let rid = RuntimeInformation.RuntimeIdentifier
             let fingerprint = configFingerprint includeDirectory
-            let cachePath = Path.Combine(cacheDirectory (), cacheKey tfm rid packages fingerprint + ".json")
+            let cachePath =
+                Path.Combine(cacheDirectory (), cacheKey tfm rid packages fingerprint graphFingerprint + ".json")
 
             let resolved =
                 match tryReadEntry cachePath with

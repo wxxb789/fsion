@@ -5,8 +5,21 @@ open System.IO
 open Xunit
 open Fsion.Tests.TestInfra
 
+let private preview (text: string) =
+    if text.Length <= 2000 then
+        text
+    else
+        text.Substring(0, 1000) + "\n...\n" + text.Substring(text.Length - 1000)
+
 let private assertSameOutput (expected: ProcessResult) (actual: ProcessResult) =
-    Assert.Equal(expected.ExitCode, actual.ExitCode)
+    if expected.ExitCode <> actual.ExitCode then
+        failwithf
+            "exit code mismatch: expected %d, actual %d\nfsion stderr:\n%s\nfsion stdout tail:\n%s"
+            expected.ExitCode
+            actual.ExitCode
+            (preview actual.Stderr)
+            (preview actual.Stdout)
+
     Assert.Equal(expected.Stdout, actual.Stdout)
     Assert.Equal(expected.Stderr, actual.Stderr)
 

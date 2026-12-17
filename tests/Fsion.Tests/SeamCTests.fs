@@ -27,6 +27,55 @@ let private requestPayload (build: BinaryWriter -> unit) : byte[] =
 let private responsePayload (build: BinaryWriter -> unit) : byte[] =
     requestPayload build
 
+[<Fact>]
+let ``protocol v8 encodes StreamOutput and decodes stdout and stderr chunk frames`` () =
+    let request =
+        { Mode = "eval"
+          Source = "printfn \"x\""
+          WorkingDirectory = "."
+          Args = [| "eval.fsx" |]
+          Environment = [||]
+          IncludeDiagnostics = false
+          SessionId = None
+          Reset = false
+          TimeoutMs = 0
+          PreludePath = None
+          NoPrelude = true
+          Defines = [||]
+          CheckOnly = false
+          StreamOutput = true }
+
+    use encoded = new MemoryStream()
+    sendRequest encoded (Execute request)
+    encoded.Position <- 0L
+    let payload = (tryReceiveFrame encoded).Value
+    let version, decoded = parseRequestWithVersion payload
+    Assert.Equal(ProtocolVersion, version)
+
+    match decoded with
+    | Execute value -> Assert.True(value.StreamOutput)
+    | other -> failwithf "unexpected request %A" other
+
+    for kind, chunk in [ 18uy, StdoutChunk "out"B; 19uy, StderrChunk "err"B ] do
+        use stream = new MemoryStream()
+        sendResponse stream chunk
+        stream.Position <- 0L
+        let response = (tryReceiveFrame stream).Value
+        match parseResponse response with
+        | StdoutChunk data -> Assert.Equal<byte[]>("out"B, data)
+        | StderrChunk data -> Assert.Equal<byte[]>("err"B, data)
+        | other -> failwithf "unexpected response %A for kind %d" other kind
+
+    let truncated =
+        responsePayload (fun writer ->
+            writer.Write ProtocolVersion
+            writer.Write 18uy
+            writer.Write 4
+            writer.Write "ab"B)
+
+    let failure = Assert.ThrowsAny<exn>(fun () -> parseResponse truncated |> ignore)
+    Assert.Contains("invalid stdout chunk length 4", failure.Message)
+
 let private writeRawFrame (stream: Stream) (payload: byte[]) =
     let header = BitConverter.GetBytes(int32 payload.Length)
     stream.Write(header, 0, 4)
@@ -37,10 +86,10 @@ let private readPullStreamCount (count: int) (chunks: (byte[] * bool) list) : by
     let queue = Queue<byte[] * bool>(chunks)
     use connection = new MemoryStream()
 
-    let readChunk () =
+    let readChunk (_: CancellationToken) =
         if queue.Count = 0 then None else Some(queue.Dequeue())
 
-    use stream = new PullStdinStream(connection, obj (), readChunk)
+    use stream = new PullStdinStream(connection, obj (), CancellationToken.None, readChunk)
     let buffer = Array.zeroCreate<byte> 64
     let collected = List<byte>()
     let mutable read = stream.Read(buffer, 0, count)
@@ -55,6 +104,39 @@ let private readPullStreamCount (count: int) (chunks: (byte[] * bool) list) : by
 
 let private readPullStream (chunks: (byte[] * bool) list) : byte[] =
     readPullStreamCount 64 chunks
+
+[<Fact>]
+let ``PullStdinStream Detach returns while the send gate is held`` () =
+    use connection = new MemoryStream()
+    let sendGate = obj ()
+    use gateHeld = new ManualResetEventSlim(false)
+    use releaseGate = new ManualResetEventSlim(false)
+
+    let holder =
+        Thread(fun () ->
+            lock sendGate (fun () ->
+                gateHeld.Set()
+                releaseGate.Wait()))
+
+    holder.IsBackground <- true
+    holder.Start()
+    Assert.True(gateHeld.Wait 5000, "the test thread did not acquire the send gate")
+
+    use stream = new PullStdinStream(connection, sendGate, CancellationToken.None, fun _ -> None)
+    let read = Task.Run(fun () -> stream.Read(Array.zeroCreate 1, 0, 1))
+    Thread.Sleep 100
+    Assert.False(read.IsCompleted, "the read did not reach the blocked send gate")
+
+    let stopwatch = Stopwatch.StartNew()
+    let detach = Task.Run(fun () -> stream.Detach())
+    Assert.True(detach.Wait 2000, "Detach blocked on the send gate")
+    stopwatch.Stop()
+    Assert.True(stopwatch.Elapsed.TotalSeconds < 2.0, "Detach waited for the send gate")
+
+    releaseGate.Set()
+    holder.Join(5000) |> ignore
+    Assert.True(read.Wait 5000, "the pending read did not observe detach")
+    Assert.Equal(0, read.Result)
 
 let private assertBytes (expected: byte[]) (actual: byte[]) =
     Assert.Equal(Convert.ToHexString expected, Convert.ToHexString actual)
@@ -636,7 +718,7 @@ let ``daemon rejects a missing working directory before claiming a session`` () 
                       Reset = false
                       TimeoutMs = 10000
                       PreludePath = None
-                      NoPrelude = true; Defines = [||]; CheckOnly = false })
+                      NoPrelude = true; Defines = [||]; CheckOnly = false; StreamOutput = false })
 
             match receiveWithTimeout connection 30000 with
             | Some payload ->
@@ -749,7 +831,7 @@ let ``daemon strips a BOM-only first chunk and returns short piped lines without
                   Reset = false
                   TimeoutMs = 30000
                   PreludePath = None
-                  NoPrelude = true; Defines = [||]; CheckOnly = false }
+                  NoPrelude = true; Defines = [||]; CheckOnly = false; StreamOutput = false }
 
         use bomConnection = connectEndpoint (endpointNameOf context)
 

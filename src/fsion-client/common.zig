@@ -5,7 +5,7 @@ pub const is_windows = builtin.os.tag == .windows;
 pub const is_linux = builtin.os.tag == .linux;
 pub const is_macos = builtin.os.tag == .macos;
 
-pub const PROTOCOL_VERSION: i32 = 7;
+pub const PROTOCOL_VERSION: i32 = 8;
 pub const VERSION_STR = "0.2.0";
 pub const DEFAULT_POOL_SIZE: i32 = 4;
 pub const DEFAULT_IDLE_TTL_MINUTES: f64 = 30.0;

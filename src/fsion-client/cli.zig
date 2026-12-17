@@ -30,6 +30,7 @@ pub const Options = struct {
     no_prelude: bool = false,
     json: bool = false,
     check: bool = false,
+    no_retry: bool = false,
     defines: [][]const u8 = &.{},
 };
 
@@ -47,13 +48,14 @@ pub const USAGE: []const u8 =
     "  fsion [options] - [args...]\n" ++
     "  fsion [options] -- <script.fsx> [args...]\n" ++
     "  fsion [options] --check [--json] <script.fsx>\n" ++
-    "  fsion [options] batch\n" ++
+    "  fsion [options] batch [--no-retry]\n" ++
     "  fsion [options] warmup\n" ++
     "  fsion [options] daemon <start|stop|restart|status|doctor>\n" ++
     "\n" ++
     "  --no-daemon           run a single-shot daemon for this invocation only\n" ++
     "  --json                emit a structured JSON result instead of raw streams\n" ++
     "  --check               typecheck only; never executes script code\n" ++
+    "  --no-retry            batch only: do not replay an item whose outcome became unknown\n" ++
     "  --pipe <name>         daemon endpoint name (env: FSION_PIPE)\n" ++
     "  --idle-ttl <minutes>  auto-started daemon idle TTL (env: FSION_IDLE_TTL_MINUTES, default 30)\n" ++
     "  --session <id>        reuse a named stateful session inside fsiond\n" ++
@@ -131,6 +133,7 @@ fn parseTrailingJson(args: [][]const u8, options: *Options) bool {
 pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
     var options = Options{};
     var outcome: ?ParseOutcome = null;
+    var batch_selected = false;
     var index: usize = 0;
 
     while (outcome == null and index < argv.len) {
@@ -140,6 +143,10 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
         } else if (std.mem.eql(u8, arg, "--version")) {
             outcome = .{ .ok = .{ .options = options, .input = .show_version } };
         } else if (std.mem.eql(u8, arg, "--")) {
+            if (batch_selected) {
+                outcome = .{ .err = "batch does not accept a script path or trailing arguments" };
+                continue;
+            }
             if (index + 1 >= argv.len) {
                 outcome = .{ .err = "-- requires a script path" };
             } else {
@@ -156,6 +163,9 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             index += 1;
         } else if (std.mem.eql(u8, arg, "--check")) {
             options.check = true;
+            index += 1;
+        } else if (std.mem.eql(u8, arg, "--no-retry")) {
+            options.no_retry = true;
             index += 1;
         } else if (std.mem.eql(u8, arg, "--exec") or std.mem.eql(u8, arg, "--quiet") or std.mem.eql(u8, arg, "--nologo")) {
             index += 1;
@@ -241,10 +251,23 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
             options.no_prelude = true;
             index += 1;
         } else if (std.mem.eql(u8, arg, "batch")) {
-            outcome = .{ .ok = .{ .options = options, .input = .batch } };
+            if (batch_selected) {
+                outcome = .{ .err = "batch was specified more than once" };
+            } else {
+                batch_selected = true;
+                index += 1;
+            }
         } else if (std.mem.eql(u8, arg, "warmup")) {
+            if (batch_selected) {
+                outcome = .{ .err = "batch cannot be combined with warmup" };
+                continue;
+            }
             outcome = .{ .ok = .{ .options = options, .input = .warmup } };
         } else if (std.mem.eql(u8, arg, "daemon")) {
+            if (batch_selected) {
+                outcome = .{ .err = "batch cannot be combined with daemon" };
+                continue;
+            }
             if (index + 1 >= argv.len) {
                 outcome = .{ .err = "daemon requires one of: start, stop, restart, status, doctor" };
             } else {
@@ -273,6 +296,10 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
                 }
             }
         } else if (std.mem.eql(u8, arg, "-e")) {
+            if (batch_selected) {
+                outcome = .{ .err = "batch does not accept -e <code>" };
+                continue;
+            }
             if (index + 1 >= argv.len) {
                 outcome = .{ .err = "-e requires a code argument" };
             } else {
@@ -282,12 +309,20 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
                 } } } };
             }
         } else if (std.mem.eql(u8, arg, "-")) {
+            if (batch_selected) {
+                outcome = .{ .err = "batch does not accept a stdin script" };
+                continue;
+            }
             outcome = .{ .ok = .{ .options = options, .input = .{ .run_stdin = .{
                 .args = stripSeparator(argv[index + 1 ..]),
             } } } };
         } else if (arg.len > 0 and arg[0] == '-') {
             outcome = .{ .err = concatErr("unknown option: ", arg) };
         } else {
+            if (batch_selected) {
+                outcome = .{ .err = "batch does not accept a script path or trailing arguments" };
+                continue;
+            }
             outcome = .{ .ok = .{ .options = options, .input = .{ .run_script = .{
                 .path = arg,
                 .args = stripSeparator(argv[index + 1 ..]),
@@ -295,7 +330,9 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
         }
     }
 
-    const res: ParseOutcome = outcome orelse if (stdin_redirected)
+    const res: ParseOutcome = outcome orelse if (batch_selected)
+        .{ .ok = .{ .options = options, .input = .batch } }
+    else if (stdin_redirected)
         .{ .ok = .{ .options = options, .input = .{ .run_stdin = .{ .args = &.{} } } } }
     else
         .{ .err = "no script file, -e code, or redirected stdin input" };
@@ -325,6 +362,12 @@ pub fn parse(argv: [][]const u8, stdin_redirected: bool) ParseOutcome {
                 switch (ok.input) {
                     .run_script, .run_eval => {},
                     else => return .{ .err = "--check requires a script file or -e <code>" },
+                }
+            }
+            if (ok.options.no_retry) {
+                switch (ok.input) {
+                    .batch => {},
+                    else => return .{ .err = "--no-retry is only valid with batch" },
                 }
             }
             return res;

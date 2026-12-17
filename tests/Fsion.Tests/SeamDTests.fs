@@ -44,7 +44,21 @@ let private execute (directory: string) (source: string) =
           Reset = false
           TimeoutMs = 30000
           PreludePath = None
-          NoPrelude = true; Defines = [||]; CheckOnly = false }
+          NoPrelude = true; Defines = [||]; CheckOnly = false; StreamOutput = false }
+
+let private executeStreamingTimeout (directory: string) (source: string) (timeoutMs: int) =
+    Execute
+        { Mode = "eval"
+          Source = source
+          WorkingDirectory = directory
+          Args = [| "eval.fsx" |]
+          Environment = environmentSnapshot ()
+          IncludeDiagnostics = false
+          SessionId = None
+          Reset = false
+          TimeoutMs = timeoutMs
+          PreludePath = None
+          NoPrelude = true; Defines = [||]; CheckOnly = false; StreamOutput = true }
 
 let private expectExecuted (payload: byte[] option) (expected: string) =
     match payload with
@@ -243,6 +257,106 @@ let ``fsion batch reconnects and keeps serving when the daemon stops mid-stream`
         Assert.True(child.WaitForExit 120000, "fsion batch did not exit after stdin EOF")
         Assert.Equal(0, child.ExitCode)
         Assert.Equal("", stderrTask.Result.Trim()))
+
+[<Fact>]
+let ``a stalled stream consumer cannot block timeout retirement or replacement`` () =
+    withContext "stream-backpressure" (fun context directory ->
+        let logPath = Path.Combine(directory, "backpressure.log")
+        let logEnv = [ "FSIOND_LOG", logPath ]
+        let warm = context.Run([ "warmup" ], timeoutMs = 120000, extraEnv = logEnv)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+        let oldPid = context.DaemonPid(extraEnv = logEnv)
+        Assert.True(oldPid.IsSome)
+
+        use connection = connectEndpoint (endpointNameOf context)
+
+        sendRequest
+            connection
+            (executeStreamingTimeout directory "while true do System.Console.Out.Write (System.String('x', 65536))" 800)
+
+        // Never read from this connection: the server must bound its chunk
+        // queue, enforce the timeout, retire the wedged generation, and remain
+        // able to serve a replacement.
+        let retirementDeadline = DateTime.UtcNow.AddSeconds 15.0
+        let mutable retired = false
+
+        while not retired && DateTime.UtcNow < retirementDeadline do
+            let pid = context.DaemonPid(extraEnv = logEnv)
+            retired <- pid <> oldPid
+            if not retired then Thread.Sleep 250
+
+        if not retired then
+            let log = if File.Exists logPath then File.ReadAllText logPath else ""
+            failwithf "the wedged generation was not replaced before the deadline\n%s" log
+
+        let stopwatch = Stopwatch.StartNew()
+        let recovered = context.Run([ "-e"; "printfn \"RECOVERED\"" ], timeoutMs = 60000, extraEnv = logEnv)
+        stopwatch.Stop()
+
+        if recovered.ExitCode <> 0 then
+            let log = if File.Exists logPath then File.ReadAllText logPath else ""
+            failwithf "recovery failed: %s\n%s" recovered.Stderr log
+
+        Assert.Equal("RECOVERED", recovered.Stdout.Trim())
+        Assert.True(stopwatch.Elapsed.TotalSeconds < 30.0, "recovery waited on a stalled stream"))
+
+[<Fact>]
+let ``stdin pull detach does not deadlock a stalled stream teardown`` () =
+    withContext "stdin-stream-detach" (fun context directory ->
+        let logPath = Path.Combine(directory, "detach.log")
+        let logEnv = [ "FSIOND_LOG", logPath ]
+        let warm = context.Run([ "warmup" ], timeoutMs = 120000, extraEnv = logEnv)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+        let oldPid = context.DaemonPid(extraEnv = logEnv)
+        Assert.True(oldPid.IsSome)
+
+        use connection = connectEndpoint (endpointNameOf context)
+
+        sendRequest
+            connection
+            (executeStreamingTimeout
+                directory
+                "let line = stdin.ReadLine()\nwhile true do System.Console.Out.Write(System.String('z', 65536))"
+                800)
+
+        let requestDeadline = DateTime.UtcNow.AddSeconds 30.0
+        let mutable requested = false
+
+        while not requested && DateTime.UtcNow < requestDeadline do
+            match receiveWithTimeout connection 30000 with
+            | Some payload ->
+                match parseResponse payload with
+                | StdinReadRequest _ -> requested <- true
+                | _ -> ()
+            | None -> failwith "daemon closed before requesting stdin"
+
+        Assert.True(requested, "script did not reach stdin")
+        sendRequest connection (StdinChunk(Encoding.UTF8.GetBytes "go\n", false))
+
+        // Keep the connection open without reading. The script now produces
+        // enough output to block the sender while the timeout retires the run.
+        let retirementDeadline = DateTime.UtcNow.AddSeconds 15.0
+        let mutable retired = false
+
+        while not retired && DateTime.UtcNow < retirementDeadline do
+            let pid = context.DaemonPid(extraEnv = logEnv)
+            retired <- pid <> oldPid
+            if not retired then Thread.Sleep 250
+
+        if not retired then
+            let log = if File.Exists logPath then File.ReadAllText logPath else ""
+            failwithf "the stdin pull blocked stream teardown\n%s" log
+
+        let stopwatch = Stopwatch.StartNew()
+        let recovered = context.Run([ "-e"; "printfn \"RECOVERED\"" ], timeoutMs = 60000, extraEnv = logEnv)
+        stopwatch.Stop()
+
+        if recovered.ExitCode <> 0 then
+            let log = if File.Exists logPath then File.ReadAllText logPath else ""
+            failwithf "recovery failed: %s\n%s" recovered.Stderr log
+
+        Assert.Equal("RECOVERED", recovered.Stdout.Trim())
+        Assert.True(stopwatch.Elapsed.TotalSeconds < 30.0, "recovery waited on a detached stdin stream"))
 
 [<Fact>]
 let ``concurrent cold start spawns exactly one daemon through the autostart lock`` () =
@@ -445,3 +559,128 @@ let ``client reports disconnect cleanly when server closes at frame boundary aft
         finally
             listener.Stop()
             serverTask.Wait 5000 |> ignore)
+
+let private executeStreamingWithTimeout (directory: string) (source: string) (timeoutMs: int) =
+    Execute
+        { Mode = "eval"
+          Source = source
+          WorkingDirectory = directory
+          Args = [| "eval.fsx" |]
+          Environment = environmentSnapshot ()
+          IncludeDiagnostics = false
+          SessionId = None
+          Reset = false
+          TimeoutMs = timeoutMs
+          PreludePath = None
+          NoPrelude = true
+          Defines = [||]
+          CheckOnly = false
+          StreamOutput = true }
+
+let private executeStreaming (directory: string) (source: string) =
+    executeStreamingWithTimeout directory source 30000
+
+let private collectStreamFrames (stream: Stream) (stdout: ResizeArray<byte[]>) (stderr: ResizeArray<byte[]>) (terminals: ResizeArray<ExecutionResult>) =
+    let mutable running = true
+
+    while running do
+        match receiveWithTimeout stream 30000 with
+        | None -> failwith "daemon closed the connection before the terminal frame"
+        | Some payload ->
+            match parseResponse payload with
+            | StdoutChunk data -> stdout.Add data
+            | StderrChunk data -> stderr.Add data
+            | Executed result ->
+                terminals.Add result
+                running <- false
+            | other -> failwithf "unexpected streaming response %A" other
+
+[<Fact>]
+let ``v8 streaming sends chunk frames before exactly one terminal frame`` () =
+    withContext "stream-protocol-frames" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        use connection = connectEndpoint (endpointNameOf context)
+        sendRequest connection (executeStreaming directory "printfn \"chunk-one\"\neprintfn \"err-one\"\nprintfn \"chunk-two\"")
+
+        let stdout = ResizeArray<byte[]>()
+        let stderr = ResizeArray<byte[]>()
+        let terminals = ResizeArray<ExecutionResult>()
+        collectStreamFrames connection stdout stderr terminals
+
+        Assert.True(stdout.Count >= 1, "expected at least one StdoutChunk frame")
+        Assert.True(stderr.Count >= 1, "expected at least one StderrChunk frame")
+        Assert.Equal(1, terminals.Count)
+        Assert.Equal(0, terminals.[0].ExitCode)
+        Assert.Equal("", terminals.[0].StandardOut)
+        Assert.Equal("", terminals.[0].StandardError)
+        Assert.Equal("chunk-one" + nl + "chunk-two" + nl, Encoding.UTF8.GetString(Array.concat (Seq.toList stdout)))
+        Assert.Equal("err-one" + nl, Encoding.UTF8.GetString(Array.concat (Seq.toList stderr))))
+
+[<Fact>]
+let ``a client disconnect after a chunk never fabricates a terminal frame and the daemon keeps serving`` () =
+    withContext "stream-protocol-disconnect" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        let endpoint = endpointNameOf context
+        let connection = connectEndpoint endpoint
+
+        sendRequest
+            connection
+            (executeStreaming directory "printfn \"stream-start\"\nSystem.Threading.Thread.Sleep 300\nprintfn \"stream-end\"")
+
+        let mutable sawChunk = false
+
+        while not sawChunk do
+            match receiveWithTimeout connection 30000 with
+            | Some payload ->
+                match parseResponse payload with
+                | StdoutChunk _ -> sawChunk <- true
+                | _ -> ()
+            | None -> failwith "daemon closed before the first chunk"
+
+        connection.Dispose()
+        Thread.Sleep 1000
+
+        use recovered = connectEndpoint endpoint
+        sendRequest recovered (execute directory "printfn \"RECOVERED\"")
+        expectExecuted (receiveWithTimeout recovered 60000) "RECOVERED")
+
+[<Fact>]
+let ``mid-stream disconnect of a wedged timeout retires the generation instead of skipping taint handling`` () =
+    withContext "stream-disconnect-retire" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        let endpoint = endpointNameOf context
+        let oldPid = context.DaemonPid()
+        Assert.True(oldPid.IsSome, "the warmup daemon did not start")
+        let connection = connectEndpoint endpoint
+
+        sendRequest connection (executeStreamingWithTimeout directory "while true do eprintfn \"tick\"" 600)
+        let mutable sawChunk = false
+
+        while not sawChunk do
+            match receiveWithTimeout connection 30000 with
+            | Some payload ->
+                match parseResponse payload with
+                | StderrChunk _ -> sawChunk <- true
+                | _ -> ()
+            | None -> failwith "daemon closed before the first stderr chunk"
+
+        connection.Dispose()
+
+        let deadline = DateTime.UtcNow.AddSeconds 30.0
+        let mutable newPid = context.DaemonPid()
+
+        while (newPid.IsNone || newPid = oldPid) && DateTime.UtcNow < deadline do
+            Thread.Sleep 100
+            newPid <- context.DaemonPid()
+
+        Assert.True(newPid.IsSome && newPid <> oldPid, "the wedged generation was not retired after the disconnect")
+
+        let recovered = context.Run([ "-e"; "printfn \"RECOVERED-AFTER-RETIRE\"" ], timeoutMs = 120000)
+        Assert.Equal(0, recovered.ExitCode)
+        Assert.Equal("RECOVERED-AFTER-RETIRE" + nl, recovered.Stdout))

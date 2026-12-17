@@ -8,6 +8,7 @@ open FSharp.Compiler.Interactive.Shell
 open Fsion.Protocol
 open Fsiond.Ambient
 open Fsiond.FsiEvaluator
+open Fsiond.RunTextWriter
 
 let private formatDiagnostics (diagnostics: ScriptDiagnostic[]) : string =
     if diagnostics.Length = 0 then

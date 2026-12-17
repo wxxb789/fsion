@@ -1,11 +1,13 @@
 module Fsion.Protocol
 
 open System
+open System.Buffers
 open System.Globalization
 open System.IO
+open System.Threading
 open System.Text
 
-let [<Literal>] ProtocolVersion = 7
+let [<Literal>] ProtocolVersion = 8
 
 let [<Literal>] PipeEnvironmentVariable = "FSION_PIPE"
 
@@ -104,7 +106,8 @@ type ExecuteRequest =
       PreludePath: string option
       NoPrelude: bool
       Defines: string[]
-      CheckOnly: bool }
+      CheckOnly: bool
+      StreamOutput: bool }
 
 type ScriptDiagnostic =
     { Code: string
@@ -164,12 +167,26 @@ type Response =
     | Pong
     | Failure of message: string
     | StdinReadRequest of maxBytes: int
+    | StdoutChunk of data: byte[]
+    | StderrChunk of data: byte[]
 
 let private utf8 = UTF8Encoding(false)
 
 let private strictUtf8 = UTF8Encoding(false, true)
 
 let private zeroHeader = [| 0uy; 0uy; 0uy; 0uy |]
+
+let private scratchStorage = new ThreadLocal<byte[]>(fun () -> null)
+
+let private scratch (length: int) =
+    let current = scratchStorage.Value
+
+    if isNull current || current.Length < length then
+        let created = Array.zeroCreate length
+        scratchStorage.Value <- created
+        created
+    else
+        current
 
 let private readStrictBoolean (reader: BinaryReader) =
     match reader.ReadByte() with
@@ -188,6 +205,12 @@ let private readCount (reader: BinaryReader) (name: string) =
 let private ensureConsumed (stream: MemoryStream) =
     if stream.Position <> stream.Length then
         failwith "unexpected trailing bytes"
+
+/// A received frame whose payload still lives in an ArrayPool buffer. Callers must
+/// return `Buffer` with `ArrayPool<byte>.Shared.Return` exactly once.
+type ReceivedFrame =
+    { Buffer: byte[]
+      Length: int }
 
 let private writeRequestPayloadWithVersion (version: int) (writer: BinaryWriter) (request: Request) =
     writer.Write version
@@ -225,6 +248,7 @@ let private writeRequestPayloadWithVersion (version: int) (writer: BinaryWriter)
             writer.Write define
 
         writer.Write payload.CheckOnly
+        writer.Write payload.StreamOutput
     | GetStatus -> writer.Write 2uy
     | GetMetrics -> writer.Write 5uy
     | Shutdown -> writer.Write 3uy
@@ -251,6 +275,13 @@ let private writeRequestPayloadWithVersion (version: int) (writer: BinaryWriter)
 
 let private writeResponsePayloadWithVersion (version: int) (writer: BinaryWriter) (response: Response) =
     writer.Write version
+
+    let writeChunk (kind: byte) (data: byte[]) =
+        writer.Write kind
+        writer.Write data.Length
+        if data.Length > 0 then
+            writer.Write data
+
     match response with
     | Executed result ->
         writer.Write 11uy
@@ -302,6 +333,8 @@ let private writeResponsePayloadWithVersion (version: int) (writer: BinaryWriter
     | StdinReadRequest maxBytes ->
         writer.Write 17uy
         writer.Write maxBytes
+    | StdoutChunk data -> writeChunk 18uy data
+    | StderrChunk data -> writeChunk 19uy data
 
 let private sendFramedWith (stream: Stream) (write: BinaryWriter -> unit) =
     use frameStream = new MemoryStream(16384)
@@ -312,9 +345,9 @@ let private sendFramedWith (stream: Stream) (write: BinaryWriter -> unit) =
         writer.Flush()
     let totalLength = int frameStream.Length
     let payloadLength = totalLength - 4
-    let buffer = frameStream.GetBuffer()
-    BitConverter.TryWriteBytes(Span<byte>(buffer, 0, 4), payloadLength) |> ignore
-    stream.Write(buffer, 0, totalLength)
+    let frame = frameStream.GetBuffer()
+    BitConverter.TryWriteBytes(Span<byte>(frame, 0, 4), payloadLength) |> ignore
+    stream.Write(frame, 0, totalLength)
     stream.Flush()
 
 let sendRequestWithVersion (version: int) (stream: Stream) (request: Request) =
@@ -329,32 +362,73 @@ let sendResponseWithVersion (version: int) (stream: Stream) (response: Response)
 let sendResponse (stream: Stream) (response: Response) =
     sendResponseWithVersion ProtocolVersion stream response
 
-let private readExactly (stream: Stream) (count: int) =
-    let buffer = Array.zeroCreate count
-    let mutable offset = 0
-    let mutable complete = true
-    while complete && offset < count do
-        let read = stream.Read(buffer, offset, count - offset)
-        if read <= 0 then
-            complete <- false
-        else
-            offset <- offset + read
-    if complete then Some buffer else None
+let private sendChunkWithVersion (version: int) (stream: Stream) (kind: byte) (data: ArraySegment<byte>) =
+    let totalLength = 13 + data.Count
+    let header = scratch 16
+    BitConverter.TryWriteBytes(Span<byte>(header, 0, 4), totalLength - 4) |> ignore
+    BitConverter.TryWriteBytes(Span<byte>(header, 4, 4), version) |> ignore
+    header.[8] <- kind
+    BitConverter.TryWriteBytes(Span<byte>(header, 9, 4), data.Count) |> ignore
+    stream.Write(ReadOnlySpan<byte>(header, 0, 13))
 
-let tryReceiveFrame (stream: Stream) : byte[] option =
-    match readExactly stream 4 with
-    | None -> None
-    | Some header ->
+    if data.Count > 0 then
+        stream.Write(data.Array, data.Offset, data.Count)
+
+    stream.Flush()
+
+let sendStdoutChunk (stream: Stream) (data: ArraySegment<byte>) =
+    sendChunkWithVersion ProtocolVersion stream 18uy data
+
+let sendStderrChunk (stream: Stream) (data: ArraySegment<byte>) =
+    sendChunkWithVersion ProtocolVersion stream 19uy data
+
+let private readExactly (buffer: byte[]) (stream: Stream) (count: int) =
+    stream.ReadAtLeast(Span<byte>(buffer, 0, count), count, false) = count
+
+let private readFrameHeader (stream: Stream) : int option =
+    let header = scratch 16
+
+    if stream.ReadAtLeast(Span<byte>(header, 0, 4), 4, false) = 4 then
         let length = BitConverter.ToInt32(header, 0)
         if length <= 0 || length > MaxFrameLength then
             failwith ("invalid frame length " + string length)
-        readExactly stream length
+        Some length
+    else
+        None
+
+/// Read one frame into a pooled buffer. The caller owns the buffer and must return it.
+let tryReceiveFramePooled (stream: Stream) : ReceivedFrame option =
+    match readFrameHeader stream with
+    | None -> None
+    | Some length ->
+        let buffer = ArrayPool<byte>.Shared.Rent length
+
+        try
+            if readExactly buffer stream length then
+                Some { Buffer = buffer; Length = length }
+            else
+                ArrayPool<byte>.Shared.Return buffer
+                None
+        with _ ->
+            ArrayPool<byte>.Shared.Return buffer
+            reraise ()
+
+let tryReceiveFrame (stream: Stream) : byte[] option =
+    match readFrameHeader stream with
+    | None -> None
+    | Some length ->
+        let payload = Array.zeroCreate length
+
+        if readExactly payload stream length then
+            Some payload
+        else
+            None
 
 // Control requests (`GetStatus` = 2uy, `Shutdown` = 3uy) and control/error responses (`Status` = 12uy,
 // `ShuttingDown` = 13uy, `Failure` = 15uy) are decoded regardless of wire `ProtocolVersion` so a newer
 // or older `fsion` CLI can always inspect and stop/restart a mismatched `fsiond` on an explicit `--pipe`.
-let parseRequestWithVersion (payload: byte[]) : int * Request =
-    use stream = new MemoryStream(payload)
+let private parseRequestCore (payload: ArraySegment<byte>) : int * Request =
+    use stream = new MemoryStream(payload.Array, payload.Offset, payload.Count, false)
     use reader = new BinaryReader(stream, strictUtf8)
     let version = reader.ReadInt32()
     let kind = reader.ReadByte()
@@ -394,6 +468,13 @@ let parseRequestWithVersion (payload: byte[]) : int * Request =
                     defines, checkOnly
                 else
                     [||], false
+            // Protocol v8 always appends StreamOutput. A v7 payload ends after CheckOnly;
+            // accepting it keeps the seam tolerant while the v8 encoder always writes it.
+            let streamOutput =
+                if stream.Position < stream.Length then
+                    readStrictBoolean reader
+                else
+                    false
             ensureConsumed stream
             version,
             Execute
@@ -409,7 +490,8 @@ let parseRequestWithVersion (payload: byte[]) : int * Request =
                   PreludePath = preludePath
                   NoPrelude = noPrelude
                   Defines = defines
-                  CheckOnly = checkOnly }
+                  CheckOnly = checkOnly
+                  StreamOutput = streamOutput }
         | 5uy ->
             ensureConsumed stream
             version, GetMetrics
@@ -433,6 +515,12 @@ let parseRequestWithVersion (payload: byte[]) : int * Request =
             let data = if len > 0 then reader.ReadBytes len else [||]
             version, StdinChunk(data, eof)
         | _ -> failwith ("unknown request kind " + string kind)
+
+let parseRequestWithVersionSegment (payload: ArraySegment<byte>) : int * Request =
+    parseRequestCore payload
+
+let parseRequestWithVersion (payload: byte[]) : int * Request =
+    parseRequestCore (ArraySegment(payload, 0, payload.Length))
 
 let parseRequest (payload: byte[]) : Request = snd (parseRequestWithVersion payload)
 
@@ -540,4 +628,14 @@ let parseResponse (payload: byte[]) : Response =
             let maxBytes = reader.ReadInt32()
             ensureConsumed stream
             StdinReadRequest maxBytes
+        | 18uy
+        | 19uy ->
+            let len = reader.ReadInt32()
+            let name = if kind = 18uy then "stdout" else "stderr"
+
+            if len < 0 || len > MaxFrameLength || int64 len <> stream.Length - stream.Position then
+                failwith ("invalid " + name + " chunk length " + string len)
+
+            let data = if len > 0 then reader.ReadBytes len else [||]
+            if kind = 18uy then StdoutChunk data else StderrChunk data
         | _ -> failwith ("unknown response kind " + string kind)

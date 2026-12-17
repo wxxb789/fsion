@@ -391,7 +391,12 @@ pub const Delivery = union(enum) {
     delivered: struct { resp: protocol.Response, diags: []protocol.Diagnostic },
 };
 
-pub fn sendAndReceiveImpl(conn: *Conn, frame: []const u8, timeout_ms: ?i32, allow_stdin: bool) Delivery {
+pub const SendOptions = struct {
+    allow_stdin: bool = true,
+    live_output: bool = false,
+};
+
+pub fn sendAndReceiveImpl(conn: *Conn, frame: []const u8, timeout_ms: ?i32, options: SendOptions) Delivery {
     const deadline_ns: ?i64 = if (timeout_ms) |t| blk: {
         if (t <= 0) break :blk null;
         // Last-resort client safety net matching Program.fs: timeoutMs + 30000ms.
@@ -415,8 +420,16 @@ pub fn sendAndReceiveImpl(conn: *Conn, frame: []const u8, timeout_ms: ?i32, allo
         var diags: []protocol.Diagnostic = &.{};
         const resp = protocol.parseResponse(conn.frameData(), &diags);
         switch (resp) {
+            .stdout_chunk => |data| {
+                if (options.live_output) writeStdout(data);
+                continue;
+            },
+            .stderr_chunk => |data| {
+                if (options.live_output) writeStderr(data);
+                continue;
+            },
             .stdin_read_request => |raw_max| {
-                if (!allow_stdin) {
+                if (!options.allow_stdin) {
                     var eof_chunk = protocol.buildStdinChunkFrame(&.{}, true);
                     defer eof_chunk.deinit();
                     if (!conn.writeAll(eof_chunk.slice())) return .no_response;
@@ -435,7 +448,11 @@ pub fn sendAndReceiveImpl(conn: *Conn, frame: []const u8, timeout_ms: ?i32, allo
 }
 
 pub fn sendAndReceive(conn: *Conn, frame: []const u8, timeout_ms: ?i32) Delivery {
-    return sendAndReceiveImpl(conn, frame, timeout_ms, true);
+    return sendAndReceiveImpl(conn, frame, timeout_ms, .{});
+}
+
+pub fn sendAndReceiveExecute(conn: *Conn, frame: []const u8, timeout_ms: ?i32, live_output: bool) Delivery {
+    return sendAndReceiveImpl(conn, frame, timeout_ms, .{ .live_output = live_output });
 }
 
 pub fn sendControlWithFallback(env_block: EnvSlice, endpoint: []const u8, is_shutdown: bool) ?struct { resp: protocol.Response, raw_buf: []u8, diags: []protocol.Diagnostic } {

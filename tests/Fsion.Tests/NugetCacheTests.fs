@@ -115,6 +115,71 @@ type NugetCacheTests() =
                 tryDeleteDirectory cacheDirectory)
 
     [<Fact>]
+    member _.``native assets survive cold restore and warm cache-hit resolution`` () =
+        withContext "nuget-native-assets" (fun context directory ->
+            let cacheDirectory = createTempDir "nuget-native-cache"
+            let packageId = uniquePackageId "fsionnative"
+            let firstPackages = Path.Combine(directory, "native-packages-first")
+            let secondPackages = Path.Combine(directory, "native-packages-second")
+            let runtimeDirectory = System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory()
+
+            let nativeSource =
+                [ "System.Native.dll"
+                  "libSystem.Native.so"
+                  "libSystem.Native.dylib"
+                  "System.IO.Compression.Native.dll" ]
+                |> List.map (fun name -> Path.Combine(runtimeDirectory, name))
+                |> List.tryFind File.Exists
+
+            try
+                let rid = System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier
+                let feed = createNativeProbePackage directory packageId rid nativeSource
+                writeNugetConfig directory feed
+
+                writeFile
+                    directory
+                    "native-probe.fsx"
+                    ("#r \"nuget: " + packageId + ", 1.0.0\"\n"
+                     + "let path = FsionNativePkgNs.NativeProbe.NativeAssetPath()\n"
+                     + "printfn \"exists=%b\" (System.IO.File.Exists path)\n"
+                     + "let mutable handle = nativeint 0\n"
+                     + "printfn \"load=%b\" (System.Runtime.InteropServices.NativeLibrary.TryLoad(path, &handle))\n"
+                     + "if handle <> nativeint 0 then System.Runtime.InteropServices.NativeLibrary.Free handle\n")
+
+                let assertProbe (result: ProcessResult) =
+                    Assert.True(result.ExitCode = 0, result.Stderr)
+                    Assert.Contains("exists=true", result.Stdout)
+
+                    match nativeSource with
+                    | Some _ -> Assert.Contains("load=true", result.Stdout)
+                    | None -> Assert.Contains("load=false", result.Stdout)
+
+                let firstEnvironment = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", firstPackages ]
+
+                let coldWarmup = context.Run([ "warmup" ], timeoutMs = 240000, extraEnv = firstEnvironment)
+                Assert.Equal(0, coldWarmup.ExitCode)
+
+                let cold = context.Run([ "native-probe.fsx" ], timeoutMs = 240000, extraEnv = firstEnvironment)
+                assertProbe cold
+
+                let stopped = context.Run([ "daemon"; "stop" ], timeoutMs = 60000, extraEnv = firstEnvironment)
+                Assert.Equal(0, stopped.ExitCode)
+
+                purgeDependencyManagerCache packageId
+                Directory.Move(feed, feed + "-away")
+
+                let secondEnvironment = [ "FSION_CACHE_DIR", cacheDirectory; "NUGET_PACKAGES", secondPackages ]
+
+                let warmWarmup = context.Run([ "warmup" ], timeoutMs = 240000, extraEnv = secondEnvironment)
+                Assert.Equal(0, warmWarmup.ExitCode)
+
+                let warm = context.Run([ "native-probe.fsx" ], timeoutMs = 240000, extraEnv = secondEnvironment)
+                assertProbe warm
+            finally
+                purgeDependencyManagerCache packageId
+                tryDeleteDirectory cacheDirectory)
+
+    [<Fact>]
     member _.``cached nuget hits preserve source line numbers and subdirectory __SOURCE_DIRECTORY__`` () =
         withContext "nuget-line-numbers" (fun context directory ->
             let cacheDirectory = createTempDir "nuget-line-numbers-cache"

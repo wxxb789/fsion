@@ -6,14 +6,15 @@ Read [Core Design](../core-design.md) for enduring architectural invariants and 
 
 ## Lifecycle Convention
 
-- **Active queue**: `0013` (zero-friction install and `dotnet fsi` CLI drop-in).
+- **Active queue**: `0014` (agent batch outcome safety, Protocol v8 streaming, transitive `#load` refresh).
 - **Archive**: Once a goal's outcome is accepted, move the completed goal file into `docs/goals/archive/` (adjusting relative links for the `archive/` directory depth only). Never rewrite archived contracts (exceptions: owner-authorized privacy/security redaction or relative-link repair, preserving all scope, completion criteria, and measurements verbatim).
 
 ## Active Series
 
-Active: [0013-zero-friction-install-and-fsi-cli-dropin.md](0013-zero-friction-install-and-fsi-cli-dropin.md)
-(zero-friction install, verified distribution, and `dotnet fsi` CLI drop-in on the merged `main`
-after Goal `0012`).
+Active: [0014-agent-batch-safety-streaming-v8-and-load-graph.md](0014-agent-batch-safety-streaming-v8-and-load-graph.md)
+(opt-in non-replayable `batch` items with `outcomeUnknown`, Protocol v8 live `stdout`/`stderr`
+streaming with pooled frame buffers and lazy stdin, transitive `#load` prelude hashing, the FCS
+reflection canary, and Native Assets NuGet coverage on the merged `main` after Goal `0013`).
 
 The archived Quint series was deliberately contractive: `0011` covered in-process reactor admission and pool ownership, while `0012` covered cross-process endpoint, multiplexed IPC and generation recovery on the harness established by `0011`. Do not add a third goal just to track implementation work. GC, weak-reference and handle cleanup remain covered by `SessionTests`, `IsolationTests` and `StateGuardTests` rather than a separate formal goal. The series is grounded in the [runtime invariants](../runtime-invariants.md) after the Seams A–D remediation, including ALC-scoped hook ownership, taint retirement, startup leases and multiplexed connections. Goal number `0010` is reserved for the existing [unified Zig client benchmark evidence](../evidence/0010-benchmark-report.md); no missing historical goal contract is invented.
 
@@ -21,6 +22,7 @@ The archived Quint series was deliberately contractive: `0011` covered in-proces
 
 | Goal | Status | Prerequisite | Intended Outcome |
 |---|---|---|---|
+| [0013-zero-friction-install-and-fsi-cli-dropin.md](0013-zero-friction-install-and-fsi-cli-dropin.md) | Completed (merged `7e28cd9`) | `0012` | Verified distribution/installers, runtime roll-forward, POSIX symlink daemon discovery, `dotnet fsi` CLI drop-in flags, `--check`, and lightweight `daemon status --json` / `doctor` |
 | [0001-native-cli-and-warm-reactor-slice.md](archive/0001-native-cli-and-warm-reactor-slice.md) | Completed | None | 100% F# (`net10.0;net11.0`) NativeAOT `fsion` thin client + auto-started `fsiond` in-memory reactor over private local IPC with `dotnet fsi` output/exit parity |
 | [0002-collectible-fission-pool-and-isolation.md](archive/0002-collectible-fission-pool-and-isolation.md) | Completed | `0001` | Background-replenished `collectible = true` session pool, multi-threaded `AsyncLocal` stream/context isolation, Windows file-handle hygiene, and structured `--json` diagnostics |
 | [0003-stateful-sessions-and-runaway-recovery.md](archive/0003-stateful-sessions-and-runaway-recovery.md) | Completed | `0002` | Opt-in `--session <id>` multi-turn stateful sessions + `--timeout <ms>` cooperative cancellation and automatic drain-and-respawn recovery on infinite loops |

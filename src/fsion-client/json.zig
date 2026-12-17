@@ -29,11 +29,22 @@ pub fn appendJsonString(out: *Buf, s: []const u8) void {
     out.u8Val('"');
 }
 
-pub fn formatExecutionResultWithId(out: *Buf, id: ?[]const u8, elapsed_ms: f64, res: protocol.ExecutionResult) void {
+fn formatExecutionResultCore(
+    out: *Buf,
+    id: ?[]const u8,
+    elapsed_ms: f64,
+    res: protocol.ExecutionResult,
+    error_category: ?[]const u8,
+) void {
     out.u8Val('{');
     if (id) |item_id| {
         out.bytes("\"id\":");
         appendJsonString(out, item_id);
+        out.u8Val(',');
+    }
+    if (error_category) |category| {
+        out.bytes("\"error\":");
+        appendJsonString(out, category);
         out.u8Val(',');
     }
     out.bytes("\"exitCode\":");
@@ -70,6 +81,14 @@ pub fn formatExecutionResultWithId(out: *Buf, id: ?[]const u8, elapsed_ms: f64, 
         out.u8Val('}');
     }
     out.bytes("]}");
+}
+
+pub fn formatExecutionResultWithId(out: *Buf, id: ?[]const u8, elapsed_ms: f64, res: protocol.ExecutionResult) void {
+    formatExecutionResultCore(out, id, elapsed_ms, res, null);
+}
+
+pub fn formatOutcomeUnknown(out: *Buf, id: ?[]const u8, elapsed_ms: f64, res: protocol.ExecutionResult) void {
+    formatExecutionResultCore(out, id, elapsed_ms, res, "outcomeUnknown");
 }
 
 pub fn formatExecutionResult(out: *Buf, elapsed_ms: f64, res: protocol.ExecutionResult) void {
@@ -159,6 +178,7 @@ pub const BatchItem = struct {
     timeout_ms: ?i32 = null,
     no_prelude: ?bool = null,
     prelude: ?[]u8 = null,
+    replayable: ?bool = null,
 
     pub fn deinit(self: *BatchItem) void {
         if (self.id) |s| common.osFree(s);
@@ -179,6 +199,8 @@ pub const BatchItem = struct {
 pub const BatchParseResult = union(enum) {
     ok: BatchItem,
     err: []const u8,
+    /// Heap-backed error text owned by the caller, which must free it.
+    owned_err: Buf,
 };
 
 const Parser = struct {
@@ -571,6 +593,15 @@ pub fn parseBatchLine(line: []const u8) BatchParseResult {
                     item.deinit();
                     return .{ .err = "field 'reset' must be a boolean" };
                 }
+            } else if (std.mem.eql(u8, key, "replayable")) {
+                if (p.parseNull()) {
+                    item.replayable = null;
+                } else if (p.parseBool()) |b| {
+                    item.replayable = b;
+                } else {
+                    item.deinit();
+                    return .{ .err = "field 'replayable' must be a boolean" };
+                }
             } else if (std.mem.eql(u8, key, "timeoutMs")) {
                 if (p.parseNull()) {
                     item.timeout_ms = null;
@@ -610,10 +641,11 @@ pub fn parseBatchLine(line: []const u8) BatchParseResult {
                     return .{ .err = "field 'prelude' must be a string" };
                 }
             } else {
-                if (!p.skipValue(0)) {
-                    item.deinit();
-                    return .{ .err = "invalid JSON value" };
-                }
+                var unknown = Buf{};
+                unknown.bytes("unknown batch field: ");
+                unknown.bytes(key);
+                item.deinit();
+                return .{ .owned_err = unknown };
             }
 
             const next = p.peek() orelse {

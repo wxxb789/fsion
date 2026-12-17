@@ -142,7 +142,7 @@ module Client =
     /// Build fingerprint embedded in the Zig client; it names the protocol MVID
     /// so a stale daemon is rejected instead of serving a mismatched wire schema.
     let fingerprint (framework: string) (mvidHex: string) : string =
-        sprintf "p7-%s-%s" framework mvidHex
+        sprintf "p8-%s-%s" framework mvidHex
 
     /// Places a pre-built Fsion.Protocol assembly is looked for, in order.
     let protocolAssemblyCandidates (repoRoot: string) (outputDirectory: string) (framework: string) : string list =

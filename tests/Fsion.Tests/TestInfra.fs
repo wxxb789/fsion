@@ -324,6 +324,92 @@ let createTinyPackage (directory: string) (packageId: string) : string =
 
     feed
 
+/// Pack a managed package containing runtimes/<rid>/native assets plus a managed
+/// helper that reports the native asset path from its installed location.
+let createNativeProbePackage
+    (directory: string)
+    (packageId: string)
+    (runtimeIdentifier: string)
+    (nativeSource: string option)
+    : string =
+    let sourceDirectory = Path.Combine(directory, "native-package-source")
+    Directory.CreateDirectory sourceDirectory |> ignore
+
+    let nativeDirectory = Path.Combine(sourceDirectory, "native")
+    Directory.CreateDirectory nativeDirectory |> ignore
+
+    match nativeSource with
+    | Some source -> File.Copy(source, Path.Combine(nativeDirectory, Path.GetFileName source), true)
+    | None -> writeFile nativeDirectory "fsion-native-probe.txt" "fsion-native-probe"
+
+    writeFile
+        sourceDirectory
+        (packageId + ".csproj")
+        ("<Project Sdk=\"Microsoft.NET.Sdk\">\n"
+         + "  <PropertyGroup>\n"
+         + "    <TargetFramework>net10.0</TargetFramework>\n"
+         + "    <PackageId>"
+         + packageId
+         + "</PackageId>\n"
+         + "    <Version>1.0.0</Version>\n"
+         + "    <NativeRid Condition=\"'$(NativeRid)' == ''\">"
+         + runtimeIdentifier
+         + "</NativeRid>\n"
+         + "    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>\n"
+         + "  </PropertyGroup>\n"
+         + "  <ItemGroup>\n"
+         + "    <Compile Include=\"NativeProbe.cs\" />\n"
+         + "    <None Include=\"native/**\" Pack=\"true\" PackagePath=\"runtimes/$(NativeRid)/native/\" />\n"
+         + "  </ItemGroup>\n"
+         + "</Project>\n")
+
+    writeFile
+        sourceDirectory
+        "NativeProbe.cs"
+        ("using System;\n"
+         + "using System.IO;\n"
+         + "using System.Runtime.InteropServices;\n\n"
+         + "namespace FsionNativePkgNs;\n\n"
+         + "public static class NativeProbe\n"
+         + "{\n"
+         + "    public static string NativeAssetPath()\n"
+         + "    {\n"
+         + "        var assemblyDirectory = Path.GetDirectoryName(typeof(NativeProbe).Assembly.Location);\n"
+         + "        var packageRoot = Path.GetFullPath(Path.Combine(assemblyDirectory, \"..\", \"..\"));\n"
+         + "        var nativeDirectory = Path.Combine(packageRoot, \"runtimes\", RuntimeInformation.RuntimeIdentifier, \"native\");\n"
+         + "        if (Directory.Exists(nativeDirectory))\n"
+         + "        {\n"
+         + "            foreach (var candidate in Directory.GetFiles(nativeDirectory))\n"
+         + "            {\n"
+         + "                return candidate;\n"
+         + "            }\n"
+         + "        }\n"
+         + "        return Path.Combine(nativeDirectory, \"missing\");\n"
+         + "    }\n"
+         + "}\n")
+
+    let feed = Path.Combine(directory, "native-nuget-feed")
+
+    let pack =
+        runProcess
+            "dotnet"
+            [ "pack"
+              Path.Combine(sourceDirectory, packageId + ".csproj")
+              "-c"
+              "Release"
+              "-o"
+              feed
+              "-p:NativeRid=" + runtimeIdentifier ]
+            directory
+            []
+            None
+            240000
+
+    if pack.ExitCode <> 0 then
+        failwith ("dotnet pack (native probe) failed: " + pack.Stdout + pack.Stderr)
+
+    feed
+
 let purgeDependencyManagerCache (packageId: string) =
     let cacheDirectory =
         Path.Combine(Environment.GetFolderPath Environment.SpecialFolder.UserProfile, ".packagemanagement", "nuget", "Cache")

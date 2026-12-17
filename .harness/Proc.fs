@@ -143,12 +143,55 @@ module Proc =
 
     /// Run a child with its output streamed to this process.
     let runStreaming (workingDirectory: string) (executable: string) (arguments: string list) : int =
-        let info = startInfo executable arguments workingDirectory false []
+        // fsiond has no inherited OS std handles (detached spawn), so a waiting
+        // child would write into a void. Redirect and pump through Console.Out/Error,
+        // which Ambient maps to the run's writers; a real console keeps inheritance.
+        let redirect = Console.IsOutputRedirected || Console.IsErrorRedirected
+        let info = startInfo executable arguments workingDirectory redirect []
         use proc = new Process()
         proc.StartInfo <- info
         if not (proc.Start()) then failwithf "failed to start %s" executable
-        proc.WaitForExit()
-        proc.ExitCode
+        let mutable pumps: Task[] = [||]
+        let mutable cleanup: unit -> unit = ignore
+
+        if redirect then
+            let pump (reader: StreamReader) (writer: TextWriter) =
+                task {
+                    let buffer = Array.zeroCreate<char> 4096
+                    let mutable running = true
+
+                    while running do
+                        let! read = reader.ReadAsync(buffer, 0, buffer.Length)
+
+                        if read = 0 then
+                            running <- false
+                        else
+                            writer.Write(buffer, 0, read)
+                            writer.Flush()
+                }
+
+            let stdoutReader = new StreamReader(proc.StandardOutput.BaseStream, utf8)
+            let stderrReader = new StreamReader(proc.StandardError.BaseStream, utf8)
+            cleanup <- fun () ->
+                stdoutReader.Dispose()
+                stderrReader.Dispose()
+            pumps <-
+                [| Task.Run(fun () -> (pump stdoutReader Console.Out) :> Task)
+                   Task.Run(fun () -> (pump stderrReader Console.Error) :> Task) |]
+
+        try
+            proc.WaitForExit()
+
+            if redirect then
+                try
+                    Task.WaitAll(pumps, pipeDrainTimeout) |> ignore
+                with _ ->
+                    ()
+
+            proc.ExitCode
+        finally
+            cleanup ()
+
 
     let private waitForExitResponsive (proc: Process) (timeout: TimeSpan option) : bool =
         match timeout with

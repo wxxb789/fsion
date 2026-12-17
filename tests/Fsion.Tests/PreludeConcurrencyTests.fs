@@ -309,7 +309,9 @@ type PreludeConcurrencyTests() =
                         directory
                         "thr-a.fsx"
                         (sprintf
-                            "System.IO.File.AppendAllText(@\"%s.count\", \"x\")\nif not (System.IO.File.Exists(@\"%s\")) then\n    System.IO.File.WriteAllText(@\"%s\", \"1\")\n    while not (System.IO.File.Exists(@\"%s\")) do System.Threading.Thread.Sleep 20\nlet thrVal = \"A2\"\n"
+                            "let thrEvalIndex = (if System.IO.File.Exists(@\"%s.count\") then System.IO.File.ReadAllText(@\"%s.count\").Length else 0) + 1\nSystem.IO.File.AppendAllText(@\"%s.count\", \"x\")\nif not (System.IO.File.Exists(@\"%s\")) then\n    System.IO.File.WriteAllText(@\"%s\", \"1\")\n    while not (System.IO.File.Exists(@\"%s\")) do System.Threading.Thread.Sleep 20\nlet thrVal = \"A2\"\n"
+                            thrAEntered
+                            thrAEntered
                             thrAEntered
                             thrAEntered
                             thrAEntered
@@ -321,24 +323,31 @@ type PreludeConcurrencyTests() =
                     let thrRunBuiltin =
                         runProcess Fsion.Tests.TestInfra.fsionBinary [ "warmup" ] daemonDir thrEnv None 120000
                     Assert.True(thrRunBuiltin.ExitCode = 0, thrRunBuiltin.Stderr)
-                    let thrRunBare =
-                        System.Threading.Tasks.Task.Run(fun () ->
-                            runProcess Fsion.Tests.TestInfra.fsionBinary [ "--no-prelude"; "warmup" ] daemonDir thrEnv None 120000)
-                    System.Threading.Thread.Sleep 150
                     let thrClaimA =
                         System.Threading.Tasks.Task.Run(fun () ->
                             runProcess
                                 Fsion.Tests.TestInfra.fsionBinary
-                                [ "--prelude"; thrAPath; "-e"; sprintf "let n = System.IO.File.ReadAllText(@\"%s.count\").Length in System.Console.Write(thrVal + \"|\" + string n)" thrAEntered ]
+                                [ "--prelude"; thrAPath; "-e"; "System.Console.Write(thrVal + \"|\" + string thrEvalIndex)" ]
                                 daemonDir
                                 thrEnv
                                 None
                                 120000)
                     waitFor "claimant for thr-a waiting" (fun () ->
                         (readSharedLog thrLog).Contains("session-claim waiting"))
+                    // Start the bare pool request only after the claimant has registered as a
+                    // waiter. Otherwise a slow bare warmup can evict the A2 slot between the
+                    // replenisher publishing it and the claimant's Claim call, which makes the
+                    // prelude evaluate twice for reasons unrelated to this isolation test.
+                    let thrRunBare =
+                        System.Threading.Tasks.Task.Run(fun () ->
+                            runProcess Fsion.Tests.TestInfra.fsionBinary [ "--no-prelude"; "warmup" ] daemonDir thrEnv None 120000)
+                    System.Threading.Thread.Sleep 150
                     writeFile directory "thr-a-release.txt" "go"
                     let claimADone = thrClaimA.GetAwaiter().GetResult()
                     Assert.True(claimADone.ExitCode = 0, claimADone.Stderr)
+                    // The prelude captures its own evaluation index. A background refill
+                    // after the claim may increment the global count, but the claimed
+                    // session still reports 1; a cold-created second session reports 2.
                     Assert.Equal("A2|1", claimADone.Stdout)
                     let _ = thrReplenishA.GetAwaiter().GetResult()
                     let bareDone = thrRunBare.GetAwaiter().GetResult()

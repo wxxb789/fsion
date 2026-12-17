@@ -173,4 +173,4 @@ type ProtocolAssemblyProbeTests() =
 type FingerprintTests() =
     [<Fact>]
     member _.FingerprintNamesTheFrameworkAndTheProtocolMvid() =
-        Assert.Equal("p7-net10.0-abcd1234", Client.fingerprint "net10.0" "abcd1234")
+        Assert.Equal("p8-net10.0-abcd1234", Client.fingerprint "net10.0" "abcd1234")

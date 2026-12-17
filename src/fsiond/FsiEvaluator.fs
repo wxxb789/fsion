@@ -15,81 +15,8 @@ open Fsion.Protocol
 open Fsiond.Ambient
 open Fsiond.GlobalHooks
 open Fsiond.HandleTracker
+open Fsiond.RunTextWriter
 open Fsiond.RuntimeGuards
-
-type RunTextWriter() =
-    inherit TextWriter()
-
-    let inner = new StringWriter()
-    let gate = obj ()
-
-    member _.SafeText() = lock gate (fun () -> inner.ToString())
-
-    member _.SafeLength() = lock gate (fun () -> inner.GetStringBuilder().Length)
-
-    member _.TruncateAt(index: int) = lock gate (fun () -> inner.GetStringBuilder().Length <- index)
-
-    member _.ReplaceInBuilder(oldValue: string, newValue: string) =
-        lock gate (fun () -> inner.GetStringBuilder().Replace(oldValue, newValue) |> ignore)
-
-    member _.ReplaceDiagnosticSource(sourcePath: string, fileName: string) =
-        lock gate (fun () ->
-            let builder = inner.GetStringBuilder()
-            let oldPrefix = sourcePath + "("
-            let newPrefix = fileName + "("
-
-            let isLocationHeader (startAfterParen: int) =
-                let mutable pos = startAfterParen
-                let len = builder.Length
-
-                while pos < len && Char.IsDigit builder.[pos] do
-                    pos <- pos + 1
-
-                if pos > startAfterParen && pos < len && builder.[pos] = ',' then
-                    let colStart = pos + 1
-                    pos <- colStart
-
-                    while pos < len && Char.IsDigit builder.[pos] do
-                        pos <- pos + 1
-
-                    pos > colStart
-                    && pos + 3 <= len
-                    && builder.[pos] = ')'
-                    && builder.[pos + 1] = ':'
-                    && builder.[pos + 2] = ' '
-                else
-                    false
-
-            let mutable index = 0
-
-            while index >= 0 && index <= builder.Length - oldPrefix.Length do
-                let found = builder.ToString().IndexOf(oldPrefix, index, StringComparison.Ordinal)
-
-                if found < 0 then
-                    index <- -1
-                elif
-                    (found = 0 || builder.[found - 1] = '\n' || builder.[found - 1] = '\r')
-                    && isLocationHeader (found + oldPrefix.Length)
-                then
-                    builder.Remove(found, sourcePath.Length).Insert(found, fileName) |> ignore
-                    index <- found + newPrefix.Length
-                else
-                    index <- found + oldPrefix.Length)
-
-    override _.Encoding = inner.Encoding
-
-    override _.Write(value: char) = lock gate (fun () -> inner.Write value)
-
-    override _.Write(value: string) = lock gate (fun () -> inner.Write value)
-
-    override _.Write(buffer: char[], index: int, count: int) =
-        lock gate (fun () -> inner.Write(buffer, index, count))
-
-    override _.WriteLine(value: string) = lock gate (fun () -> inner.WriteLine value)
-
-    override _.WriteLine() = lock gate (fun () -> inner.WriteLine())
-
-    override _.Flush() = lock gate (fun () -> inner.Flush())
 
 type private NoopEventLoop() =
     member _.Run() = true
@@ -194,6 +121,7 @@ let removeOwnedHandlers (claimed: WarmSession) : HookSnapshot =
         remove owned
         owned
 
+[<NoComparison; NoEquality>]
 type PreparedSource =
     { SourceName: string
       SourcePath: string
@@ -201,7 +129,8 @@ type PreparedSource =
       ScriptDirectory: string
       LoadedText: string option
       Rewritten: (string * string) option
-      ManagedAssemblies: string list }
+      ManagedAssemblies: string list
+      StderrNormalizer: (string -> string) option }
 
 exception PreludeEvaluationFailure of attemptedTag: Prelude.Tag * inner: exn
 
@@ -451,7 +380,7 @@ let private evaluateUserPrelude
             session.EvalInteraction("#cd @\"" + Prelude.escapeVerbatim directory + "\"")
 
             let managedAssemblies =
-                match NugetCache.prepare session.InteractiveChecker logPath text directory path [||] with
+                match NugetCache.prepare session.InteractiveChecker logPath text directory path [||] contentHash with
                 | Some plan ->
                     session.EvalInteraction(NugetCache.referenceBlock plan, "fsion-prelude-refs.fsx")
                     session.EvalInteraction(plan.RewrittenSource, path)
@@ -635,9 +564,31 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
             let directiveSource =
                 if request.Mode = "file" && sourceExists then sourcePath else sourceName
 
-            NugetCache.prepare checker logPath text scriptDirectory directiveSource request.Defines
+            NugetCache.prepare checker logPath text scriptDirectory directiveSource request.Defines ""
             |> Option.map (fun plan -> NugetCache.referenceBlock plan, plan.RewrittenSource, plan.ReferencedAssemblies)
         | _ -> None
+
+    let fileName = Path.GetFileName sourcePath
+
+    let stdinFix (line: string) =
+        line.Replace("stdin(1,1): error FS0078", "stdin(0,1): error FS0078")
+
+    // `dotnet fsi` strips the directory from diagnostic headers on Windows only
+    // when it actually runs the file. `--check` keeps the compiler's full path so
+    // plain and --json check output stay byte-identical.
+    let stderrNormalizer =
+        if request.Mode = "file" && not sourceExists then
+            Some stdinFix
+        elif
+            not request.CheckOnly
+            && request.Mode = "file"
+            && sourceExists
+            && OperatingSystem.IsWindows()
+            && not (String.Equals(sourcePath, fileName, StringComparison.Ordinal))
+        then
+            Some(fun line -> stdinFix (normalizeDiagnosticLine sourcePath fileName line))
+        else
+            None
 
     { SourceName = sourceName
       SourcePath = sourcePath
@@ -645,7 +596,8 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
       ScriptDirectory = scriptDirectory
       LoadedText = loadedText
       Rewritten = rewritten |> Option.map (fun (block, source, _) -> block, source)
-      ManagedAssemblies = rewritten |> Option.map (fun (_, _, paths) -> paths) |> Option.defaultValue [] }
+      ManagedAssemblies = rewritten |> Option.map (fun (_, _, paths) -> paths) |> Option.defaultValue []
+      StderrNormalizer = stderrNormalizer }
 
 let internal changeCompilerDirectory (claimed: WarmSession) (session: FsiEvaluationSession) (directory: string) =
     if not (String.Equals(claimed.CompilerDirectory, directory, StringComparison.Ordinal)) then
@@ -717,7 +669,7 @@ let evaluate
     let mutable attemptedDirectory = ""
     let mutable typesBeforeCurrentEval = 0
 
-    let evalCode (code: string) (scriptName: string) (normalizeWindowsHeader: bool) =
+    let evalCode (code: string) (scriptName: string) =
         let chunks = splitInteractions request.Defines code scriptName
 
         try
@@ -749,26 +701,17 @@ let evaluate
             if mayMutateCompilerDirectory code then
                 claimed.CompilerDirectory <- ""
 
-            // Windows `dotnet fsi` strips the directory from diagnostic headers when `sourcePath`
-            // shares the process drive (`file.fsx(l,c):`), whereas Linux/macOS `dotnet fsi` prints
-            // the full `/path/to/file.fsx(l,c):` header emitted by FCS (verified on 3-OS CI).
-            if normalizeWindowsHeader && OperatingSystem.IsWindows() then
-                let fileName = Path.GetFileName prepared.SourcePath
-
-                if not (String.Equals(prepared.SourcePath, fileName, StringComparison.Ordinal)) then
-                    errWriter.ReplaceDiagnosticSource(prepared.SourcePath, fileName)
-
     let run () =
         match prepared.Rewritten with
         | Some (referenceBlock, rewrittenSource) ->
             changeDirectory prepared.ScriptDirectory
             session.EvalInteraction(referenceBlock, "fsion-nuget-refs.fsx")
-            evalCode rewrittenSource checkedSourceName (request.Mode = "file" && prepared.SourceExists)
+            evalCode rewrittenSource checkedSourceName
         | None ->
             if request.Mode = "file" then
                 if prepared.SourceExists then
                     changeDirectory prepared.ScriptDirectory
-                    evalCode (defaultArg prepared.LoadedText "") checkedSourceName true
+                    evalCode (defaultArg prepared.LoadedText "") checkedSourceName
                 else
                     changeDirectory request.WorkingDirectory
                     checkedSource <- true
@@ -776,17 +719,12 @@ let evaluate
                     attemptedScriptName <- "stdin"
 
                     try
-                        try
-                            session.EvalInteraction(attemptedCode, "stdin")
-                        with :? FsiCompilationException ->
-                            // dotnet fsi reports the synthetic #load location as stdin(0,1); FCS uses stdin(1,1).
-                            errWriter.ReplaceInBuilder("stdin(1,1): error FS0078", "stdin(0,1): error FS0078")
-                            reraise ()
+                        session.EvalInteraction(attemptedCode, "stdin")
                     finally
                         claimed.CompilerDirectory <- ""
             else
                 changeDirectory request.WorkingDirectory
-                evalCode (defaultArg prepared.LoadedText "") prepared.SourceName false
+                evalCode (defaultArg prepared.LoadedText "") prepared.SourceName
 
     // Throwing Eval* APIs print diagnostics to the error writer but construct FsiCompilationException
     // with ErrorInfos = None (runtime failures throw the same type), so only a non-throwing evaluation

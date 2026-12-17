@@ -251,7 +251,7 @@ type DaemonIntrospectionTests() =
             let root = document.RootElement
             Assert.True(root.GetProperty("running").GetBoolean())
             Assert.Equal(endpointOf context, root.GetProperty("endpoint").GetString())
-            Assert.Equal(7, root.GetProperty("protocolVersion").GetInt32())
+            Assert.Equal(Fsion.Protocol.ProtocolVersion, root.GetProperty("protocolVersion").GetInt32())
             Assert.True(root.GetProperty("warm").GetBoolean())
             Assert.True(root.GetProperty("generationId").GetString().Length > 0)
             Assert.True(root.GetProperty("pid").GetInt32() > 0))

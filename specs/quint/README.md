@@ -123,7 +123,7 @@ mutation passes):
 ## Endpoint finite configuration
 
 `endpoint.qnt` models the client/daemon boundary below the reactor. Stages are sequenced
-(cold start, serve, retire/drain, tombstones, oneshot, batch) to keep TLC finite without
+(cold start, serve, retire/drain, tombstones, oneshot, batch, stream) to keep TLC finite without
 enumerating unrelated sub-protocol products; every stage still admits its safety-relevant
 interleavings.
 
@@ -136,25 +136,29 @@ interleavings.
 | Retirement | Wedged timeout, Wedged disconnect, Tainted, Shutdown, idle TTL, crash | non-collateral drain and replacement rules |
 | Named session | one, with a `.gen` tombstone | generation loss, `--reset`, current-generation-only TTL eviction |
 | IPC | one active `Execute`, detach-before-executed, late chunk | stdin routing and terminal-response accounting |
-| Batch | fresh/reused send and delivery classes | at-most-one retry on `.not_delivered` or reused `.eof_before_response` |
+| Batch | fresh/reused send and delivery classes | one replay of an ambiguous accepted item; reconnect attempts only for incomplete writes |
+| Batch policy | replayable/non-replayable, `BATCH_OUTCOME_UNKNOWN` | at-most-once execution for non-replayable items; unknown outcomes are never reported as replayable successes |
+| Stream (v8) | chunks, terminal, mid-stream disconnect | chunk-before-terminal ordering, at-most-one terminal frame, no terminal after disconnect |
 
-TLC explores 1,254,082 generated / 1,194,906 distinct states at depth 47 (exhaustive
+TLC explores 2,810,145 generated / 1,891,959 distinct states at depth 46 (exhaustive
 `quint verify --backend=tlc`, well under the 5M goal budget). `val safety` conjoins
 `endpointExclusive`, `coldStartSafe`, `retirementSound`, `siblingClosure`, `tombstoneSound`,
-`multiplexSound`, `oneshotIsolation` and `batchRetrySound`.
+`multiplexSound`, `oneshotIsolation`, `batchRetrySound`, `batchOutcomeSound` and `streamSound`.
 
-Twenty-four checked-in witnesses cover cold-start lease/`.busy`, endpoint ownership, sibling
+Thirty-two checked-in witnesses cover cold-start lease/`.busy`, endpoint ownership, sibling
 idle closure/drain, Wedged timeout/disconnect, Tainted drain, cooperative timeout, shutdown
 without respawn, idempotent stop, one-shot collision/isolation, named loss/reset, stale/current
-TTL sweeps, stdin detachment, late discard and batch stale-EOF/no-response/deadline/fresh-EOF.
+TTL sweeps, stdin detachment, late discard, batch stale-EOF/no-response/deadline/fresh-EOF/outcome-unknown,
+stream chunks-then-terminal and a mid-stream disconnect without a terminal frame.
 
-Seventeen single-line mutants each produce a `quint run` counterexample for the intended rule:
+Twenty-two single-line mutants each produce a `quint run` counterexample for the intended rule:
 lease-less spawn,
 bind before init, sibling keep-alive left open, late chunk routed, Executed before detach,
 cooperative timeout retiring, idle stop clearing tombstones, release before teardown, respawn
 outside retirement, successor socket unlinked, generation loss claimed as live, stale/current
 TTL deletion, one-shot sharing the daemon, batch reuse after `.no_response`, batch reuse without
-a probe and batch retry from `.no_response`.
+a probe, batch retry from `.no_response`, a non-replayable item retried, an unbounded stream
+chunk counter, and a terminal flag without the terminal state.
 
 ## FIFO ordering note
 

@@ -297,7 +297,20 @@ type RunTextWriter() as this =
                 inner.Flush()
 
                 match sink, flusher with
-                | Some _, Some write when not stopped -> Some write
+                | Some _, Some write when not stopped ->
+                    if pending.Length > 0 then
+                        let text = pending.ToString()
+                        pending.Clear() |> ignore
+
+                        match normalizer with
+                        | Some transform ->
+                            emit (mapLines transform text)
+
+                            if text.Length > 0 then
+                                passthroughLine <- text.[text.Length - 1] <> '\n'
+                        | None -> emit text
+
+                    if stopped then None else Some write
                 | _ -> None)
 
         match flush with

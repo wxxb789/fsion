@@ -233,12 +233,12 @@ recorded pass.
 ## 7. Gate, package and hygiene commands
 
 - `dotnet fsi build.fsx -- gate --framework net11.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 3.26 s; Zig client 2.78 s; product tests **234 passed / 0 failed**
-  (16 m 41 s); harness tests **162 passed / 0 failed** (47 s); LF `209 tracked and 209
+  (8/8 checks): build 26.15 s; Zig client 3.42 s; product tests **236 passed / 0 failed**
+  (17 m 5 s); harness tests **162 passed / 0 failed** (1 m 2 s); LF `209 tracked and 209
   non-ignored files clean`; lockfile-hygiene clean; `92 source file(s) <= 1000 LOC`; secrets clean.
 - `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 3.57 s; Zig client 3.26 s; product tests **234 passed / 0 failed**
-  (19 m 37 s); harness tests **162 passed / 0 failed** (50.25 s); the same LF and LOC checks passed.
+  (8/8 checks): build 4.74 s; Zig client 4.85 s; product tests **236 passed / 0 failed**
+  (23 m 42 s); harness tests **162 passed / 0 failed** (1 m 18 s); the same LF and LOC checks passed.
 - `dotnet fsi build.fsx -- package --framework net10.0`: **PACKAGE OK** (`win-x64`, net10.0;
   ReadyToRun publish, zero-CRT client, archive extract smoke from an unrelated `cwd` with
   `FSIOND_PATH` unset). Warmup, script file/helpers/`__SOURCE_DIRECTORY__`, exit 7 passthrough,
@@ -247,7 +247,7 @@ recorded pass.
   `artifacts/package/fsion-win-x64-net10.0.zip` (20.6 MB, bundle 46.2 MB). The NuGet package smoke
   was skipped as designed (`FSION_PACKAGE_NUGET_SMOKE` unset).
 - `fsion build.fsx -- gate --framework net10.0 --filter "FullyQualifiedName~StreamingTests"`:
-  **GATE PASS** (8/8 checks; 11 streaming product tests, 162 harness tests). The outer `fsion`
+  **GATE PASS** (8/8 checks; 12 streaming product tests, 162 harness tests). The outer `fsion`
   and `fsiond` were copied outside the repository so the nested gate could replace its build
   outputs. Client stdout showed the child `dotnet build` restore/compile lines live (`Fsion.Protocol
   -> ...`, `Fsion.Tests -> ...`, `Build succeeded`) before the nested gate printed its PASS lines,
@@ -291,7 +291,7 @@ recorded pass.
   `flush=false` per write and `flush=true` at completion, and returns pooled buffers only after
   the background writer consumes them. The new streaming test writes `'\uD83D'` and `'\uDE00'`
   separately and requires `😀` from `dotnet fsi`, the streamed lane, and `--json`.
-- **`#load` escapes**: `Prelude.loadTargets` decodes regular-string escapes (`\"`, `\\`, `\'`,
+- **`#load` escapes**: `Prelude.graphDirectives` decodes regular-string escapes (`\"`, `\\`, `\'`,
   `\n`, `\r`, `\t`, `\b`, `\a`, `\f`, `\v`, `\uXXXX`, `\UXXXXXXXX`, `\xXX`, decimal `\ddd`)
   before resolving paths, while keeping verbatim and triple-quoted forms unchanged. The new
   LoadGraph test uses `#load "\u006cib.fsx"` and requires the edited `lib.fsx` to refresh in the
@@ -325,7 +325,28 @@ recorded pass.
   `DropInTests` teardown `daemon status` timeout; the focused `CheckCommandTests` run and a fresh
   full net11.0 run then passed, so the failure is recorded as a flake rather than a regression.
 
-## 11. Caveats
+## 11. PR #46 review fixes (R5)
+
+- **`#I` in the load graph**: `Prelude.graphDirectives` now preserves directive order and parses
+  `#I` with the same regular, verbatim, and triple-quoted literal handling as `#load`. The graph
+  walker resolves each `#I` relative to its declaring file, searches the declaring directory first
+  and then active include directories in order, and passes the accumulated list into nested loads.
+  The new LoadGraph test uses `#I "lib"` plus `#load "dep.fsx"` and proves editing `lib/dep.fsx`
+  refreshes the same warm daemon.
+- **Explicit stderr flush**: `RunTextWriter.Flush()` drains the normalized `pending` line under the
+  writer gate, marks the rest of that line for passthrough, then invokes the sink flush outside the
+  gate. A streaming test reads `ERR-PROMPT:` before releasing the script from its wait.
+- **Large stream hardening**: queue insertion now waits up to 5 s for capacity instead of failing
+  immediately, the queue holds 65,536 chunks, and completion allows 10 s without byte progress
+  (60 s total) before aborting. `ParityTests` reports the actual fsion stderr and stdout preview on
+  an exit-code mismatch. The Windows CI `large output passes through unchanged` failure was not
+  reproducible in 8 focused net11.0 runs or either full local gate; the previous abort path was the
+  queue-full immediate failure / 2 s no-progress cutoff, so those bounds and diagnostics are now
+  hardened.
+- **Verification**: net10.0 and net11.0 each passed 236 product and 162 harness tests; the scoped
+  LoadGraph/Streaming/Parity/SeamD gate passed 21 product tests.
+
+## 12. Caveats
 
 - The black-box kill test intentionally terminates the test's own `fsiond` with
   `Process.GetCurrentProcess().Kill()` inside the script; it never kills processes by name.

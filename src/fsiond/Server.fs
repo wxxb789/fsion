@@ -286,7 +286,7 @@ let private handleConnection
                     new StreamSender(
                         connection,
                         writeChunk,
-                        16384,
+                        65536,
                         32 * 1024 * 1024,
                         fun message -> Log.error options.LogPath message
                     )

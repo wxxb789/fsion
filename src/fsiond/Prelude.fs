@@ -199,8 +199,63 @@ let private decodeRegularString (text: string) (start: int) : (string * int) opt
 
     if valid && closed then Some(builder.ToString(), index) else None
 
-let private loadTargets (text: string) : string list =
-    let targets = ResizeArray<string>()
+type private GraphDirective =
+    | IncludeDirectory of string
+    | LoadFile of string
+
+let private readDirectiveValues (rest: string) : string list =
+    let values = ResizeArray<string>()
+    let mutable pos = 0
+    let mutable stopped = false
+
+    while not stopped && pos < rest.Length do
+        if Char.IsWhiteSpace rest.[pos] then
+            pos <- pos + 1
+        elif startsAt rest pos "\"\"\"" then
+            let start = pos + 3
+            let finish = rest.IndexOf("\"\"\"", start, StringComparison.Ordinal)
+
+            if finish < 0 then
+                stopped <- true
+            else
+                let value = rest.Substring(start, finish - start)
+                if value.Length > 0 then values.Add value
+                pos <- finish + 3
+        elif startsAt rest pos "@\"" then
+            let builder = StringBuilder()
+            let mutable index = pos + 2
+            let mutable closed = false
+
+            while not closed && index < rest.Length do
+                if rest.[index] = '"' then
+                    if index + 1 < rest.Length && rest.[index + 1] = '"' then
+                        builder.Append('"') |> ignore
+                        index <- index + 2
+                    else
+                        closed <- true
+                        index <- index + 1
+                else
+                    builder.Append(rest.[index]) |> ignore
+                    index <- index + 1
+
+            if not closed then
+                stopped <- true
+            else
+                if builder.Length > 0 then values.Add(builder.ToString())
+                pos <- index
+        elif rest.[pos] = '"' then
+            match decodeRegularString rest (pos + 1) with
+            | None -> stopped <- true
+            | Some (value, next) ->
+                if value.Length > 0 then values.Add value
+                pos <- next
+        else
+            stopped <- true
+
+    List.ofSeq values
+
+let private graphDirectives (text: string) : GraphDirective list =
+    let directives = ResizeArray<GraphDirective>()
 
     for line in text.Split '\n' do
         let directive = line.TrimStart()
@@ -210,62 +265,52 @@ let private loadTargets (text: string) : string list =
             && directive.Length > 5
             && Char.IsWhiteSpace directive.[5]
         then
-            let rest = directive.Substring(5)
-            let mutable pos = 0
-            let mutable stopped = false
+            for value in readDirectiveValues (directive.Substring(5)) do
+                directives.Add(LoadFile value)
+        elif
+            directive.StartsWith("#I", StringComparison.Ordinal)
+            && directive.Length > 2
+            && Char.IsWhiteSpace directive.[2]
+        then
+            for value in readDirectiveValues (directive.Substring(2)) do
+                directives.Add(IncludeDirectory value)
 
-            while not stopped && pos < rest.Length do
-                if Char.IsWhiteSpace rest.[pos] then
-                    pos <- pos + 1
-                elif startsAt rest pos "\"\"\"" then
-                    let start = pos + 3
-                    let finish = rest.IndexOf("\"\"\"", start, StringComparison.Ordinal)
+    List.ofSeq directives
 
-                    if finish < 0 then
-                        stopped <- true
-                    else
-                        let value = rest.Substring(start, finish - start)
-                        if value.Length > 0 then targets.Add value
-                        pos <- finish + 3
-                elif startsAt rest pos "@\"" then
-                    let builder = StringBuilder()
-                    let mutable index = pos + 2
-                    let mutable closed = false
+let private directoryOf (path: string) =
+    match Path.GetDirectoryName path with
+    | null
+    | "" -> ""
+    | directory -> directory
 
-                    while not closed && index < rest.Length do
-                        if rest.[index] = '"' then
-                            if index + 1 < rest.Length && rest.[index + 1] = '"' then
-                                builder.Append('"') |> ignore
-                                index <- index + 2
-                            else
-                                closed <- true
-                                index <- index + 1
-                        else
-                            builder.Append(rest.[index]) |> ignore
-                            index <- index + 1
-
-                    if not closed then
-                        stopped <- true
-                    else
-                        if builder.Length > 0 then targets.Add(builder.ToString())
-                        pos <- index
-                elif rest.[pos] = '"' then
-                    match decodeRegularString rest (pos + 1) with
-                    | None -> stopped <- true
-                    | Some (value, next) ->
-                        if value.Length > 0 then targets.Add value
-                        pos <- next
-                else
-                    stopped <- true
-
-    List.ofSeq targets
-
-let private resolveLoadPath (containingFile: string) (literal: string) =
+let private resolveIncludePath (containingFile: string) (literal: string) =
     try
-        match Path.GetDirectoryName containingFile with
-        | null
-        | "" -> normalizePath literal
-        | directory -> normalizePath (Path.Combine(directory, literal))
+        if Path.IsPathRooted literal then
+            normalizePath literal
+        else
+            normalizePath (Path.Combine(directoryOf containingFile, literal))
+    with _ ->
+        literal
+
+let private resolveLoadPath (containingFile: string) (includeDirectories: string list) (literal: string) =
+    try
+        let candidates =
+            if Path.IsPathRooted literal then
+                [ literal ]
+            else
+                let directory = directoryOf containingFile
+                (Path.Combine(directory, literal))
+                :: [ for includeDirectory in includeDirectories -> Path.Combine(includeDirectory, literal) ]
+
+        let existing =
+            candidates
+            |> List.tryFind (fun candidate ->
+                try
+                    File.Exists candidate
+                with _ ->
+                    false)
+
+        normalizePath (existing |> Option.defaultValue candidates.Head)
     with _ ->
         literal
 
@@ -281,7 +326,7 @@ let private graphHashOf (rootPath: string) (rootBytes: byte[] option) : string o
     let builder = StringBuilder()
     let mutable rootReadable = false
 
-    let rec visit (path: string) (bytes: byte[] option) (isRoot: bool) =
+    let rec visit (path: string) (bytes: byte[] option) (isRoot: bool) (inheritedIncludes: string list) =
         if visited.Count < 4096 then
             let canonical = normalizePath path
 
@@ -305,11 +350,16 @@ let private graphHashOf (rootPath: string) (rootBytes: byte[] option) : string o
 
                     use reader = new StreamReader(new MemoryStream(value), Encoding.UTF8, true)
                     let text = reader.ReadToEnd()
+                    let mutable includes = inheritedIncludes
 
-                    for literal in loadTargets text do
-                        visit (resolveLoadPath canonical literal) None false
+                    for directive in graphDirectives text do
+                        match directive with
+                        | IncludeDirectory literal ->
+                            includes <- includes @ [ resolveIncludePath canonical literal ]
+                        | LoadFile literal ->
+                            visit (resolveLoadPath canonical includes literal) None false includes
 
-    visit rootPath rootBytes true
+    visit rootPath rootBytes true []
 
     if rootReadable then
         Some(digest (Encoding.UTF8.GetBytes(builder.ToString())))

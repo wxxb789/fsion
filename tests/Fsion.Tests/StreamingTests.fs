@@ -190,6 +190,30 @@ let ``streamed partial stderr before exit matches dotnet fsi and json`` () =
         Assert.DoesNotContain("FSION-EXIT", fsionRun.Stdout + fsionRun.Stderr))
 
 [<Fact>]
+let ``explicit stderr flush emits the pending normalized line before waiting`` () =
+    withContext "stream-stderr-flush" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        writeFile
+            directory
+            "stderr-flush.fsx"
+            ("eprintf \"ERR-PROMPT:\"\n"
+             + "System.Console.Error.Flush()\n"
+             + "let deadline = System.DateTime.UtcNow.AddSeconds 10.0\n"
+             + "while not (System.IO.File.Exists \"release-stderr\") && System.DateTime.UtcNow < deadline do\n"
+             + "    System.Threading.Thread.Sleep 20\n")
+
+        use child = startFsion context directory [ "stderr-flush.fsx" ]
+
+        readExactWithin child.StandardError "ERR-PROMPT:" 5000 "ERR-PROMPT:"
+        writeFile directory "release-stderr" "go"
+
+        Assert.True(child.WaitForExit 60000, "fsion did not exit after stderr was flushed")
+        Assert.Equal(0, child.ExitCode)
+        Assert.Equal("", child.StandardError.ReadToEnd()))
+
+[<Fact>]
 let ``large newline-free stderr streams through the normalizer without truncation`` () =
     withContext "stream-stderr-large" (fun context directory ->
         let warm = context.Run([ "warmup" ], timeoutMs = 240000)

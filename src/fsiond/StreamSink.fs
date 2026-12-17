@@ -34,6 +34,7 @@ type StreamSender
     let staging = new StringBuilder()
     let stageGate = obj ()
     let mutable stagingKind = 18uy
+    let queueAddTimeoutMs = 5000
 
     let sender =
         Task.Run(fun () ->
@@ -102,7 +103,13 @@ type StreamSender
                                       Allocated = buffer.Length
                                       Signal = None }
 
-                                if queue.TryAdd chunk then
+                                let added =
+                                    try
+                                        queue.TryAdd(chunk, queueAddTimeoutMs)
+                                    with _ ->
+                                        false
+
+                                if added then
                                     Interlocked.Add(&queuedBytes.contents, buffer.Length) |> ignore
                                 else
                                     logFailure "stream queue capacity reached"
@@ -155,7 +162,13 @@ type StreamSender
                           Allocated = buffer.Length
                           Signal = None }
 
-                    if queue.TryAdd chunk then
+                    let added =
+                        try
+                            queue.TryAdd(chunk, queueAddTimeoutMs)
+                        with _ ->
+                            false
+
+                    if added then
                         Interlocked.Add(&queuedBytes.contents, buffer.Length) |> ignore
                     else
                         logFailure "stream flush queue capacity reached"
@@ -200,10 +213,12 @@ type StreamSender
         if Volatile.Read(&active.contents) = 0 || Volatile.Read(&completed.contents) <> 0 then
             false
         else
-            lock stageGate (fun () -> flushStaging ()) |> ignore
+            let staged = lock stageGate (fun () -> flushStaging ())
 
-            if Volatile.Read(&failed.contents) <> 0 then
+            if not staged || Volatile.Read(&failed.contents) <> 0 then
                 false
+            elif Volatile.Read(&queuedBytes.contents) = 0 then
+                true
             else
                 let signal =
                     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -217,7 +232,7 @@ type StreamSender
 
                 let queued =
                     try
-                        queue.TryAdd barrier
+                        queue.TryAdd(barrier, queueAddTimeoutMs)
                     with _ ->
                         false
 
@@ -271,7 +286,7 @@ type StreamSender
             Interlocked.Exchange(&active.contents, 0) |> ignore
             queue.CompleteAdding()
 
-            let deadline = Environment.TickCount64 + 30000L
+            let deadline = Environment.TickCount64 + 60000L
             let mutable lastBytes = Volatile.Read(&queuedBytes.contents)
             let mutable lastProgress = Environment.TickCount64
             let mutable drained = false
@@ -292,7 +307,7 @@ type StreamSender
                         if current <> lastBytes then
                             lastBytes <- current
                             lastProgress <- Environment.TickCount64
-                        elif Environment.TickCount64 - lastProgress > 2000L then
+                        elif Environment.TickCount64 - lastProgress > 10000L then
                             aborted <- true
 
             if not drained || aborted || Volatile.Read(&failed.contents) <> 0 then
@@ -306,7 +321,7 @@ type StreamSender
                 try
                     let terminal = Task.Run(Action writeTerminal)
 
-                    if terminal.Wait 2000 then
+                    if terminal.Wait 5000 then
                         true
                     else
                         try

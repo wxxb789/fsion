@@ -142,7 +142,9 @@ def _discover_runners(data: dict, tfm: str, only: list[str] | None) -> tuple[lis
 def _render_source(runner: Runner, workload: str, nonce: str, seed: int, rows: list[dict]) -> str:
     return _render_workload_source(runner.id, runner.kind, runner.ext, workload, nonce, seed, rows)
 
-def _run_command(command: list[str], work_dir: Path, env: dict, timeout: float) -> dict:
+def _run_command(
+    command: list[str], work_dir: Path, env: dict, timeout: float, stdin_bytes: bytes | None = None
+) -> dict:
     started = time.perf_counter()
     try:
         completed = subprocess.run(
@@ -150,6 +152,7 @@ def _run_command(command: list[str], work_dir: Path, env: dict, timeout: float) 
             cwd=work_dir,
             env=env,
             capture_output=True,
+            input=stdin_bytes,
             timeout=timeout,
         )
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -174,49 +177,49 @@ def _run_once(runner: Runner, script: Path, work_dir: Path, env: dict, timeout: 
 
 
 def _read_metrics(endpoint: str, env: dict, timeout: float) -> dict:
-    protocol_version = 7
+    protocol_version = 8
     request = struct.pack("<iiB", 5, protocol_version, 5)
-
     def read_response(stream) -> list[int]:
         def read_exact(size: int) -> bytes:
             data = bytearray()
             while len(data) < size:
                 chunk = stream.read(size - len(data))
-                if not chunk:
-                    raise EOFError("daemon closed the metrics response")
+                if not chunk: raise EOFError("daemon closed the metrics response")
                 data.extend(chunk)
             return bytes(data)
-
         stream.write(request)
         size, = struct.unpack("<i", read_exact(4))
         fmt = "<iBiiiiqiii"
-        if size != struct.calcsize(fmt):
-            raise ValueError(f"unexpected metrics response size: {size}")
+        if size != struct.calcsize(fmt): raise ValueError(f"unexpected metrics response size: {size}")
         version, kind, *metrics = struct.unpack(fmt, read_exact(size))
-        if (version, kind) != (protocol_version, 16):
-            raise ValueError(f"unexpected metrics response: {version}/{kind}")
+        if (version, kind) != (protocol_version, 16): raise ValueError(f"unexpected metrics response: {version}/{kind}")
         return metrics
     if os.name == "nt":
         import queue
         import threading
-
         result_q: queue.Queue = queue.Queue(maxsize=1)
-
         def _win_pipe_read() -> None:
-            try:
-                with open(r"\\.\pipe" + "\\" + endpoint, "r+b", buffering=0) as stream:
-                    result_q.put((True, read_response(stream)))
-            except BaseException as exc:
-                result_q.put((False, exc))
-
+            deadline = time.perf_counter() + timeout
+            while True:
+                try:
+                    with open(r"\\.\pipe" + "\\" + endpoint, "r+b", buffering=0) as stream:
+                        result_q.put((True, read_response(stream)))
+                    return
+                except OSError as exc:
+                    if time.perf_counter() >= deadline:
+                        result_q.put((False, exc))
+                        return
+                    time.sleep(0.05)
+                except BaseException as exc:
+                    result_q.put((False, exc))
+                    return
         worker = threading.Thread(target=_win_pipe_read, daemon=True)
         worker.start()
         try:
-            ok, payload = result_q.get(timeout=timeout)
+            ok, payload = result_q.get(timeout=timeout + 1.0)
         except queue.Empty as exc:
             raise TimeoutError(f"timed out reading metrics from {endpoint} after {timeout}s") from exc
-        if not ok:
-            raise payload
+        if not ok: raise payload
         metrics = payload
     else:
         with socket.socket(socket.AF_UNIX) as connection:
@@ -276,6 +279,89 @@ def _burst(runners: list[Runner], data: dict, work_dir: Path, env: dict, timeout
         "after": after,
     }
 
+
+def _adaptive_burst(fsion_runner: Runner, data: dict, work_dir: Path, env: dict, timeout: float, salt: str) -> dict:
+    count = data["burstRuns"]
+    adaptive_env = dict(env, FSION_PIPE=env["FSION_PIPE"] + "-adaptive")
+    command = fsion_runner.command
+    start = _run_command(command + ["--pool-size", str(count), "daemon", "start"], work_dir, adaptive_env, timeout)
+    if start["exit"] != 0:
+        raise SystemExit(f"adaptive burst daemon start failed: {start['stderr'].decode('utf-8', 'replace')[:1000]}")
+    try:
+        deadline, before = time.perf_counter() + timeout, None
+        while time.perf_counter() < deadline:
+            try:
+                metrics = _read_metrics(adaptive_env["FSION_PIPE"], adaptive_env, min(timeout, 30.0))
+                if metrics["poolWarm"] >= 1:
+                    before = metrics
+                    break
+            except Exception:
+                pass
+            time.sleep(0.1)
+        if before is None:
+            raise SystemExit("adaptive burst daemon did not become ready with a baseline warm session")
+        values, output_hashes = [], []
+        for index in range(1, count + 1):
+            nonce, seed = _nonce(salt, index, "adaptive")
+            rows = _typical_rows(data, nonce, seed)
+            expected = _expected_output(WORKLOAD_TYPICAL, nonce, seed, data["env"]["BENCH_DOMAIN"], rows).encode()
+            script = _write_script(work_dir, f"adaptive-{index:02d}.fsx", _fsharp_source(WORKLOAD_TYPICAL, nonce, seed, rows))
+            result = _run_once(fsion_runner, script, work_dir, adaptive_env, timeout)
+            if result["exit"] != 0 or result["stdout"] != expected:
+                raise SystemExit(f"adaptive burst {nonce}: exit={result['exit']} stderr={result['stderr']!r}")
+            values.append(result["ms"])
+            output_hashes.append(hashlib.sha256(expected).hexdigest())
+        time.sleep(0.75)
+        after = _read_metrics(adaptive_env["FSION_PIPE"], adaptive_env, timeout)
+        if after["executed"] - before["executed"] != count: raise SystemExit("adaptive burst execution count mismatch")
+        return {"runner": "fsion", "individualMs": values, **_stats(values), "before": before, "after": after,
+                "coldClaimsDelta": after["coldClaims"] - before["coldClaims"], "outputSha256": output_hashes}
+    finally:
+        _run_command(command + ["daemon", "stop"], work_dir, adaptive_env, min(timeout, 60.0))
+
+def _batch_measurement(
+    runners: list[Runner], fsion_runner: Runner, data: dict, work_dir: Path, env: dict, timeout: float, salt: str
+) -> dict:
+    count = data["burstRuns"]
+    def warm_pool():
+        warm = _run_command(fsion_runner.command + ["--pool-size", str(count), "warmup"], work_dir, env, timeout)
+        if warm["exit"] != 0 or "warm=True" not in warm["stdout"].decode("utf-8", "replace"):
+            raise SystemExit(f"batch warmup failed: exit={warm['exit']} {warm['stderr'][:500]!r}")
+    plans, lines = [], []
+    for index in range(1, count + 1):
+        item_id, (nonce, seed) = f"batch-{index:03d}", _nonce(salt, index, "batch")
+        rows = _typical_rows(data, nonce, seed); expected = _expected_output(WORKLOAD_TYPICAL, nonce, seed, data["env"]["BENCH_DOMAIN"], rows).encode()
+        source = _fsharp_source(WORKLOAD_TYPICAL, nonce, seed, rows); script = _write_script(work_dir, f"batch-{index:02d}.fsx", source)
+        lines.append(json.dumps({"id": item_id, "code": source}, separators=(",", ":")))
+        plans.append((item_id, nonce, expected, script))
+    warm_pool()
+    batch_result = _run_command(fsion_runner.command + ["batch"], work_dir, env, timeout,
+                                stdin_bytes=("\n".join(lines) + "\n").encode("utf-8"))
+    if batch_result["exit"] != 0: raise SystemExit(f"fsion batch benchmark failed: {batch_result['stderr'].decode('utf-8', 'replace')[:2000]}")
+    documents = [line for line in batch_result["stdout"].decode("utf-8", "replace").splitlines() if line.strip()]
+    if len(documents) != count: raise SystemExit(f"fsion batch returned {len(documents)} NDJSON documents, expected {count}")
+    for line, (item_id, nonce, expected, _) in zip(documents, plans):
+        document = json.loads(line)
+        if document.get("id") != item_id or document.get("exitCode") != 0 or document.get("stdout", "").encode("utf-8") != expected:
+            raise SystemExit(f"fsion batch item {item_id} failed for {nonce}: {line[:1000]}")
+    def run_cli(runner):
+        values = []
+        for _, nonce, expected, script in plans:
+            run = _run_once(runner, script, work_dir, env, timeout)
+            if run["exit"] != 0 or run["stdout"] != expected:
+                return None, f"{runner.id} CLI failed for {nonce}: exit={run['exit']}"
+            values.append(run["ms"])
+        return values, None
+    warm_pool()
+    fsion_values, _ = run_cli(fsion_runner)
+    if fsion_values is None: raise SystemExit("fsion batch-comparison CLI failed")
+    fsi_runner = next((runner for runner in runners if runner.id == "dotnet-fsi"), None)
+    fsi_values, fsi_error = run_cli(fsi_runner) if fsi_runner is not None else (None, None)
+    return {"items": count, "fsionBatch": {"totalMs": batch_result["ms"], "perItemMs": batch_result["ms"] / count,
+            "outputsVerified": True, "outputSha256": [hashlib.sha256(e).hexdigest() for _, _, e, _ in plans]},
+            "fsionCli": {"individualMs": fsion_values, "totalMs": sum(fsion_values), **_stats(fsion_values)},
+            "dotnetFsiCli": ({"individualMs": fsi_values, "totalMs": sum(fsi_values), **_stats(fsi_values)} if fsi_values else None),
+            "dotnetFsiError": fsi_error}
 
 def _measure_phases(runner: Runner, data: dict, directory: Path, env: dict, timeout: float, salt: str, samples: int) -> dict:
     log = directory / "phases.log"
@@ -490,14 +576,52 @@ def _report_markdown(results: dict) -> str:
             lines.append(f"| {runner} | {samples} | {stats['median']:.1f} | {stats['p95']:.1f} | {stats['max']:.1f} |")
         lines.extend(["", f"ColdClaims delta: {burst['coldClaimsDelta']}; "
                       f"post-idle AliveDisposedSessions: {burst['after']['aliveDisposedSessions']}.", ""])
+    if results.get("adaptiveBurst"):
+        adaptive = results["adaptiveBurst"]
+        before = adaptive["before"]
+        after = adaptive["after"]
+        samples = ", ".join(map(_fmt_ms, adaptive["individualMs"]))
+        lines.extend([
+            "## Adaptive-pool 12-script burst", "",
+            "Daemon started without warmup at the baseline warm depth, then ran the same fresh `typical` "
+            "scripts sequentially with zero gap; the pool scales on misses up to its configured maximum.", "",
+            "| Runner | Individual ms | Median | p95 | Max |", "|---|---|---|---|---|",
+            f"| {adaptive['runner']} | {samples} | {adaptive['median']:.1f} | "
+            f"{adaptive['p95']:.1f} | {adaptive['max']:.1f} |", "",
+            f"Pool target {before['poolTarget']} -> {after['poolTarget']}; warm {before['poolWarm']} -> "
+            f"{after['poolWarm']}; ColdClaims delta {adaptive['coldClaimsDelta']}; "
+            f"executed delta {after['executed'] - before['executed']}.", "",
+        ])
+    if results.get("batch"):
+        batch = results["batch"]
+        fsi_batch = batch.get("dotnetFsiCli")
+        lines.extend([
+            "## Batch mode", "",
+            f"One `fsion batch` process carried {batch['items']} fresh `typical` NDJSON items; CLI rows are "
+            f"{batch['items']} separate process invocations of the same generated scripts.", "",
+            "| Path | Total ms | Median / item ms | p95 / item ms | Items |", "|---|---|---|---|---|",
+            f"| fsion batch (one process) | {_fmt_ms(batch['fsionBatch']['totalMs'])} | "
+            f"{_fmt_ms(batch['fsionBatch']['perItemMs'])} | — | {batch['items']} |",
+            f"| fsion CLI (separate processes) | {_fmt_ms(batch['fsionCli']['totalMs'])} | "
+            f"{_fmt_ms(batch['fsionCli']['median'])} | {_fmt_ms(batch['fsionCli']['p95'])} | {batch['items']} |",
+        ])
+        if fsi_batch:
+            lines.append(
+                f"| dotnet fsi CLI (separate processes) | {_fmt_ms(fsi_batch['totalMs'])} | "
+                f"{_fmt_ms(fsi_batch['median'])} | {_fmt_ms(fsi_batch['p95'])} | {batch['items']} |"
+            )
+        else:
+            reason = batch.get("dotnetFsiError") or "dotnet-fsi runner not present"
+            lines.append(f"| dotnet fsi CLI | — | — | — | {reason} |")
+        lines.extend(["", "All batch items exited 0 with byte-identical stdout and matching item ids; "
+                      "batch is a buffered NDJSON lane (not live streaming).", ""])
     if results["phases"]:
         phases = results["phases"]
         lines.extend(["## Typical phase probe", "",
                       "Separate spaced runs with daemon logging enabled; not part of the benchmark aggregates.",
                       "FCS includes evaluation bookkeeping. Daemon gate/release includes worker scheduling and claim; "
-                      "client + IPC is the residual from process wall time minus the daemon's execution interval.", "",
-                      "| Wall | Client + IPC | Daemon gate/release | FCS compile + exec | n |",
-                      "|---|---|---|---|---|"])
+                      "client + IPC is the residual from process wall time minus the daemon's execution interval.",
+                      "", "| Wall | Client + IPC | Daemon gate/release | FCS compile + exec | n |", "|---|---|---|---|---|"])
         values = " | ".join(_fmt_ms(phases["medians"][key])
                             for key in ("wallMs", "clientIpcMs", "daemonGateReleaseMs", "fcsMs"))
         lines.extend([f"| {values} | {len(phases['samples'])} |", ""])
@@ -506,8 +630,7 @@ def _report_markdown(results: dict) -> str:
         for label, (actual, limit, passed) in results["goal0006"].items():
             lines.append(f"- {label}: {actual:.3f} ({limit}) — {'PASS' if passed else 'FAIL'}")
         lines.append("")
-    lines.append("## AC-07 Verdict")
-    lines.append("")
+    lines.extend(["## AC-07 Verdict", ""])
     verdicts = results["ac07"]["verdicts"]
     if not verdicts:
         lines.append("No comparison could be evaluated (fsion or dotnet fsi missing).")
@@ -515,14 +638,9 @@ def _report_markdown(results: dict) -> str:
         lines.append(
             f"- **{verdict['label']}**: {verdict['detail']} — {'PASS' if verdict['pass'] else 'FAIL'}"
         )
-    lines.append("")
     overall = all(verdict["pass"] for verdict in verdicts) if verdicts else False
-    lines.append(f"Overall AC-07 (on this host, this run): **{'PASS' if overall else 'FAIL'}**")
-    lines.append("")
-    lines.append("## Raw Results")
-    lines.append("")
-    lines.append(f"Raw per-round timings and hashes: `{results['resultsPath']}`.")
-    lines.append("")
+    lines.extend(["", f"Overall AC-07 (on this host, this run): **{'PASS' if overall else 'FAIL'}**", "",
+                  "## Raw Results", "", f"Raw per-round timings and hashes: `{results['resultsPath']}`.", ""])
     return "\n".join(lines)
 
 
@@ -533,9 +651,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--tfm", default=None, help="fsion/fsiond target framework (default net10.0)")
     parser.add_argument("--workloads", default="hello,typical,diverse", help="comma-separated workloads")
     parser.add_argument("--runners", default=None, help="comma-separated runner ids (default: all present)")
-    parser.add_argument("--report", default=str(REPO_ROOT / "docs" / "evidence" / "0009-benchmark-report.md"))
+    parser.add_argument("--report", default=str(REPO_ROOT / "docs" / "evidence" / "0015-benchmark-report.md"))
     parser.add_argument(
-        "--results", default=str(REPO_ROOT / "docs" / "evidence" / "0009-benchmark-results.json")
+        "--results", default=str(REPO_ROOT / "docs" / "evidence" / "0015-benchmark-results.json")
     )
     parser.add_argument("--timeout", type=float, default=120.0, help="per-run timeout in seconds")
     parser.add_argument("--phase-samples", type=int, default=0, help="separate spaced typical runs with daemon phase logging")
@@ -672,6 +790,8 @@ def main(argv: list[str]) -> int:
     fsion_per_round: dict[str, list[float]] = {workload: [] for workload in workloads}
     measured = 0
     burst = None
+    adaptive_burst = None
+    batch = None
     phases = None
 
     try:
@@ -743,6 +863,9 @@ def main(argv: list[str]) -> int:
         burst_runners = [runner for runner in runners if runner.id in ("fsion", "bun", "pwsh", "powershell")]
         if WORKLOAD_TYPICAL in workloads and any(r.id == "fsion" for r in burst_runners) and any(r.id == "bun" for r in burst_runners):
             burst = _burst(burst_runners, data, work_dir, base_env, args.timeout, salt)
+        if WORKLOAD_TYPICAL in workloads:
+            batch = _batch_measurement(runners, fsion_runner, data, work_dir, base_env, args.timeout, salt)
+            adaptive_burst = _adaptive_burst(fsion_runner, data, work_dir, base_env, args.timeout, salt)
         if args.phase_samples:
             shutdown = _run_command(fsion_runner.command + ["daemon", "stop"], work_dir, base_env, args.timeout)
             if shutdown["exit"] != 0:
@@ -823,6 +946,8 @@ def main(argv: list[str]) -> int:
     results = {
         "schema": 2,
         "burst": burst,
+        "adaptiveBurst": adaptive_burst,
+        "batch": batch,
         "phases": phases,
         "goal0006": thresholds,
         "startedAt": started_at,

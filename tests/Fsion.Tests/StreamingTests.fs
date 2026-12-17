@@ -6,8 +6,10 @@ open System.IO
 open System.Text
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Xunit
 open Fsion.Tests.TestInfra
+open Fsiond.StreamSink
 
 let private startFsion (context: FsionContext) (directory: string) (arguments: string list) =
     let info = ProcessStartInfo(fsionBinary)
@@ -347,3 +349,57 @@ let ``stdout and stderr stay interleaved in program order`` () =
         Assert.True(child.WaitForExit 60000, "fsion did not exit after the script finished")
         Assert.Equal("", child.StandardError.ReadToEnd())
         Assert.Equal(0, child.ExitCode))
+
+[<Fact>]
+let ``byte budget backpressure waits for a slow consumer to drain`` () =
+    use consumerGate = new ManualResetEventSlim(false)
+    use received = new MemoryStream()
+
+    let writeChunk (_: byte) (segment: ArraySegment<byte>) =
+        consumerGate.Wait()
+        lock received (fun () -> received.Write(segment.Array, segment.Offset, segment.Count))
+
+    let sender =
+        new StreamSender(Stream.Null, writeChunk, 1024, 64 * 1024, CancellationToken.None, fun _ -> ())
+
+    try
+        let expected = String('x', 300_000)
+        let submit = Task.Run(fun () -> sender.Submit(18uy, expected))
+        Thread.Sleep 300
+        Assert.False(submit.IsCompleted, "Submit failed instead of waiting for byte-budget capacity")
+
+        consumerGate.Set()
+        Assert.True(submit.Wait 10000, "Submit did not resume after the consumer drained")
+        Assert.True(submit.Result)
+        let mutable terminalWritten = false
+        Assert.True(sender.Complete(fun () -> terminalWritten <- true))
+        Assert.True(terminalWritten, "the terminal frame was not written after the stream drained")
+
+        let bytes = lock received (fun () -> received.ToArray())
+        Assert.Equal(expected.Length, bytes.Length)
+        Assert.Equal(expected, Encoding.UTF8.GetString bytes)
+    finally
+        consumerGate.Set()
+        sender.Abort()
+
+[<Fact>]
+let ``byte budget backpressure aborts when the run is cancelled`` () =
+    use consumerGate = new ManualResetEventSlim(false)
+    use cancellation = new CancellationTokenSource()
+
+    let writeChunk (_: byte) (_: ArraySegment<byte>) = consumerGate.Wait()
+
+    let sender =
+        new StreamSender(Stream.Null, writeChunk, 1024, 64 * 1024, cancellation.Token, fun _ -> ())
+
+    try
+        let submit = Task.Run(fun () -> sender.Submit(18uy, String('y', 300_000)))
+        Thread.Sleep 300
+        Assert.False(submit.IsCompleted, "Submit failed instead of waiting for byte-budget capacity")
+
+        cancellation.Cancel()
+        Assert.True(submit.Wait 5000, "Submit did not observe run cancellation")
+        Assert.False(submit.Result)
+    finally
+        consumerGate.Set()
+        sender.Abort()

@@ -327,6 +327,7 @@ let private handleConnection
                         writeChunk,
                         65536,
                         32 * 1024 * 1024,
+                        disconnects.Token,
                         fun message -> Log.error options.LogPath message
                     )
 

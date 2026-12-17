@@ -20,13 +20,20 @@ type private PendingChunk =
 /// lock only enqueues; a stalled transport can therefore never block
 /// SafeText/CompleteStreaming or the timeout path.
 type StreamSender
-    (connection: Stream, writeChunk: byte -> ArraySegment<byte> -> unit, capacity: int, maxQueuedBytes: int, logFailure: string -> unit) =
+    (connection: Stream,
+     writeChunk: byte -> ArraySegment<byte> -> unit,
+     capacity: int,
+     maxQueuedBytes: int,
+     runToken: CancellationToken,
+     logFailure: string -> unit) =
     let queue = new BlockingCollection<PendingChunk>(capacity)
     let utf8 = UTF8Encoding(false)
     let stdoutEncoder = utf8.GetEncoder()
     let stderrEncoder = utf8.GetEncoder()
     let stdoutGate = obj ()
     let stderrGate = obj ()
+    let budgetGate = obj ()
+    let queueAddTimeoutMs = 5000
     let active = ref 1
     let failed = ref 0
     let completed = ref 0
@@ -34,7 +41,60 @@ type StreamSender
     let staging = new StringBuilder()
     let stageGate = obj ()
     let mutable stagingKind = 18uy
-    let queueAddTimeoutMs = 5000
+    let budgetCancellation =
+        runToken.Register(fun () ->
+            lock budgetGate (fun () -> Monitor.PulseAll budgetGate))
+
+    let signalBudgetWaiters () =
+        lock budgetGate (fun () -> Monitor.PulseAll budgetGate)
+
+    let releaseQueuedBytes (allocated: int) =
+        if allocated > 0 then
+            lock budgetGate (fun () ->
+                queuedBytes.contents <- max 0 (queuedBytes.contents - allocated)
+                Monitor.PulseAll budgetGate)
+
+    let reserveQueuedBytes (needed: int) =
+        let timeoutMs = int64 queueAddTimeoutMs
+        let mutable deadline = Environment.TickCount64 + timeoutMs
+        let mutable lastObservedBytes = -1
+
+        lock budgetGate (fun () ->
+            let mutable granted = false
+            let mutable stopped = false
+
+            while not granted && not stopped do
+                if
+                    Volatile.Read(&failed.contents) <> 0
+                    || Volatile.Read(&active.contents) = 0
+                    || (Volatile.Read(&completed.contents) = 0 && runToken.IsCancellationRequested)
+                then
+                    stopped <- true
+                else
+                    let current = queuedBytes.contents
+
+                    // Progress by the sender extends the budget deadline; a slow
+                    // but live consumer must not be mistaken for a stalled one.
+                    if lastObservedBytes >= 0 && current < lastObservedBytes then
+                        deadline <- Environment.TickCount64 + timeoutMs
+
+                    lastObservedBytes <- current
+
+                    // A single chunk larger than the budget is allowed when the
+                    // queue is empty so it cannot wait forever for a negative
+                    // amount of free space.
+                    if current = 0 || current + needed <= maxQueuedBytes then
+                        queuedBytes.contents <- current + needed
+                        granted <- true
+                    else
+                        let remaining = deadline - Environment.TickCount64
+
+                        if remaining <= 0L then
+                            stopped <- true
+                        else
+                            Monitor.Wait(budgetGate, int (min remaining 100L)) |> ignore
+
+            granted)
 
     let sender =
         Task.Run(fun () ->
@@ -51,9 +111,10 @@ type StreamSender
                             with ex ->
                                 logFailure ("stream write failed: " + ex.Message)
                                 Interlocked.Exchange(&failed.contents, 1) |> ignore
+                                signalBudgetWaiters ()
                 finally
                     if not (isNull chunk.Buffer) then
-                        Interlocked.Add(&queuedBytes.contents, -chunk.Allocated) |> ignore
+                        releaseQueuedBytes chunk.Allocated
                         ArrayPool<byte>.Shared.Return chunk.Buffer)
 
     let enqueue (kind: byte) (encoder: Encoder) (gate: obj) (text: string) =
@@ -68,41 +129,42 @@ type StreamSender
                     let take = min 16384 (text.Length - offset)
                     let chars = text.ToCharArray(offset, take)
                     let maxBytes = utf8.GetMaxByteCount(take) + 4
-                    let buffer =
-                        if Volatile.Read(&queuedBytes.contents) + maxBytes > maxQueuedBytes then
-                            null
-                        else
-                            ArrayPool<byte>.Shared.Rent maxBytes
+                    let buffer = ArrayPool<byte>.Shared.Rent maxBytes
                     let mutable count = 0
                     let mutable encoded = true
 
-                    if isNull buffer then
-                        logFailure "stream queue byte limit reached"
+                    try
+                        count <- encoder.GetBytes(chars, 0, take, buffer, 0, false)
+                    with _ ->
+                        logFailure "stream encoding failed"
+                        encoded <- false
                         Interlocked.Exchange(&failed.contents, 1) |> ignore
-                        Interlocked.Exchange(&active.contents, 0) |> ignore
+
+                    if not encoded then
+                        ArrayPool<byte>.Shared.Return buffer
                         ok <- false
                     else
-                        try
-                            count <- encoder.GetBytes(chars, 0, take, buffer, 0, false)
-                        with _ ->
-                            logFailure "stream encoding failed"
-                            encoded <- false
-                            Interlocked.Exchange(&failed.contents, 1) |> ignore
+                        offset <- offset + take
 
-                        if not encoded then
-                            ArrayPool<byte>.Shared.Return buffer
-                            ok <- false
-                        else
-                            offset <- offset + take
+                        if count > 0 then
+                            let chunk =
+                                { Kind = kind
+                                  Buffer = buffer
+                                  Count = count
+                                  Allocated = buffer.Length
+                                  Signal = None }
 
-                            if count > 0 then
-                                let chunk =
-                                    { Kind = kind
-                                      Buffer = buffer
-                                      Count = count
-                                      Allocated = buffer.Length
-                                      Signal = None }
+                            if not (reserveQueuedBytes buffer.Length) then
+                                ArrayPool<byte>.Shared.Return buffer
 
+                                if Volatile.Read(&active.contents) <> 0 then
+                                    logFailure "stream queue byte budget timed out"
+                                    Interlocked.Exchange(&failed.contents, 1) |> ignore
+                                    Interlocked.Exchange(&active.contents, 0) |> ignore
+                                    signalBudgetWaiters ()
+
+                                ok <- false
+                            else
                                 let added =
                                     try
                                         queue.TryAdd(chunk, queueAddTimeoutMs)
@@ -110,15 +172,17 @@ type StreamSender
                                         false
 
                                 if added then
-                                    Interlocked.Add(&queuedBytes.contents, buffer.Length) |> ignore
+                                    ()
                                 else
+                                    releaseQueuedBytes buffer.Length
                                     logFailure "stream queue capacity reached"
                                     ArrayPool<byte>.Shared.Return buffer
                                     Interlocked.Exchange(&failed.contents, 1) |> ignore
                                     Interlocked.Exchange(&active.contents, 0) |> ignore
+                                    signalBudgetWaiters ()
                                     ok <- false
-                            else
-                                ArrayPool<byte>.Shared.Return buffer
+                        else
+                            ArrayPool<byte>.Shared.Return buffer
 
                 ok && Volatile.Read(&failed.contents) = 0)
 
@@ -136,32 +200,34 @@ type StreamSender
 
     let flushEncoder (kind: byte) (encoder: Encoder) (gate: obj) =
         lock gate (fun () ->
-            let buffer =
-                if Volatile.Read(&queuedBytes.contents) + 8 > maxQueuedBytes then null else ArrayPool<byte>.Shared.Rent 8
+            let buffer = ArrayPool<byte>.Shared.Rent 8
             let mutable count = 0
             let mutable encoded = true
 
-            if isNull buffer then
-                logFailure "stream flush byte limit reached"
+            try
+                count <- encoder.GetBytes(Array.empty<char>, 0, 0, buffer, 0, true)
+            with _ ->
+                logFailure "stream flush encoding failed"
+                encoded <- false
                 Interlocked.Exchange(&failed.contents, 1) |> ignore
-            else
-                try
-                    count <- encoder.GetBytes(Array.empty<char>, 0, 0, buffer, 0, true)
-                with _ ->
-                    logFailure "stream flush encoding failed"
-                    encoded <- false
-                    Interlocked.Exchange(&failed.contents, 1) |> ignore
+                signalBudgetWaiters ()
 
-                if not encoded then
+            if not encoded then
+                ArrayPool<byte>.Shared.Return buffer
+            elif count > 0 then
+                let chunk =
+                    { Kind = kind
+                      Buffer = buffer
+                      Count = count
+                      Allocated = buffer.Length
+                      Signal = None }
+
+                if not (reserveQueuedBytes buffer.Length) then
                     ArrayPool<byte>.Shared.Return buffer
-                elif count > 0 then
-                    let chunk =
-                        { Kind = kind
-                          Buffer = buffer
-                          Count = count
-                          Allocated = buffer.Length
-                          Signal = None }
-
+                    logFailure "stream flush byte budget timed out"
+                    Interlocked.Exchange(&failed.contents, 1) |> ignore
+                    signalBudgetWaiters ()
+                else
                     let added =
                         try
                             queue.TryAdd(chunk, queueAddTimeoutMs)
@@ -169,13 +235,15 @@ type StreamSender
                             false
 
                     if added then
-                        Interlocked.Add(&queuedBytes.contents, buffer.Length) |> ignore
+                        ()
                     else
+                        releaseQueuedBytes buffer.Length
                         logFailure "stream flush queue capacity reached"
                         ArrayPool<byte>.Shared.Return buffer
                         Interlocked.Exchange(&failed.contents, 1) |> ignore
-                else
-                    ArrayPool<byte>.Shared.Return buffer)
+                        signalBudgetWaiters ()
+            else
+                ArrayPool<byte>.Shared.Return buffer)
 
     /// Enqueue body text. Returns false after a transport/backpressure failure.
     member _.Submit(kind: byte, text: string) =
@@ -254,6 +322,7 @@ type StreamSender
     member _.Abort() =
         if Interlocked.Exchange(&completed.contents, 1) = 0 then
             Interlocked.Exchange(&active.contents, 0) |> ignore
+            signalBudgetWaiters ()
 
             try
                 queue.CompleteAdding()
@@ -272,6 +341,9 @@ type StreamSender
                 with _ ->
                     ()
 
+            try budgetCancellation.Dispose()
+            with _ -> ()
+
     /// Flush the persistent encoders, drain queued chunks, then run the terminal
     /// frame under the same bounded wait. A stalled client is disconnected.
     member _.Complete(writeTerminal: unit -> unit) =
@@ -284,6 +356,7 @@ type StreamSender
             flushEncoder 18uy stdoutEncoder stdoutGate
             flushEncoder 19uy stderrEncoder stderrGate
             Interlocked.Exchange(&active.contents, 0) |> ignore
+            signalBudgetWaiters ()
             queue.CompleteAdding()
 
             let deadline = Environment.TickCount64 + 60000L
@@ -309,6 +382,9 @@ type StreamSender
                             lastProgress <- Environment.TickCount64
                         elif Environment.TickCount64 - lastProgress > 10000L then
                             aborted <- true
+
+            try budgetCancellation.Dispose()
+            with _ -> ()
 
             if not drained || aborted || Volatile.Read(&failed.contents) <> 0 then
                 try

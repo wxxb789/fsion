@@ -233,12 +233,12 @@ recorded pass.
 ## 7. Gate, package and hygiene commands
 
 - `dotnet fsi build.fsx -- gate --framework net11.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 20.09 s; Zig client 2.85 s; product tests **238 passed / 0 failed**
-  (15 m 41 s); harness tests **162 passed / 0 failed** (54 s); LF `209 tracked and 209
+  (8/8 checks): build 25.61 s; Zig client 8.54 s; product tests **240 passed / 0 failed**
+  (16 m 49 s); harness tests **162 passed / 0 failed** (54 s); LF `209 tracked and 209
   non-ignored files clean`; lockfile-hygiene clean; `92 source file(s) <= 1000 LOC`; secrets clean.
 - `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 17.89 s; Zig client 6.95 s; product tests **238 passed / 0 failed**
-  (17 m 58 s); harness tests **162 passed / 0 failed** (49 s); the same LF and LOC checks passed.
+  (8/8 checks): build 19.73 s; Zig client 7.64 s; product tests **240 passed / 0 failed**
+  (20 m 59 s); harness tests **162 passed / 0 failed** (51 s); the same LF and LOC checks passed.
 - `dotnet fsi build.fsx -- package --framework net10.0`: **PACKAGE OK** (`win-x64`, net10.0;
   ReadyToRun publish, zero-CRT client, archive extract smoke from an unrelated `cwd` with
   `FSIOND_PATH` unset). Warmup, script file/helpers/`__SOURCE_DIRECTORY__`, exit 7 passthrough,
@@ -364,7 +364,21 @@ recorded pass.
 - **Verification**: net10.0 and net11.0 each passed 238 product and 162 harness tests; the focused
   PullStdinStream tests passed 4/4 and the PreludeConcurrency background test passed.
 
-## 13. Caveats
+## 13. PR #46 review fixes (R7)
+
+- **Byte-budget backpressure**: `StreamSender` now reserves queued bytes through a condition lock
+  instead of failing when `queuedBytes + len > maxQueuedBytes`. The sender releases bytes and
+  pulses waiters after every dequeued chunk; reserve waits up to the 5 s backpressure timeout,
+  extends the deadline while the sender makes byte progress, and stops immediately on `Abort`,
+  `Complete`, sender failure, or run-token cancellation. The completed path ignores the
+  post-execution token cancellation while flushing final encoder bytes. A single chunk larger
+  than the budget is allowed when the queue is empty. Focused unit tests cover a 64 KiB budget
+  with a slow consumer delivering 300,000 bytes plus a terminal callback, and cancellation while
+  waiting.
+- **Verification**: net10.0 and net11.0 each passed 240 product and 162 harness tests; the focused
+  PullStdinStream tests passed 4/4 and the PreludeConcurrency background test passed.
+
+## 14. Caveats
 
 - The black-box kill test intentionally terminates the test's own `fsiond` with
   `Process.GetCurrentProcess().Kill()` inside the script; it never kills processes by name.

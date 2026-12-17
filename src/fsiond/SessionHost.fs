@@ -36,6 +36,8 @@ type ExecutionReport =
 type RunStreamSink =
     { WriteStdout: string -> bool
       WriteStderr: string -> bool
+      Flush: unit -> bool
+      Abort: unit -> unit
       Complete: (unit -> unit) -> bool }
 
 [<NoComparison>]
@@ -384,8 +386,8 @@ type SessionHost(options: SessionHostOptions) =
 
                                 match streamSink with
                                 | Some sink ->
-                                    outWriter.EnableStreaming(sink.WriteStdout, claimed.ExitMarker, None)
-                                    errWriter.EnableStreaming(sink.WriteStderr, claimed.ExitMarker, prepared.StderrNormalizer)
+                                    outWriter.EnableStreaming(sink.WriteStdout, sink.Flush, claimed.ExitMarker, None)
+                                    errWriter.EnableStreaming(sink.WriteStderr, sink.Flush, claimed.ExitMarker, prepared.StderrNormalizer)
                                 | None -> ()
 
                                 disconnectToken.ThrowIfCancellationRequested()

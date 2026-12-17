@@ -233,12 +233,12 @@ recorded pass.
 ## 7. Gate, package and hygiene commands
 
 - `dotnet fsi build.fsx -- gate --framework net11.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 3.87 s; Zig client 3.39 s; product tests **232 passed / 0 failed**
-  (16 m 11 s); harness tests **162 passed / 0 failed** (55 s); LF `208 tracked and 209
+  (8/8 checks): build 3.26 s; Zig client 2.78 s; product tests **234 passed / 0 failed**
+  (16 m 41 s); harness tests **162 passed / 0 failed** (47 s); LF `209 tracked and 209
   non-ignored files clean`; lockfile-hygiene clean; `92 source file(s) <= 1000 LOC`; secrets clean.
 - `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 26.07 s; Zig client 9.67 s; product tests **232 passed / 0 failed**
-  (19 m 23 s); harness tests **162 passed / 0 failed** (48.66 s); the same LF and LOC checks passed.
+  (8/8 checks): build 3.57 s; Zig client 3.26 s; product tests **234 passed / 0 failed**
+  (19 m 37 s); harness tests **162 passed / 0 failed** (50.25 s); the same LF and LOC checks passed.
 - `dotnet fsi build.fsx -- package --framework net10.0`: **PACKAGE OK** (`win-x64`, net10.0;
   ReadyToRun publish, zero-CRT client, archive extract smoke from an unrelated `cwd` with
   `FSIOND_PATH` unset). Warmup, script file/helpers/`__SOURCE_DIRECTORY__`, exit 7 passthrough,
@@ -247,7 +247,7 @@ recorded pass.
   `artifacts/package/fsion-win-x64-net10.0.zip` (20.6 MB, bundle 46.2 MB). The NuGet package smoke
   was skipped as designed (`FSION_PACKAGE_NUGET_SMOKE` unset).
 - `fsion build.fsx -- gate --framework net10.0 --filter "FullyQualifiedName~StreamingTests"`:
-  **GATE PASS** (8/8 checks; 9 streaming product tests, 162 harness tests). The outer `fsion`
+  **GATE PASS** (8/8 checks; 11 streaming product tests, 162 harness tests). The outer `fsion`
   and `fsiond` were copied outside the repository so the nested gate could replace its build
   outputs. Client stdout showed the child `dotnet build` restore/compile lines live (`Fsion.Protocol
   -> ...`, `Fsion.Tests -> ...`, `Build succeeded`) before the nested gate printed its PASS lines,
@@ -306,7 +306,26 @@ recorded pass.
 - `BatchSafetyTests` also surfaces the raw per-item error on failure instead of only reporting an
   empty stdout, so the next macOS regression is diagnostic.
 
-## 10. Caveats
+## 10. PR #46 review fixes (R4)
+
+- **Prompt before stdin**: `StreamSender.Flush()` flushes staged partial output and enqueues a queue
+  barrier that waits for the transport to drain; `RunTextWriter.Flush()` forwards to it. The lazy
+  stdin reader flushes before its first `StdinReadRequest`, so a newline-free prompt is visible
+  before the client is asked for input. A black-box test reads `PROMPT:` without a newline, supplies
+  stdin, and requires `GOT:hello`.
+- **Sink lifetime**: `RunStreamSink.Abort()` is idempotent with `Complete()`, closes the queue, and
+  bounds the sender wait before disposing the connection. `Server.execute` calls it from `finally`,
+  covering `CanceledBeforeExecution` and exceptions as well as normal terminal output.
+- **Bounded stderr normalization**: `RunTextWriter` now checks the incoming slice for `\n` before
+  touching `pending`, caps a pending normalized line at 4096 chars, and switches the remainder of
+  that line to direct passthrough until the newline. A streaming test writes 100 KiB in 100-char
+  chunks with no newline and requires exact bytes.
+- **Verification**: net10.0 and net11.0 each passed 234 product and 162 harness tests; the scoped
+  streaming gate passed 11 product tests. An initial full net11.0 run hit a transient
+  `DropInTests` teardown `daemon status` timeout; the focused `CheckCommandTests` run and a fresh
+  full net11.0 run then passed, so the failure is recorded as a flake rather than a regression.
+
+## 11. Caveats
 
 - The black-box kill test intentionally terminates the test's own `fsiond` with
   `Process.GetCurrentProcess().Kill()` inside the script; it never kills processes by name.

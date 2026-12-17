@@ -8,11 +8,13 @@ open System.Text
 open System.Threading
 open System.Threading.Tasks
 
+[<NoEquality; NoComparison>]
 type private PendingChunk =
     { Kind: byte
       Buffer: byte[]
       Count: int
-      Allocated: int }
+      Allocated: int
+      Signal: TaskCompletionSource<unit> option }
 
 /// Encodes and writes stream chunks on a single background sender. The writer
 /// lock only enqueues; a stalled transport can therefore never block
@@ -37,17 +39,21 @@ type StreamSender
         Task.Run(fun () ->
             for chunk in queue.GetConsumingEnumerable() do
                 try
-                    if Volatile.Read(&failed.contents) = 0 then
-                        try
-                            writeChunk
-                                chunk.Kind
-                                (ArraySegment<byte>(chunk.Buffer, 0, chunk.Count))
-                        with ex ->
-                            logFailure ("stream write failed: " + ex.Message)
-                            Interlocked.Exchange(&failed.contents, 1) |> ignore
+                    match chunk.Signal with
+                    | Some signal -> signal.TrySetResult() |> ignore
+                    | None ->
+                        if Volatile.Read(&failed.contents) = 0 then
+                            try
+                                writeChunk
+                                    chunk.Kind
+                                    (ArraySegment<byte>(chunk.Buffer, 0, chunk.Count))
+                            with ex ->
+                                logFailure ("stream write failed: " + ex.Message)
+                                Interlocked.Exchange(&failed.contents, 1) |> ignore
                 finally
-                    Interlocked.Add(&queuedBytes.contents, -chunk.Allocated) |> ignore
-                    ArrayPool<byte>.Shared.Return chunk.Buffer)
+                    if not (isNull chunk.Buffer) then
+                        Interlocked.Add(&queuedBytes.contents, -chunk.Allocated) |> ignore
+                        ArrayPool<byte>.Shared.Return chunk.Buffer)
 
     let enqueue (kind: byte) (encoder: Encoder) (gate: obj) (text: string) =
         if String.IsNullOrEmpty text || Volatile.Read(&active.contents) = 0 then
@@ -93,7 +99,8 @@ type StreamSender
                                     { Kind = kind
                                       Buffer = buffer
                                       Count = count
-                                      Allocated = buffer.Length }
+                                      Allocated = buffer.Length
+                                      Signal = None }
 
                                 if queue.TryAdd chunk then
                                     Interlocked.Add(&queuedBytes.contents, buffer.Length) |> ignore
@@ -145,7 +152,8 @@ type StreamSender
                         { Kind = kind
                           Buffer = buffer
                           Count = count
-                          Allocated = buffer.Length }
+                          Allocated = buffer.Length
+                          Signal = None }
 
                     if queue.TryAdd chunk then
                         Interlocked.Add(&queuedBytes.contents, buffer.Length) |> ignore
@@ -185,6 +193,70 @@ type StreamSender
 
                 ok)
 
+    /// Push staged partial lines through the queue and wait for everything
+    /// enqueued before the barrier to reach the transport. Bounded so a stalled
+    /// client cannot hold the caller forever.
+    member _.Flush() =
+        if Volatile.Read(&active.contents) = 0 || Volatile.Read(&completed.contents) <> 0 then
+            false
+        else
+            lock stageGate (fun () -> flushStaging ()) |> ignore
+
+            if Volatile.Read(&failed.contents) <> 0 then
+                false
+            else
+                let signal =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let barrier =
+                    { Kind = 0uy
+                      Buffer = null
+                      Count = 0
+                      Allocated = 0
+                      Signal = Some signal }
+
+                let queued =
+                    try
+                        queue.TryAdd barrier
+                    with _ ->
+                        false
+
+                if not queued then
+                    false
+                else
+                    let deadline = Environment.TickCount64 + 5000L
+                    let mutable finished = false
+
+                    while not finished && Environment.TickCount64 < deadline do
+                        try
+                            finished <- signal.Task.Wait 100
+                        with _ ->
+                            ()
+
+                    finished && Volatile.Read(&failed.contents) = 0
+
+    /// Stop the sender on every non-terminal exit path. Idempotent with Complete.
+    member _.Abort() =
+        if Interlocked.Exchange(&completed.contents, 1) = 0 then
+            Interlocked.Exchange(&active.contents, 0) |> ignore
+
+            try
+                queue.CompleteAdding()
+            with _ ->
+                ()
+
+            let drained =
+                try
+                    sender.Wait 2000
+                with _ ->
+                    false
+
+            if not drained then
+                try
+                    connection.Dispose()
+                with _ ->
+                    ()
+
     /// Flush the persistent encoders, drain queued chunks, then run the terminal
     /// frame under the same bounded wait. A stalled client is disconnected.
     member _.Complete(writeTerminal: unit -> unit) =
@@ -196,6 +268,7 @@ type StreamSender
             lock stageGate (fun () -> flushStaging () |> ignore)
             flushEncoder 18uy stdoutEncoder stdoutGate
             flushEncoder 19uy stderrEncoder stderrGate
+            Interlocked.Exchange(&active.contents, 0) |> ignore
             queue.CompleteAdding()
 
             let deadline = Environment.TickCount64 + 30000L

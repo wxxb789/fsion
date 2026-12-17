@@ -61,11 +61,14 @@ type RunTextWriter() as this =
     let gate = obj ()
     let pending = new StringBuilder()
     let mutable sink: (string -> bool) option = None
+    let mutable flusher: (unit -> bool) option = None
     let mutable marker = ""
     let mutable normalizer: (string -> string) option = None
     let mutable stopped = false
     let mutable lastStreamed = '\n'
+    let mutable passthroughLine = false
     let streamingBufferLimit = 8 * 1024 * 1024
+    let maxNormalizedLineChars = 4096
 
     let emit (text: string) =
         if text.Length > 0 && not stopped then
@@ -90,28 +93,83 @@ type RunTextWriter() as this =
                 let newline = text.LastIndexOf '\n'
 
                 if newline >= 0 then
-                    emit (mapLines transform (text.Substring(0, newline + 1)))
                     pending.Remove(0, newline + 1) |> ignore
+                    emit (mapLines transform (text.Substring(0, newline + 1)))
             | None ->
-                emit text
                 pending.Clear() |> ignore
+                emit text
         | _ -> ()
+
+    let flushPartial () =
+        if pending.Length > 0 then
+            let text = pending.ToString()
+            pending.Clear() |> ignore
+
+            match normalizer with
+            | Some transform ->
+                emit (mapLines transform text)
+                passthroughLine <- true
+            | None -> emit text
 
     let appendPending (text: string) =
         let found = if marker.Length = 0 then -1 else text.IndexOf(marker, StringComparison.Ordinal)
 
         if found >= 0 then
             if found > 0 then
-                pending.Append(text.Substring(0, found)) |> ignore
+                if passthroughLine then
+                    emit (text.Substring(0, found))
+                else
+                    pending.Append(text.Substring(0, found)) |> ignore
 
             // The run is ending: flush the held partial line too, matching
             // CompleteStreaming (pump alone would discard it on Windows).
             let before = pending.ToString()
-            emit (match normalizer with Some transform -> mapLines transform before | None -> before)
+
+            if passthroughLine then
+                emit before
+            else
+                emit (match normalizer with Some transform -> mapLines transform before | None -> before)
+
             stopped <- true
             pending.Clear() |> ignore
+            passthroughLine <- false
         else
-            pending.Append text |> ignore
+            let mutable remaining = text
+
+            if passthroughLine then
+                let newline = remaining.IndexOf '\n'
+
+                if newline < 0 then
+                    emit remaining
+                    remaining <- ""
+                else
+                    emit (remaining.Substring(0, newline + 1))
+                    passthroughLine <- false
+                    remaining <- remaining.Substring(newline + 1)
+
+            if remaining.Length > 0 then
+                pending.Append remaining |> ignore
+
+                if normalizer.IsSome then
+                    if remaining.IndexOf '\n' >= 0 then pump ()
+
+                    while pending.Length >= maxNormalizedLineChars && not stopped do
+                        flushPartial ()
+                else
+                    pump ()
+
+    let appendPendingChar (value: char) =
+        if normalizer.IsSome then
+            appendPending (string value)
+        else
+            pending.Append(value) |> ignore
+            pump ()
+
+    let appendPendingChars (buffer: char[], index: int, count: int) =
+        if normalizer.IsSome then
+            appendPending (String(buffer, index, count))
+        else
+            pending.Append(buffer, index, count) |> ignore
             pump ()
 
     // Streaming already delivered the bytes. Keep a bounded copy only for the
@@ -174,12 +232,20 @@ type RunTextWriter() as this =
     /// Stream every subsequent write through `write`; the exit marker is never
     /// emitted, while the partial line before it is flushed when the run ends.
     /// `write` returns false after a transport failure, permanently detaching it.
-    member _.EnableStreaming(write: string -> bool, exitMarker: string, lineNormalizer: (string -> string) option) =
+    member _.EnableStreaming
+        (
+            write: string -> bool,
+            flush: unit -> bool,
+            exitMarker: string,
+            lineNormalizer: (string -> string) option
+        ) =
         lock gate (fun () ->
             sink <- Some write
+            flusher <- Some flush
             marker <- exitMarker
             normalizer <- lineNormalizer
             stopped <- false
+            passthroughLine <- false
             pending.Clear() |> ignore
             appendPending (inner.GetStringBuilder().ToString()))
 
@@ -190,20 +256,27 @@ type RunTextWriter() as this =
             | Some _ ->
                 if stopped then
                     pending.Clear() |> ignore
+                    passthroughLine <- false
                 else
                     let text = pending.ToString()
                     let found = if marker.Length = 0 then -1 else text.IndexOf(marker, StringComparison.Ordinal)
                     let before = if found >= 0 then text.Substring(0, found) else text
-                    emit (match normalizer with Some transform -> mapLines transform before | None -> before)
+
+                    if passthroughLine then
+                        emit before
+                    else
+                        emit (match normalizer with Some transform -> mapLines transform before | None -> before)
+
                     stopped <- true
-                    pending.Clear() |> ignore)
+                    pending.Clear() |> ignore
+                    passthroughLine <- false)
 
     override _.Encoding = inner.Encoding
 
     override _.Write(value: char) =
         writeCore
             (fun () -> appendInnerChar value)
-            (fun () -> pending.Append(value) |> ignore; pump ())
+            (fun () -> appendPendingChar value)
 
     override _.Write(value: string) =
         if not (isNull value) then
@@ -212,10 +285,21 @@ type RunTextWriter() as this =
     override _.Write(buffer: char[], index: int, count: int) =
         writeCore
             (fun () -> appendInnerChars(buffer, index, count))
-            (fun () -> pending.Append(buffer, index, count) |> ignore; pump ())
+            (fun () -> appendPendingChars(buffer, index, count))
 
     override _.WriteLine(value: string) = this.Write(value + inner.NewLine)
 
     override _.WriteLine() = this.Write inner.NewLine
 
-    override _.Flush() = lock gate (fun () -> inner.Flush())
+    override _.Flush() =
+        let flush =
+            lock gate (fun () ->
+                inner.Flush()
+
+                match sink, flusher with
+                | Some _, Some write when not stopped -> Some write
+                | _ -> None)
+
+        match flush with
+        | Some write -> write () |> ignore
+        | None -> ()

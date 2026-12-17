@@ -271,11 +271,42 @@ let private handleConnection
 
         if alreadyClosed then disconnects.Cancel ()
 
+        let streamSink =
+            if not request.StreamOutput then
+                None
+            else
+                let writeChunk (kind: byte) (segment: ArraySegment<byte>) =
+                    lock sendGate (fun () ->
+                        if kind = 18uy then
+                            sendStdoutChunk connection segment
+                        else
+                            sendStderrChunk connection segment)
+
+                let sender =
+                    new StreamSender(
+                        connection,
+                        writeChunk,
+                        16384,
+                        32 * 1024 * 1024,
+                        fun message -> Log.error options.LogPath message
+                    )
+
+                Some
+                    { WriteStdout = fun text -> sender.Submit(18uy, text)
+                      WriteStderr = fun text -> sender.Submit(19uy, text)
+                      Flush = fun () -> sender.Flush()
+                      Abort = fun () -> sender.Abort()
+                      Complete = fun writeTerminal -> sender.Complete writeTerminal }
+
         let createStdinReader (runToken: CancellationToken) : TextReader =
             if request.Mode = "stdin" then
                 TextReader.Null
             else
                 new LazyPullReader(fun () ->
+                    match streamSink with
+                    | Some sink -> sink.Flush() |> ignore
+                    | None -> ()
+
                     let channel =
                         new System.Collections.Concurrent.BlockingCollection<(byte[] * bool) option>()
 
@@ -318,31 +349,6 @@ let private handleConnection
                         bufferSize = 4096
                     ) :> TextReader)
                 :> TextReader
-
-        let streamSink =
-            if not request.StreamOutput then
-                None
-            else
-                let writeChunk (kind: byte) (segment: ArraySegment<byte>) =
-                    lock sendGate (fun () ->
-                        if kind = 18uy then
-                            sendStdoutChunk connection segment
-                        else
-                            sendStderrChunk connection segment)
-
-                let sender =
-                    new StreamSender(
-                        connection,
-                        writeChunk,
-                        16384,
-                        32 * 1024 * 1024,
-                        fun message -> Log.error options.LogPath message
-                    )
-
-                Some
-                    { WriteStdout = fun text -> sender.Submit(18uy, text)
-                      WriteStderr = fun text -> sender.Submit(19uy, text)
-                      Complete = fun writeTerminal -> sender.Complete writeTerminal }
 
         try
             let started = Stopwatch.GetTimestamp()
@@ -400,6 +406,10 @@ let private handleConnection
                 retiring || options.Oneshot
         finally
             clearExecuteState ()
+
+            match streamSink with
+            | Some sink -> sink.Abort()
+            | None -> ()
 
             match stdinChannel with
             | Some channel ->

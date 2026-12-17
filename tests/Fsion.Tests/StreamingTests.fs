@@ -42,6 +42,29 @@ let private readLineWithin (reader: TextReader) (timeoutMs: int) (label: string)
     if isNull task.Result then failwith ("stdout closed before " + label)
     task.Result
 
+let private readExactWithin (reader: TextReader) (expected: string) (timeoutMs: int) (label: string) =
+    let buffer = Array.zeroCreate<char> expected.Length
+    let mutable offset = 0
+
+    while offset < expected.Length do
+        let task = reader.ReadAsync(buffer, offset, expected.Length - offset)
+        let completed = try task.Wait timeoutMs with ex -> failwith (label + ": " + ex.ToString())
+
+        if not completed then
+            failwith ("streaming did not deliver " + label + " within " + string timeoutMs + " ms")
+
+        let read = task.Result
+
+        if read <= 0 then
+            failwith ("stdout closed before " + label)
+
+        offset <- offset + read
+
+    let actual = String(buffer)
+
+    if actual <> expected then
+        failwith ("streamed " + label + " did not match: expected " + expected + ", got " + actual)
+
 [<Fact>]
 let ``default lane streams stdout before a blocked script continues`` () =
     withContext "stream-live" (fun context directory ->
@@ -72,6 +95,31 @@ let ``default lane streams stdout before a blocked script continues`` () =
 
         Assert.True(child.WaitForExit 60000, "fsion did not exit after the script finished")
         Assert.Equal("", child.StandardOutput.ReadToEnd())
+        Assert.Equal(0, child.ExitCode)
+        Assert.Equal("", stderrTask.Result))
+
+[<Fact>]
+let ``partial stdout prompt is flushed before stdin is requested`` () =
+    withContext "stream-prompt-stdin" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        writeFile
+            directory
+            "prompt.fsx"
+            ("printf \"PROMPT:\"\n"
+             + "let line = System.Console.ReadLine()\n"
+             + "printfn \"GOT:%s\" line\n")
+
+        use child = startFsion context directory [ "prompt.fsx" ]
+        let stderrTask = child.StandardError.ReadToEndAsync()
+
+        readExactWithin child.StandardOutput "PROMPT:" 30000 "PROMPT:"
+        child.StandardInput.WriteLine "hello"
+        child.StandardInput.Flush()
+
+        Assert.Equal("GOT:hello", readLineWithin child.StandardOutput 30000 "GOT:hello")
+        Assert.True(child.WaitForExit 60000, "fsion did not exit after stdin was supplied")
         Assert.Equal(0, child.ExitCode)
         Assert.Equal("", stderrTask.Result))
 
@@ -140,6 +188,25 @@ let ``streamed partial stderr before exit matches dotnet fsi and json`` () =
         Assert.Equal(fsiRun.Stderr, fsionRun.Stderr)
         Assert.Equal(jsonError, fsionRun.Stderr)
         Assert.DoesNotContain("FSION-EXIT", fsionRun.Stdout + fsionRun.Stderr))
+
+[<Fact>]
+let ``large newline-free stderr streams through the normalizer without truncation`` () =
+    withContext "stream-stderr-large" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        writeFile
+            directory
+            "stderr-large.fsx"
+            ("for _ in 1 .. 1000 do\n"
+             + "    System.Console.Error.Write(System.String('e', 100))\n")
+
+        let result = context.Run([ "stderr-large.fsx" ], timeoutMs = 180000)
+        let expected = String('e', 100_000)
+
+        Assert.Equal(0, result.ExitCode)
+        Assert.Equal("", result.Stdout)
+        Assert.Equal(expected, result.Stderr))
 
 [<Fact>]
 let ``streaming preserves a surrogate pair split across writes`` () =

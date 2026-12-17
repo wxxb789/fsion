@@ -342,79 +342,66 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
                 conn_live = true;
             }
 
-            const delivery = daemon.sendAndReceiveImpl(&conn, frame.slice(), eff_timeout, false, false);
+            const delivery = daemon.sendAndReceiveImpl(&conn, frame.slice(), eff_timeout, .{ .allow_stdin = false });
             // Reconnect when a write left an incomplete frame (safe for every item) or
             // when a reused keep-alive closed after a complete write but before any
             // response frame (a replay only allowed for replayable items).
             const retry_stale_eof = reused_conn and delivery == .eof_before_response;
             const replayable = item.replayable orelse !base_options.no_retry;
-
             // A non-replayable item whose frame was fully written must not be replayed:
             // the daemon may have run its side effect before the connection died. A
             // .not_delivered write leaves an incomplete frame, which no daemon executes,
             // so it is safe to reconnect even for a non-replayable item.
-            if (!replayable and retry_stale_eof) {
+            if (delivery == .not_delivered or (retry_stale_eof and replayable)) {
                 conn.deinit();
                 conn_live = false;
-                const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - item_start_ns)) / 1_000_000.0;
-                emitBatchOutcomeUnknown(
-                    item.id,
-                    elapsed_ms,
-                    "the item was dispatched but fsiond disconnected before replying; it was not replayed and may have taken effect",
-                );
-            } else {
-                if (delivery == .not_delivered or retry_stale_eof) {
-                    // The daemon may have retired between items; reconnect once.
-                    conn.deinit();
-                    conn_live = false;
-                    const retryable = if (retry_stale_eof) attempt == 0 else attempt < 2;
-                    if (retryable) {
-                        // Give a dying generation's pipe instance time to disappear.
-                        daemon.sleepMs(50);
-                        continue;
-                    }
-                } else if (delivery == .no_response or delivery == .eof_before_response or delivery == .deadline_expired) {
-                    // A half-read frame or an expired deadline leaves the stream
-                    // out of sync: never reuse this connection for the next item.
-                    conn.deinit();
-                    conn_live = false;
+                const retryable = if (retry_stale_eof) attempt == 0 else attempt < 2;
+                if (retryable) {
+                    // Give a dying generation's pipe instance time to disappear.
+                    daemon.sleepMs(50);
+                    continue;
                 }
+            } else if (delivery == .no_response or delivery == .eof_before_response or delivery == .deadline_expired) {
+                // A half-read frame or an expired deadline leaves the stream
+                // out of sync: never reuse this connection for the next item.
+                conn.deinit();
+                conn_live = false;
+            }
 
-                const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - item_start_ns)) / 1_000_000.0;
-                switch (delivery) {
-                    .delivered => |del| {
-                        defer protocol.freeDiagnostics(del.diags);
-                        switch (del.resp) {
-                            .executed => |ex| emitBatchLine(item.id, elapsed_ms, ex),
-                            .failure => |msg| emitBatchError(item.id, elapsed_ms, msg),
-                            else => emitBatchError(item.id, elapsed_ms, "unexpected daemon response"),
-                        }
-                    },
-                    .no_response, .eof_before_response => if (replayable)
-                        emitBatchError(item.id, elapsed_ms, "fsiond closed the connection without a response")
-                    else
-                        emitBatchOutcomeUnknown(
-                            item.id,
-                            elapsed_ms,
-                            "the item was dispatched but fsiond disconnected before replying; it was not replayed and may have taken effect",
-                        ),
-                    .not_delivered => emitBatchError(item.id, elapsed_ms, "fsiond did not accept the request"),
-                    .deadline_expired => |tms| {
-                        var msg = Buf{};
-                        defer msg.deinit();
-                        msg.bytes("fsion: script timed out after ");
-                        msg.appendI64(tms);
-                        msg.bytes(" ms");
-                        msg.bytes(common.NEWLINE);
-                        emitBatchLine(item.id, elapsed_ms, .{
-                            .exit_code = common.TIMEOUT_EXIT_CODE,
-                            .stdout = "",
-                            .stderr = msg.slice(),
-                            .timed_out = true,
-                            .diagnostics = &.{},
-                        });
-                    },
-                }
+            const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - item_start_ns)) / 1_000_000.0;
+            switch (delivery) {
+                .delivered => |del| {
+                    defer protocol.freeDiagnostics(del.diags);
+                    switch (del.resp) {
+                        .executed => |ex| emitBatchLine(item.id, elapsed_ms, ex),
+                        .failure => |msg| emitBatchError(item.id, elapsed_ms, msg),
+                        else => emitBatchError(item.id, elapsed_ms, "unexpected daemon response"),
+                    }
+                },
+                .no_response, .eof_before_response => if (replayable)
+                    emitBatchError(item.id, elapsed_ms, "fsiond closed the connection without a response")
+                else
+                    emitBatchOutcomeUnknown(
+                        item.id,
+                        elapsed_ms,
+                        "the item was dispatched but fsiond disconnected before replying; it was not replayed and may have taken effect",
+                    ),
+                .not_delivered => emitBatchError(item.id, elapsed_ms, "fsiond did not accept the request"),
+                .deadline_expired => |tms| {
+                    var msg = Buf{};
+                    defer msg.deinit();
+                    msg.bytes("fsion: script timed out after ");
+                    msg.appendI64(tms);
+                    msg.bytes(" ms");
+                    msg.bytes(common.NEWLINE);
+                    emitBatchLine(item.id, elapsed_ms, .{
+                        .exit_code = common.TIMEOUT_EXIT_CODE,
+                        .stdout = "",
+                        .stderr = msg.slice(),
+                        .timed_out = true,
+                        .diagnostics = &.{},
+                    });
+                },
             }
             delivered = true;
         }

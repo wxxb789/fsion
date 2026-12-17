@@ -84,14 +84,12 @@ let ``the replayable default keeps the retry path instead of outcomeUnknown`` ()
         let results = documents batch.Stdout
         Assert.Equal(3, results.Length)
         Assert.True(isNull (errorCategory results.[1]))
-        Assert.True(errorCategory results.[1] <> "outcomeUnknown")
         Assert.DoesNotContain("not replayed", results.[1].RootElement.GetProperty("stderr").GetString())
+        Assert.Equal("REPLAYED", results.[1].RootElement.GetProperty("stdout").GetString().Trim())
         Assert.Equal("CONTINUED", results.[2].RootElement.GetProperty("stdout").GetString().Trim())
 
-        // A kill during the one allowed reconnect can surface as not-delivered; the
-        // contract is at-most-two attempts, never a false outcomeUnknown.
         let executions = (File.ReadAllText counter).Length
-        Assert.True(executions = 1 || executions = 2, "unexpected execution count " + string executions))
+        Assert.Equal(2, executions))
 
 [<Fact>]
 let ``batch --no-retry makes every item non-replayable without a per-item field`` () =
@@ -112,6 +110,42 @@ let ``batch --no-retry makes every item non-replayable without a per-item field`
         Assert.Equal("outcomeUnknown", errorCategory results.[1])
         Assert.Equal("CONTINUED", results.[2].RootElement.GetProperty("stdout").GetString().Trim())
         Assert.Equal(1, (File.ReadAllText counter).Length))
+
+[<Fact>]
+let ``batch accepts --no-retry after the subcommand`` () =
+    withContext "batch-no-retry-after" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        let counter = Path.Combine(directory, "flag-after.count")
+        let items =
+            [ JsonSerializer.Serialize {| id = "prime"; code = "printfn \"PRIMED\"" |}
+              JsonSerializer.Serialize {| id = "crash"; code = crashCode counter |}
+              JsonSerializer.Serialize {| id = "after"; code = "printfn \"CONTINUED\"" |} ]
+
+        let batch = batchRun context [ "batch"; "--no-retry" ] items
+        Assert.True(batch.ExitCode = 0, batch.Stderr)
+
+        let results = documents batch.Stdout
+        Assert.Equal("outcomeUnknown", errorCategory results.[1])
+        Assert.Equal("CONTINUED", results.[2].RootElement.GetProperty("stdout").GetString().Trim())
+        Assert.Equal(1, (File.ReadAllText counter).Length))
+
+[<Fact>]
+let ``batch rejects unknown trailing flags and item fields`` () =
+    withContext "batch-reject-unknown" (fun context directory ->
+        let rejected = context.Run([ "batch"; "--bogus" ], stdin = "", timeoutMs = 60000)
+        Assert.NotEqual(0, rejected.ExitCode)
+        Assert.Contains("unknown option: --bogus", rejected.Stderr)
+
+        let misspelled =
+            JsonSerializer.Serialize
+                {| id = "bad"; code = "printfn \"never\""; replayble = false |}
+
+        let batch = batchRun context [ "batch" ] [ misspelled ]
+        Assert.Equal(0, batch.ExitCode)
+        use document = JsonDocument.Parse(batch.Stdout.Trim())
+        Assert.Contains("unknown batch field: replayble", document.RootElement.GetProperty("stderr").GetString()))
 
 [<Fact>]
 let ``a single NDJSON line larger than 1 MiB is framed exactly once`` () =

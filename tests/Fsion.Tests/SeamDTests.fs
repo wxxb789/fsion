@@ -446,7 +446,7 @@ let ``client reports disconnect cleanly when server closes at frame boundary aft
             listener.Stop()
             serverTask.Wait 5000 |> ignore)
 
-let private executeStreaming (directory: string) (source: string) =
+let private executeStreamingWithTimeout (directory: string) (source: string) (timeoutMs: int) =
     Execute
         { Mode = "eval"
           Source = source
@@ -456,12 +456,15 @@ let private executeStreaming (directory: string) (source: string) =
           IncludeDiagnostics = false
           SessionId = None
           Reset = false
-          TimeoutMs = 30000
+          TimeoutMs = timeoutMs
           PreludePath = None
           NoPrelude = true
           Defines = [||]
           CheckOnly = false
           StreamOutput = true }
+
+let private executeStreaming (directory: string) (source: string) =
+    executeStreamingWithTimeout directory source 30000
 
 let private collectStreamFrames (stream: Stream) (stdout: ResizeArray<byte[]>) (stderr: ResizeArray<byte[]>) (terminals: ResizeArray<ExecutionResult>) =
     let mutable running = true
@@ -530,3 +533,40 @@ let ``a client disconnect after a chunk never fabricates a terminal frame and th
         use recovered = connectEndpoint endpoint
         sendRequest recovered (execute directory "printfn \"RECOVERED\"")
         expectExecuted (receiveWithTimeout recovered 60000) "RECOVERED")
+
+[<Fact>]
+let ``mid-stream disconnect of a wedged timeout retires the generation instead of skipping taint handling`` () =
+    withContext "stream-disconnect-retire" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        let endpoint = endpointNameOf context
+        let oldPid = context.DaemonPid()
+        Assert.True(oldPid.IsSome, "the warmup daemon did not start")
+        let connection = connectEndpoint endpoint
+
+        sendRequest connection (executeStreamingWithTimeout directory "while true do eprintfn \"tick\"" 600)
+        let mutable sawChunk = false
+
+        while not sawChunk do
+            match receiveWithTimeout connection 30000 with
+            | Some payload ->
+                match parseResponse payload with
+                | StderrChunk _ -> sawChunk <- true
+                | _ -> ()
+            | None -> failwith "daemon closed before the first stderr chunk"
+
+        connection.Dispose()
+
+        let deadline = DateTime.UtcNow.AddSeconds 30.0
+        let mutable newPid = context.DaemonPid()
+
+        while (newPid.IsNone || newPid = oldPid) && DateTime.UtcNow < deadline do
+            Thread.Sleep 100
+            newPid <- context.DaemonPid()
+
+        Assert.True(newPid.IsSome && newPid <> oldPid, "the wedged generation was not retired after the disconnect")
+
+        let recovered = context.Run([ "-e"; "printfn \"RECOVERED-AFTER-RETIRE\"" ], timeoutMs = 120000)
+        Assert.Equal(0, recovered.ExitCode)
+        Assert.Equal("RECOVERED-AFTER-RETIRE" + nl, recovered.Stdout))

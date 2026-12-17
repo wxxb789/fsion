@@ -124,7 +124,10 @@ type NugetCacheTests() =
             let runtimeDirectory = System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory()
 
             let nativeSource =
-                [ "System.Native.dll"; "libSystem.Native.so"; "libSystem.Native.dylib" ]
+                [ "System.Native.dll"
+                  "libSystem.Native.so"
+                  "libSystem.Native.dylib"
+                  "System.IO.Compression.Native.dll" ]
                 |> List.map (fun name -> Path.Combine(runtimeDirectory, name))
                 |> List.tryFind File.Exists
 

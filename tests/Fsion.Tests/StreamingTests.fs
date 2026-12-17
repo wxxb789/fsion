@@ -135,3 +135,62 @@ let ``json and batch keep one complete buffered result after v8 streaming`` () =
 
         use batchDocument = JsonDocument.Parse(batch.Stdout.Trim())
         Assert.Equal("batch-live" + Environment.NewLine, batchDocument.RootElement.GetProperty("stdout").GetString()))
+
+[<Fact>]
+let ``streaming timeout prints the timeout message exactly once`` () =
+    withContext "stream-timeout" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        let result =
+            context.Run(
+                [ "--timeout"; "500"; "-e"; "while true do eprintfn \"tick\"" ],
+                timeoutMs = 60000
+            )
+
+        Assert.Equal(124, result.ExitCode)
+        let count = result.Stderr.Split("script timed out", StringSplitOptions.None).Length - 1
+        Assert.Equal(1, count)
+        Assert.Contains("fsion: script timed out after 500 ms", result.Stderr))
+
+[<Fact>]
+let ``streamed check stderr matches the buffered json stderr including the full path`` () =
+    withContext "stream-check-parity" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        writeFile directory "check-parity.fsx" "let value: int = \"not-an-int\"\n"
+
+        let plain = context.Run([ "--check"; "check-parity.fsx" ], timeoutMs = 120000)
+        let json = context.Run([ "--check"; "--json"; "check-parity.fsx" ], timeoutMs = 120000)
+        Assert.Equal(1, plain.ExitCode)
+        Assert.Equal(1, json.ExitCode)
+
+        use document = JsonDocument.Parse json.Stdout
+        let jsonError = document.RootElement.GetProperty("stderr").GetString()
+        Assert.Equal(plain.Stderr, jsonError)
+        Assert.Contains(Path.Combine(directory, "check-parity.fsx"), plain.Stderr))
+
+[<Fact>]
+let ``stdout and stderr stay interleaved in program order`` () =
+    withContext "stream-interleave" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        writeFile
+            directory
+            "interleave.fsx"
+            ("printfn \"out-1\"\n"
+             + "System.Threading.Thread.Sleep 400\n"
+             + "eprintfn \"err-1\"\n"
+             + "System.Threading.Thread.Sleep 400\n"
+             + "printfn \"out-2\"\n")
+
+        use child = startFsion context directory [ "interleave.fsx" ]
+
+        Assert.Equal("out-1", readLineWithin child.StandardOutput 20000 "out-1")
+        Assert.Equal("err-1", readLineWithin child.StandardError 20000 "err-1")
+        Assert.Equal("out-2", readLineWithin child.StandardOutput 20000 "out-2")
+        Assert.True(child.WaitForExit 60000, "fsion did not exit after the script finished")
+        Assert.Equal("", child.StandardError.ReadToEnd())
+        Assert.Equal(0, child.ExitCode))

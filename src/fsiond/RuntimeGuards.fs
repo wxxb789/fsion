@@ -332,6 +332,12 @@ let reflectionCanaryFailures () : string list =
     require "FxResolver.ClearStaticCaches" (not (isNull fxClearStaticCaches) && fxClearStaticCaches.IsStatic)
 
     let builderType = if isNull tcConfigBField then null else tcConfigBField.FieldType
+    let metadataSnapshotFields =
+        if isNull builderType then
+            [||]
+        else
+            builderType.GetFields(BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic)
+            |> Array.filter (fun field -> field.Name.StartsWith("tryGetMetadataSnapshot", StringComparison.Ordinal))
 
     require
         "TcConfigBuilder.typeCheckOnly"
@@ -342,6 +348,12 @@ let reflectionCanaryFailures () : string list =
         "TcConfigBuilder.implicitIncludeDir"
         (let property = propertyOn builderType "implicitIncludeDir"
          not (isNull property) && property.CanWrite && property.PropertyType = typeof<string>)
+
+    require
+        "TcConfigBuilder.tryGetMetadataSnapshot*"
+        (metadataSnapshotFields.Length > 0
+         && (metadataSnapshotFields
+             |> Array.forall (fun field -> not field.IsInitOnly && field.FieldType.IsClass)))
 
     require
         "FSharpChecker.InvalidateAll"

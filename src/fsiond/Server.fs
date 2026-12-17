@@ -1,7 +1,5 @@
 module Fsiond.Server
 
-#nowarn "0760" // stdin channel/reader ownership is transferred to the run and released in finally
-
 open System
 open System.Buffers
 open System.Diagnostics
@@ -276,7 +274,7 @@ let private handleConnection
             if request.Mode = "stdin" then
                 TextReader.Null
             else
-                LazyPullReader(fun () ->
+                new LazyPullReader(fun () ->
                     let channel =
                         new System.Collections.Concurrent.BlockingCollection<(byte[] * bool) option>()
 
@@ -295,12 +293,15 @@ let private handleConnection
 
                     let stillActive =
                         lock stdinLock (fun () ->
-                            if activeDisconnect.IsSome && stdinTarget.IsNone then
-                                stdinTarget <- Some channel
-                                activePullStream <- Some pullStream
-                                true
-                            else
-                                false)
+                            match activeDisconnect with
+                            | Some current ->
+                                if Object.ReferenceEquals(current, disconnects) && stdinTarget.IsNone then
+                                    stdinTarget <- Some channel
+                                    activePullStream <- Some pullStream
+                                    true
+                                else
+                                    false
+                            | _ -> false)
 
                     if not stillActive then
                         pullStream.Detach ()
@@ -322,28 +323,45 @@ let private handleConnection
                 None
             else
                 let utf8 = UTF8Encoding(false)
+                let mutable active = true
 
-                let send (kind: byte) (text: string) =
-                    if not (String.IsNullOrEmpty text) then
-                        let bytes = utf8.GetBytes text
-                        let mutable offset = 0
+                let send (kind: byte) (text: string) : bool =
+                    if not active || String.IsNullOrEmpty text then
+                        active
+                    else
+                        let count = utf8.GetByteCount text
+                        let bytes = ArrayPool<byte>.Shared.Rent count
 
-                        while offset < bytes.Length do
-                            let mutable take = min 65536 (bytes.Length - offset)
+                        try
+                            try
+                                utf8.GetBytes(text, 0, text.Length, bytes, 0) |> ignore
+                                let mutable offset = 0
 
-                            // Never split a UTF-8 continuation from its lead byte.
-                            while (offset + take < bytes.Length && take > 1 && (bytes.[offset + take] &&& 0xC0uy) = 0x80uy) do
-                                take <- take - 1
+                                while offset < count do
+                                    let mutable take = min 65536 (count - offset)
 
-                            let segment = ArraySegment<byte>(bytes, offset, take)
+                                    // Never split a UTF-8 continuation from its lead byte.
+                                    while (offset + take < count && take > 1 && (bytes.[offset + take] &&& 0xC0uy) = 0x80uy) do
+                                        take <- take - 1
 
-                            lock sendGate (fun () ->
-                                if kind = 18uy then
-                                    sendStdoutChunk connection segment
-                                else
-                                    sendStderrChunk connection segment)
+                                    let segment = ArraySegment<byte>(bytes, offset, take)
 
-                            offset <- offset + take
+                                    lock sendGate (fun () ->
+                                        if kind = 18uy then
+                                            sendStdoutChunk connection segment
+                                        else
+                                            sendStderrChunk connection segment)
+
+                                    offset <- offset + take
+
+                                true
+                            with
+                            | :? IOException
+                            | :? ObjectDisposedException ->
+                                active <- false
+                                false
+                        finally
+                            ArrayPool<byte>.Shared.Return bytes
 
                 Some
                     { WriteStdout = send 18uy

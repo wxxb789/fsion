@@ -65,6 +65,9 @@ module endpoint {
   pure val BATCH_KILLED = 9
   pure val BATCH_RECONNECTED = 10
   pure val BATCH_FAILED = 11
+  pure val BATCH_OUTCOME_UNKNOWN = 12
+  pure val BATCH_POLICY_REPLAYABLE = 0
+  pure val BATCH_POLICY_NON_REPLAYABLE = 1
   pure val RETRY_NONE = 0
   pure val RETRY_NOT_DELIVERED = 1
   pure val RETRY_REUSED_EOF = 2
@@ -93,7 +96,7 @@ module endpoint {
     named: int, tombstone: int, clearedBy: int, resetUsed: int, checkedGen: int,
     sweep: int, ttlDeletedGen: int,
     oneshot: int, oneshotSpawns: int, oneshotOwner: int,
-    batch: int, batchExecs: int, batchResps: int, batchRetries: int,
+    batch: int, batchExecs: int, batchResps: int, batchRetries: int, batchPolicy: int,
     batchReused: int, batchAliveProbe: int, batchKilledInFlight: int,
     retryCause: int, retryFrom: int,
     stream: int, streamChunks: int, streamTerminal: int, streamDisconnected: int,
@@ -117,7 +120,7 @@ module endpoint {
     if (v == CONN_ABSENT or v == CONN_CLOSED or v == CONN_DONE) v else CONN_CLOSED
   pure def terminalBatch(v: int): bool =
     v == BATCH_NO_RESPONSE or v == BATCH_DEADLINE or v == BATCH_RECONNECTED
-      or v == BATCH_FAILED or v == BATCH_DELIVERED
+      or v == BATCH_FAILED or v == BATCH_DELIVERED or v == BATCH_OUTCOME_UNKNOWN
   pure def tombstoneAfterRetirement(namedState: int, cause: int, current: int): int =
     if ((namedState == NAMED_LIVE1 or namedState == NAMED_LIVE) and keepsTombstone(cause)) GEN1
     else if (cause == RETIRE_SHUTDOWN) NONE
@@ -143,7 +146,7 @@ module endpoint {
       siblingDrained: 0, cooperative: 0, named: NAMED_FREE, tombstone: NONE,
       clearedBy: CLEAR_NONE, resetUsed: 0, checkedGen: NONE, sweep: SWEEP_NONE,
       ttlDeletedGen: NONE, oneshot: ONESHOT_OFF, oneshotSpawns: 0, oneshotOwner: 0,
-      batch: BATCH_OFF, batchExecs: 0, batchResps: 0,
+      batch: BATCH_OFF, batchExecs: 0, batchResps: 0, batchPolicy: BATCH_POLICY_REPLAYABLE,
       batchRetries: 0, batchReused: 0,
       batchAliveProbe: 0, batchKilledInFlight: 0, retryCause: RETRY_NONE,
       retryFrom: BATCH_OFF,
@@ -475,33 +478,40 @@ module endpoint {
   action oneshotStop = all {
     st.stage == STAGE_ONESHOT, st.oneshot == ONESHOT_SERVED,
     st' = st.with("oneshot", ONESHOT_STOPPED).with("oneshotOwner", 0) }
+  pure val freshBatchTransition: State = {
+    stage: STAGE_BATCH, probeFirst: PROBE_UNKNOWN, probeBatch: PROBE_UNKNOWN, busyAttach: 0,
+    lease: NONE, leaseExpired: 0, spawns: 1, spawnLease: C_FIRST,
+    generation: GEN2, hostReady: GEN2, owner: GEN2, listening: GEN2, socket: GEN2,
+    stopCalls: 0, lateStopped: 0, connA: CONN_ABSENT, connB: CONN_ABSENT,
+    pendingClosed: 0,
+    activeExec: EXEC_NONE, pullDetached: 0, stdinPhase: STDIN_NONE,
+    stdinChunks: 0, lateRouted: 0, lateDiscards: 0, execA: 0, execB: 0, respA: 0, respB: 0,
+    retireCause: RETIRE_NONE, wedged: 0, tainted: 0, respawned: 0,
+    hardKilled: 0, crashKilled: 0, siblingDrained: 0, cooperative: 0,
+    named: NAMED_FREE, tombstone: NONE, clearedBy: CLEAR_NONE, resetUsed: 0,
+    checkedGen: NONE, sweep: SWEEP_NONE, ttlDeletedGen: NONE,
+    oneshot: ONESHOT_OFF, oneshotSpawns: 0, oneshotOwner: 0,
+    batch: BATCH_OFF, batchExecs: 0, batchResps: 0, batchRetries: 0,
+    batchPolicy: BATCH_POLICY_REPLAYABLE, batchReused: 0, batchAliveProbe: 0,
+    batchKilledInFlight: 0, retryCause: RETRY_NONE, retryFrom: BATCH_OFF,
+    stream: STREAM_OFF, streamChunks: 0, streamTerminal: 0, streamDisconnected: 0,
+    finished: 0,
+  }
+
   action beginBatchStage = all {
     st.stage == STAGE_ONESHOT,
     st.oneshot == ONESHOT_COLLISION or st.oneshot == ONESHOT_STOPPED,
-    st' = {
-      stage: STAGE_BATCH, probeFirst: PROBE_UNKNOWN, probeBatch: PROBE_UNKNOWN, busyAttach: 0,
-      lease: NONE, leaseExpired: 0, spawns: 1, spawnLease: C_FIRST,
-      generation: GEN2, hostReady: GEN2, owner: GEN2, listening: GEN2, socket: GEN2,
-      stopCalls: 0, lateStopped: 0, connA: CONN_ABSENT, connB: CONN_ABSENT,
-      pendingClosed: 0,
-      activeExec: EXEC_NONE, pullDetached: 0, stdinPhase: STDIN_NONE,
-      stdinChunks: 0, lateRouted: 0, lateDiscards: 0, execA: 0, execB: 0, respA: 0, respB: 0,
-      retireCause: RETIRE_NONE, wedged: 0, tainted: 0, respawned: 0,
-      hardKilled: 0, crashKilled: 0, siblingDrained: 0, cooperative: 0,
-      named: NAMED_FREE, tombstone: NONE, clearedBy: CLEAR_NONE, resetUsed: 0,
-      checkedGen: NONE, sweep: SWEEP_NONE, ttlDeletedGen: NONE,
-      oneshot: st.oneshot,
-      oneshotSpawns: if (st.oneshot == ONESHOT_COLLISION) 0 else 1,
-      oneshotOwner: 0, batch: BATCH_OFF, batchExecs: 0, batchResps: 0,
-      batchRetries: 0, batchReused: 0, batchAliveProbe: 0,
-      batchKilledInFlight: 0, retryCause: RETRY_NONE, retryFrom: BATCH_OFF,
-      stream: STREAM_OFF, streamChunks: 0, streamTerminal: 0, streamDisconnected: 0,
-      finished: 0,
-    } }
+    st' = freshBatchTransition
+      .with("oneshot", st.oneshot)
+      .with("oneshotSpawns", if (st.oneshot == ONESHOT_COLLISION) 0 else 1) }
 
   action batchStartFresh = all {
     st.stage == STAGE_BATCH, st.batch == BATCH_OFF,
     st' = st.with("batch", BATCH_SENT_FRESH) }
+  action batchUseNonReplayablePolicy = all {
+    st.stage == STAGE_BATCH, st.batch == BATCH_OFF,
+    st.batchPolicy == BATCH_POLICY_REPLAYABLE,
+    st' = st.with("batchPolicy", BATCH_POLICY_NON_REPLAYABLE) }
   action batchStartReused = all {
     st.stage == STAGE_BATCH, st.batch == BATCH_OFF,
     st.batchReused == 0, st.batchAliveProbe == 1,   // mutant:batch-reuse-without-probe
@@ -522,9 +532,11 @@ module endpoint {
     st' = st.with("batch", BATCH_STALE_EOF) }
   action batchFreshEof = all {
     st.stage == STAGE_BATCH, st.batch == BATCH_SENT_FRESH,
+    st.batchPolicy == BATCH_POLICY_REPLAYABLE,
     st' = st.with("batch", BATCH_FAILED) }
   action batchNoResponse = all {
     st.stage == STAGE_BATCH, st.batch == BATCH_SENT_REUSED,
+    st.batchPolicy == BATCH_POLICY_REPLAYABLE,
     st' = st.with("batch", BATCH_NO_RESPONSE) }
   action batchDeadline = all {
     st.stage == STAGE_BATCH, st.batch == BATCH_SENT_REUSED,
@@ -538,12 +550,17 @@ module endpoint {
     st' = st.with("batch", BATCH_KILLED).with("batchKilledInFlight", 1) }
   action batchRetryOnce = all {
     st.stage == STAGE_BATCH,
-    (st.batch == BATCH_KILLED and st.batchReused == 1) or st.batch == BATCH_STALE_EOF or st.batch == BATCH_NOT_DELIVERED,   // mutant:batch-retry-cause
+    st.batchPolicy == BATCH_POLICY_REPLAYABLE,   // mutant:batch-non-replayable-retry
+    (st.batch == BATCH_KILLED and st.batchReused == 1) or st.batch == BATCH_STALE_EOF,   // mutant:batch-retry-cause
     st.batchRetries == 0,
     st' = st.with("batch", BATCH_RECONNECTED).with("batchRetries", 1)
       .with("retryFrom", st.batch)
-      .with("retryCause", if (st.batch == BATCH_KILLED or st.batch == BATCH_STALE_EOF)
-        RETRY_REUSED_EOF else RETRY_NOT_DELIVERED) }
+      .with("retryCause", RETRY_REUSED_EOF) }
+  action batchRetryNotDelivered = all {
+    st.stage == STAGE_BATCH, st.batch == BATCH_NOT_DELIVERED,
+    st.batchRetries == 0,
+    st' = st.with("batch", BATCH_RECONNECTED).with("batchRetries", 1)
+      .with("retryFrom", BATCH_NOT_DELIVERED).with("retryCause", RETRY_NOT_DELIVERED) }
   action batchRetryExec = all {
     st.stage == STAGE_BATCH, st.batch == BATCH_RECONNECTED,
     st.batchResps == 0,
@@ -551,31 +568,25 @@ module endpoint {
       .with("batchExecs", st.batchExecs + 1) }
   action batchRetryImpossible = all {
     st.stage == STAGE_BATCH,
-    (st.batch == BATCH_KILLED and (st.batchReused == 0 or st.listening != GEN2))
-      or ((st.batch == BATCH_STALE_EOF or st.batch == BATCH_NOT_DELIVERED) and st.listening != GEN2),
+    (st.batchPolicy == BATCH_POLICY_REPLAYABLE
+      and ((st.batch == BATCH_KILLED and (st.batchReused == 0 or st.listening != GEN2))
+        or ((st.batch == BATCH_STALE_EOF) and st.listening != GEN2)))
+      or (st.batch == BATCH_NOT_DELIVERED and st.listening != GEN2),
     st.batchRetries == 0,
     st' = st.with("batch", BATCH_FAILED) }
+  action batchOutcomeUnknown = all {
+    st.stage == STAGE_BATCH,
+    st.batchPolicy == BATCH_POLICY_NON_REPLAYABLE,
+    st.batchRetries == 0,
+    st.batch == BATCH_SENT_FRESH or st.batch == BATCH_SENT_REUSED
+      or st.batch == BATCH_KILLED or st.batch == BATCH_STALE_EOF
+      or st.batch == BATCH_NO_RESPONSE,
+    st' = st.with("batch", BATCH_OUTCOME_UNKNOWN) }
   action finishBatchStage = all {
     st.stage == STAGE_BATCH, terminalBatch(st.batch),
-    st' = {
-      stage: STAGE_STREAM, probeFirst: PROBE_UNKNOWN, probeBatch: PROBE_UNKNOWN, busyAttach: 0,
-      lease: NONE, leaseExpired: 0, spawns: 1, spawnLease: C_FIRST,
-      generation: GEN2, hostReady: GEN2, owner: GEN2, listening: GEN2, socket: GEN2,
-      stopCalls: 0, lateStopped: 0, connA: CONN_ABSENT, connB: CONN_ABSENT,
-      pendingClosed: 0,
-      activeExec: EXEC_NONE, pullDetached: 0, stdinPhase: STDIN_NONE,
-      stdinChunks: 0, lateRouted: 0, lateDiscards: 0, execA: 0, execB: 0, respA: 0, respB: 0,
-      retireCause: RETIRE_NONE, wedged: 0, tainted: 0, respawned: 0,
-      hardKilled: 0, crashKilled: 0, siblingDrained: 0, cooperative: 0,
-      named: NAMED_FREE, tombstone: NONE, clearedBy: CLEAR_NONE, resetUsed: 0,
-      checkedGen: NONE, sweep: SWEEP_NONE, ttlDeletedGen: NONE,
-      oneshot: ONESHOT_OFF, oneshotSpawns: 0, oneshotOwner: 0,
-      batch: BATCH_DELIVERED, batchExecs: 1, batchResps: 1,
-      batchRetries: 0, batchReused: 0, batchAliveProbe: 0,
-      batchKilledInFlight: 0, retryCause: RETRY_NONE, retryFrom: BATCH_OFF,
-      stream: STREAM_OFF, streamChunks: 0, streamTerminal: 0, streamDisconnected: 0,
-      finished: 0,
-    } }
+    st' = freshBatchTransition
+      .with("stage", STAGE_STREAM)
+      .with("batch", BATCH_DELIVERED).with("batchExecs", 1).with("batchResps", 1) }
 
   // Protocol v8 streaming lane. Entered from any terminal batch state with a
   // canonical reset so the earlier phases do not multiply the stream graph.
@@ -596,8 +607,7 @@ module endpoint {
     st.stage == STAGE_STREAM,
     (st.stream == STREAM_OPEN or st.stream == STREAM_CHUNKING),
     st.streamTerminal == 0, st.streamDisconnected == 0,
-    st' = st.with("stream", STREAM_DISCONNECTED).with("streamDisconnected", 1)
-      .with("streamTerminal", 0) }   // mutant:stream-disconnect-terminal
+    st' = st.with("stream", STREAM_DISCONNECTED).with("streamDisconnected", 1) }
   action finishStreamStage = all {
     st.stage == STAGE_STREAM,
     st.stream == STREAM_TERMINAL or st.stream == STREAM_DISCONNECTED,
@@ -618,9 +628,9 @@ module endpoint {
     lateStopGen1, beginNamedStage, namedCheck, namedAcquire, concurrentReset,
     namedReset, namedResetLive, namedAttach, namedFresh, ttlSweepStale, ttlSweepCurrent,
     finishNamedStage, oneshotCollision, oneshotPrivateSpawn, oneshotServe, oneshotStop,
-    beginBatchStage, batchStartFresh, batchStartReused, batchProbeAlive, batchExecute, batchDeliver,
+    beginBatchStage, batchStartFresh, batchUseNonReplayablePolicy, batchStartReused, batchProbeAlive, batchExecute, batchDeliver,
     batchStaleEof, batchFreshEof, batchNoResponse, batchDeadline, batchNotDelivered, batchKilled, batchRetryOnce,
-    batchRetryExec, batchRetryImpossible, finishBatchStage,
+    batchRetryNotDelivered, batchRetryExec, batchRetryImpossible, batchOutcomeUnknown, finishBatchStage,
     streamStart, streamChunk, streamTerminalFrame, streamDisconnectMid, finishStreamStage,
   }
   action stutter = all { st.stage == STAGE_DONE, st' = st }
@@ -711,17 +721,27 @@ module endpoint {
 
   val batchRetrySound: bool = and {
     st.batchExecs >= 0, st.batchExecs <= 1 + st.batchKilledInFlight,
+    st.batchPolicy == BATCH_POLICY_NON_REPLAYABLE implies st.batchExecs <= 1,
     st.batchResps >= 0, st.batchResps <= 1, st.batchResps <= st.batchExecs,
     st.batchRetries >= 0, st.batchRetries <= 1,
     st.batchReused == 0 or st.batchAliveProbe == 1,
     st.batchKilledInFlight == 0 or st.batchRetries == 1 or st.batch == BATCH_KILLED
-      or st.batch == BATCH_FAILED,
+      or st.batch == BATCH_FAILED or st.batch == BATCH_OUTCOME_UNKNOWN,
     st.retryCause == RETRY_NONE or st.retryCause == RETRY_NOT_DELIVERED
       or st.retryCause == RETRY_REUSED_EOF,
     st.retryCause == RETRY_REUSED_EOF implies
       (st.batchReused == 1 and (st.retryFrom == BATCH_KILLED or st.retryFrom == BATCH_STALE_EOF)),
     st.retryFrom == BATCH_OFF or st.retryFrom == BATCH_KILLED
       or st.retryFrom == BATCH_STALE_EOF or st.retryFrom == BATCH_NOT_DELIVERED,
+  }
+
+  val batchOutcomeSound: bool = and {
+    st.batchPolicy == BATCH_POLICY_REPLAYABLE
+      or st.batchPolicy == BATCH_POLICY_NON_REPLAYABLE,
+    st.batchPolicy == BATCH_POLICY_NON_REPLAYABLE implies st.batchExecs <= 1,
+    st.batch == BATCH_OUTCOME_UNKNOWN implies
+      (st.batchPolicy == BATCH_POLICY_NON_REPLAYABLE and st.batchRetries == 0),
+    st.batchPolicy == BATCH_POLICY_REPLAYABLE implies st.batch != BATCH_OUTCOME_UNKNOWN,
   }
 
   val streamSound: bool = and {
@@ -741,7 +761,8 @@ module endpoint {
 
   val safety: bool = and {
     endpointExclusive, coldStartSafe, retirementSound, siblingClosure,
-    tombstoneSound, multiplexSound, oneshotIsolation, batchRetrySound, streamSound,
+    tombstoneSound, multiplexSound, oneshotIsolation, batchRetrySound,
+    batchOutcomeSound, streamSound,
   }
 
   val observeColdLease: bool =
@@ -817,6 +838,9 @@ module endpoint {
     st.batch == BATCH_DEADLINE and st.batchRetries == 0 and st.batchReused == 1
   val observeBatchFreshEof: bool =
     st.batch == BATCH_FAILED and st.retryCause == RETRY_NONE and st.batchReused == 0
+  val observeBatchOutcomeUnknown: bool =
+    st.batch == BATCH_OUTCOME_UNKNOWN and st.batchPolicy == BATCH_POLICY_NON_REPLAYABLE
+      and st.batchExecs == 1 and st.batchRetries == 0 and st.batchResps == 0
   val observeStreamChunks: bool =
     st.stream == STREAM_TERMINAL and st.streamTerminal == 1 and st.streamChunks >= 1
       and st.streamDisconnected == 0

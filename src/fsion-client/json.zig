@@ -639,10 +639,11 @@ pub fn parseBatchLine(line: []const u8) BatchParseResult {
                     return .{ .err = "field 'prelude' must be a string" };
                 }
             } else {
-                if (!p.skipValue(0)) {
-                    item.deinit();
-                    return .{ .err = "invalid JSON value" };
-                }
+                var unknown = Buf{};
+                unknown.bytes("unknown batch field: ");
+                unknown.bytes(key);
+                item.deinit();
+                return .{ .err = unknown.slice() };
             }
 
             const next = p.peek() orelse {

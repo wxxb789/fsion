@@ -123,6 +123,7 @@ module Formal =
               "batch-no-response", "observeBatchNoRetry", "1", 120
               "batch-deadline", "observeBatchDeadline", "1", 120
               "batch-fresh-eof", "observeBatchFreshEof", "1", 120
+              "batch-outcome-unknown", "observeBatchOutcomeUnknown", "1", 140
               "stream-chunks", "observeStreamChunks", "1", 140
               "stream-disconnect", "observeStreamDisconnect", "1", 140 ]
           Mutations =
@@ -164,6 +165,9 @@ module Formal =
               "batch-retry-cause",
               "st.batch == BATCH_NO_RESPONSE,   // mutant:batch-retry-cause",
               "batchRetrySound"
+              "batch-non-replayable-retry",
+              "true,   // mutant:batch-non-replayable-retry",
+              "batchOutcomeSound"
               "duplicate-execution",
               "st.stage == STAGE_SERVE, true,   // mutant:duplicate-execution",
               "multiplexSound"
@@ -178,9 +182,6 @@ module Formal =
               "streamSound"
               "stream-terminal-state",
               "st' = st.with(\"stream\", STREAM_CHUNKING).with(\"streamTerminal\", 1) }   // mutant:stream-terminal-state",
-              "streamSound"
-              "stream-disconnect-terminal",
-              ".with(\"streamTerminal\", 1) }   // mutant:stream-disconnect-terminal",
               "streamSound" ] }
 
     let specs = [ reactorSpec; endpointSpec ]

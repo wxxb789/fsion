@@ -71,3 +71,42 @@ let ``a cyclic load graph terminates without hanging or killing the daemon`` () 
 
         Assert.Equal(0, recovered.ExitCode)
         Assert.Equal("RECOVERED", recovered.Stdout.Trim()))
+
+[<Fact>]
+let ``triple-quoted and multi-file load directives stay in the dependency graph`` () =
+    withContext "load-graph-forms" (fun context directory ->
+        let prelude = Path.Combine(directory, "prelude.fsx")
+
+        writeFile
+            directory
+            "prelude.fsx"
+            ("#load \"\"\"forms-a.fsx\"\"\"\n"
+             + "#load \"forms-b.fsx\" \"forms-c.fsx\"\n")
+
+        writeFile directory "forms-a.fsx" "module FormsA\n\nlet value = \"a1\"\n"
+        writeFile directory "forms-b.fsx" "module FormsB\n\nlet value = \"b1\"\n"
+        writeFile directory "forms-c.fsx" "module FormsC\n\nlet value = \"c1\"\n"
+
+        let environment = preludeEnv prelude
+
+        let first =
+            context.Run(
+                [ "-e"; "printfn \"%s|%s|%s\" FormsA.value FormsB.value FormsC.value" ],
+                timeoutMs = 240000,
+                extraEnv = environment
+            )
+
+        Assert.True(first.ExitCode = 0, first.Stderr)
+        Assert.Equal("a1|b1|c1", first.Stdout.Trim())
+
+        writeFile directory "forms-c.fsx" "module FormsC\n\nlet value = \"c2\"\n"
+
+        let second =
+            context.Run(
+                [ "-e"; "printfn \"%s|%s|%s\" FormsA.value FormsB.value FormsC.value" ],
+                timeoutMs = 240000,
+                extraEnv = environment
+            )
+
+        Assert.True(second.ExitCode = 0, second.Stderr)
+        Assert.Equal("a1|b1|c2", second.Stdout.Trim()))

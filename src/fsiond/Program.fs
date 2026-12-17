@@ -172,55 +172,68 @@ let private runDaemon (options: Options) (releaseOwnership: unit -> unit) =
 [<EntryPoint>]
 let main argv =
     Log.initialize ()
-    RuntimeGuards.assertReflectionCanary ()
-    detachPosixSession ()
-    Ambient.install ()
-    initializeProcessCaches ()
     match parse argv with
     | None -> 1
-    | Some options when options.Oneshot -> runDaemon options ignore
     | Some options ->
-        if isWindows then
-            let ownershipName = "Local\\fsion-endpoint-" + sanitizeName options.Endpoint.Name
-            let ownership = new Semaphore(1, 1, ownershipName)
-            let acquired = ownership.WaitOne(TimeSpan.FromMilliseconds 500.0)
+        let canaryFailure =
+            try
+                RuntimeGuards.assertReflectionCanary ()
+                None
+            with ex ->
+                Some ex.Message
 
-            if not acquired then
-                ownership.Dispose()
-                Log.info options.LogPath "another fsiond owns this endpoint; exiting"
-                0
+        match canaryFailure with
+        | Some message ->
+            Log.error options.LogPath ("FCS reflection canary failed: " + message)
+            1
+        | None ->
+            detachPosixSession ()
+            Ambient.install ()
+            initializeProcessCaches ()
+
+            if options.Oneshot then
+                runDaemon options ignore
+            elif isWindows then
+                let ownershipName = "Local\\fsion-endpoint-" + sanitizeName options.Endpoint.Name
+                let ownership = new Semaphore(1, 1, ownershipName)
+                let acquired = ownership.WaitOne(TimeSpan.FromMilliseconds 500.0)
+
+                if not acquired then
+                    ownership.Dispose()
+                    Log.info options.LogPath "another fsiond owns this endpoint; exiting"
+                    0
+                else
+                    let mutable released = 0
+
+                    let release () =
+                        if Interlocked.Exchange(&released, 1) = 0 then
+                            try
+                                ownership.Release() |> ignore
+                            with _ ->
+                                ()
+
+                            try
+                                ownership.Dispose()
+                            with _ ->
+                                ()
+
+                    try
+                        runDaemon options release
+                    finally
+                        release ()
             else
-                let mutable released = 0
-
-                let release () =
-                    if Interlocked.Exchange(&released, 1) = 0 then
-                        try
-                            ownership.Release() |> ignore
-                        with _ ->
-                            ()
-
-                        try
-                            ownership.Dispose()
-                        with _ ->
-                            ()
-
-                try
-                    runDaemon options release
-                finally
-                    release ()
-        else
-            match tryAcquireUnixEndpointLock options.Endpoint with
-            | None ->
-                Log.info options.LogPath "another fsiond owns this endpoint; exiting"
-                0
-            | Some releaseLock ->
-                try
-                    let path = socketPath options.Endpoint
-                    if File.Exists path then
-                        try
-                            File.Delete path
-                        with _ ->
-                            ()
-                    runDaemon options releaseLock
-                finally
-                    releaseLock ()
+                match tryAcquireUnixEndpointLock options.Endpoint with
+                | None ->
+                    Log.info options.LogPath "another fsiond owns this endpoint; exiting"
+                    0
+                | Some releaseLock ->
+                    try
+                        let path = socketPath options.Endpoint
+                        if File.Exists path then
+                            try
+                                File.Delete path
+                            with _ ->
+                                ()
+                        runDaemon options releaseLock
+                    finally
+                        releaseLock ()

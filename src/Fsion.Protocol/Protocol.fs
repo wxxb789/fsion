@@ -4,6 +4,7 @@ open System
 open System.Buffers
 open System.Globalization
 open System.IO
+open System.Threading
 open System.Text
 
 let [<Literal>] ProtocolVersion = 8
@@ -175,6 +176,18 @@ let private strictUtf8 = UTF8Encoding(false, true)
 
 let private zeroHeader = [| 0uy; 0uy; 0uy; 0uy |]
 
+let private scratchStorage = new ThreadLocal<byte[]>(fun () -> null)
+
+let private scratch (length: int) =
+    let current = scratchStorage.Value
+
+    if isNull current || current.Length < length then
+        let created = Array.zeroCreate length
+        scratchStorage.Value <- created
+        created
+    else
+        current
+
 let private readStrictBoolean (reader: BinaryReader) =
     match reader.ReadByte() with
     | 0uy -> false
@@ -262,6 +275,13 @@ let private writeRequestPayloadWithVersion (version: int) (writer: BinaryWriter)
 
 let private writeResponsePayloadWithVersion (version: int) (writer: BinaryWriter) (response: Response) =
     writer.Write version
+
+    let writeChunk (kind: byte) (data: byte[]) =
+        writer.Write kind
+        writer.Write data.Length
+        if data.Length > 0 then
+            writer.Write data
+
     match response with
     | Executed result ->
         writer.Write 11uy
@@ -313,16 +333,8 @@ let private writeResponsePayloadWithVersion (version: int) (writer: BinaryWriter
     | StdinReadRequest maxBytes ->
         writer.Write 17uy
         writer.Write maxBytes
-    | StdoutChunk data ->
-        writer.Write 18uy
-        writer.Write data.Length
-        if data.Length > 0 then
-            writer.Write data
-    | StderrChunk data ->
-        writer.Write 19uy
-        writer.Write data.Length
-        if data.Length > 0 then
-            writer.Write data
+    | StdoutChunk data -> writeChunk 18uy data
+    | StderrChunk data -> writeChunk 19uy data
 
 let private sendFramedWith (stream: Stream) (write: BinaryWriter -> unit) =
     use frameStream = new MemoryStream(16384)
@@ -333,16 +345,10 @@ let private sendFramedWith (stream: Stream) (write: BinaryWriter -> unit) =
         writer.Flush()
     let totalLength = int frameStream.Length
     let payloadLength = totalLength - 4
-    let pooled = ArrayPool<byte>.Shared.Rent totalLength
-
-    try
-        let source = frameStream.GetBuffer()
-        Buffer.BlockCopy(source, 0, pooled, 0, totalLength)
-        BitConverter.TryWriteBytes(Span<byte>(pooled, 0, 4), payloadLength) |> ignore
-        stream.Write(pooled, 0, totalLength)
-        stream.Flush()
-    finally
-        ArrayPool<byte>.Shared.Return pooled
+    let frame = frameStream.GetBuffer()
+    BitConverter.TryWriteBytes(Span<byte>(frame, 0, 4), payloadLength) |> ignore
+    stream.Write(frame, 0, totalLength)
+    stream.Flush()
 
 let sendRequestWithVersion (version: int) (stream: Stream) (request: Request) =
     sendFramedWith stream (fun writer -> writeRequestPayloadWithVersion version writer request)
@@ -357,12 +363,18 @@ let sendResponse (stream: Stream) (response: Response) =
     sendResponseWithVersion ProtocolVersion stream response
 
 let private sendChunkWithVersion (version: int) (stream: Stream) (kind: byte) (data: ArraySegment<byte>) =
-    sendFramedWith stream (fun writer ->
-        writer.Write version
-        writer.Write kind
-        writer.Write data.Count
-        if data.Count > 0 then
-            writer.Write(data.Array, data.Offset, data.Count))
+    let totalLength = 13 + data.Count
+    let header = scratch 16
+    BitConverter.TryWriteBytes(Span<byte>(header, 0, 4), totalLength - 4) |> ignore
+    BitConverter.TryWriteBytes(Span<byte>(header, 4, 4), version) |> ignore
+    header.[8] <- kind
+    BitConverter.TryWriteBytes(Span<byte>(header, 9, 4), data.Count) |> ignore
+    stream.Write(ReadOnlySpan<byte>(header, 0, 13))
+
+    if data.Count > 0 then
+        stream.Write(data.Array, data.Offset, data.Count)
+
+    stream.Flush()
 
 let sendStdoutChunk (stream: Stream) (data: ArraySegment<byte>) =
     sendChunkWithVersion ProtocolVersion stream 18uy data
@@ -371,29 +383,18 @@ let sendStderrChunk (stream: Stream) (data: ArraySegment<byte>) =
     sendChunkWithVersion ProtocolVersion stream 19uy data
 
 let private readExactly (buffer: byte[]) (stream: Stream) (count: int) =
-    let mutable offset = 0
-    let mutable complete = true
-    while complete && offset < count do
-        let read = stream.Read(buffer, offset, count - offset)
-        if read <= 0 then
-            complete <- false
-        else
-            offset <- offset + read
-    complete
+    stream.ReadAtLeast(Span<byte>(buffer, 0, count), count, false) = count
 
 let private readFrameHeader (stream: Stream) : int option =
-    let header = ArrayPool<byte>.Shared.Rent 4
+    let header = scratch 16
 
-    try
-        if readExactly header stream 4 then
-            let length = BitConverter.ToInt32(header, 0)
-            if length <= 0 || length > MaxFrameLength then
-                failwith ("invalid frame length " + string length)
-            Some length
-        else
-            None
-    finally
-        ArrayPool<byte>.Shared.Return header
+    if stream.ReadAtLeast(Span<byte>(header, 0, 4), 4, false) = 4 then
+        let length = BitConverter.ToInt32(header, 0)
+        if length <= 0 || length > MaxFrameLength then
+            failwith ("invalid frame length " + string length)
+        Some length
+    else
+        None
 
 /// Read one frame into a pooled buffer. The caller owns the buffer and must return it.
 let tryReceiveFramePooled (stream: Stream) : ReceivedFrame option =
@@ -413,15 +414,15 @@ let tryReceiveFramePooled (stream: Stream) : ReceivedFrame option =
             reraise ()
 
 let tryReceiveFrame (stream: Stream) : byte[] option =
-    match tryReceiveFramePooled stream with
+    match readFrameHeader stream with
     | None -> None
-    | Some frame ->
-        try
-            let payload = Array.zeroCreate frame.Length
-            Buffer.BlockCopy(frame.Buffer, 0, payload, 0, frame.Length)
+    | Some length ->
+        let payload = Array.zeroCreate length
+
+        if readExactly payload stream length then
             Some payload
-        finally
-            ArrayPool<byte>.Shared.Return frame.Buffer
+        else
+            None
 
 // Control requests (`GetStatus` = 2uy, `Shutdown` = 3uy) and control/error responses (`Status` = 12uy,
 // `ShuttingDown` = 13uy, `Failure` = 15uy) are decoded regardless of wire `ProtocolVersion` so a newer
@@ -627,20 +628,14 @@ let parseResponse (payload: byte[]) : Response =
             let maxBytes = reader.ReadInt32()
             ensureConsumed stream
             StdinReadRequest maxBytes
-        | 18uy ->
-            let len = reader.ReadInt32()
-
-            if len < 0 || len > MaxFrameLength || int64 len <> stream.Length - stream.Position then
-                failwith ("invalid stdout chunk length " + string len)
-
-            let data = if len > 0 then reader.ReadBytes len else [||]
-            StdoutChunk data
+        | 18uy
         | 19uy ->
             let len = reader.ReadInt32()
+            let name = if kind = 18uy then "stdout" else "stderr"
 
             if len < 0 || len > MaxFrameLength || int64 len <> stream.Length - stream.Position then
-                failwith ("invalid stderr chunk length " + string len)
+                failwith ("invalid " + name + " chunk length " + string len)
 
             let data = if len > 0 then reader.ReadBytes len else [||]
-            StderrChunk data
+            if kind = 18uy then StdoutChunk data else StderrChunk data
         | _ -> failwith ("unknown response kind " + string kind)

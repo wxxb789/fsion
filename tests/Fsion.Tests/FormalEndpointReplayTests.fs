@@ -27,7 +27,7 @@ type private EndpointState =
       Tainted: int; Respawned: int; HardKilled: int; SiblingDrained: int; Cooperative: int; Named: int; Tombstone: int
       ClearedBy: int; ResetUsed: int; CheckedGen: int; Sweep: int; TtlDeletedGen: int
       Oneshot: int; OneshotSpawns: int; OneshotOwner: int; Batch: int
-      BatchExecs: int; BatchResps: int; BatchRetries: int; BatchReused: int
+      BatchExecs: int; BatchResps: int; BatchRetries: int; BatchPolicy: int; BatchReused: int
       BatchAliveProbe: int; BatchKilledInFlight: int; RetryCause: int; RetryFrom: int
       Stream: int; StreamChunks: int; StreamTerminal: int; StreamDisconnected: int
       Finished: int }
@@ -90,6 +90,9 @@ module private EndpointModel =
     let BATCH_KILLED = 9
     let BATCH_RECONNECTED = 10
     let BATCH_FAILED = 11
+    let BATCH_OUTCOME_UNKNOWN = 12
+    let BATCH_POLICY_REPLAYABLE = 0
+    let BATCH_POLICY_NON_REPLAYABLE = 1
     let RETRY_NONE = 0
     let RETRY_NOT_DELIVERED = 1
     let RETRY_REUSED_EOF = 2
@@ -173,6 +176,7 @@ module private EndpointModel =
           BatchExecs = number entries "batchExecs"
           BatchResps = number entries "batchResps"
           BatchRetries = number entries "batchRetries"
+          BatchPolicy = number entries "batchPolicy"
           BatchReused = number entries "batchReused"
           BatchAliveProbe = number entries "batchAliveProbe"
           BatchKilledInFlight = number entries "batchKilledInFlight"
@@ -299,7 +303,15 @@ module private EndpointModel =
           if s.BatchResps < 0 || s.BatchResps > 1 || s.BatchResps > s.BatchExecs then
               "batchRetrySound: terminal response bound"
           if s.BatchReused <> 0 && s.BatchAliveProbe <> 1 then "batchRetrySound: reuse without alive probe"
-          if s.BatchKilledInFlight <> 0 && not (s.BatchRetries = 1 || s.Batch = BATCH_KILLED || s.Batch = BATCH_FAILED) then
+          if
+              s.BatchKilledInFlight <> 0
+              && not (
+                  s.BatchRetries = 1
+                  || s.Batch = BATCH_KILLED
+                  || s.Batch = BATCH_FAILED
+                  || s.Batch = BATCH_OUTCOME_UNKNOWN
+              )
+          then
               "batchRetrySound: killed boundary"
           if s.RetryCause <> RETRY_NONE && s.RetryCause <> RETRY_NOT_DELIVERED && s.RetryCause <> RETRY_REUSED_EOF then
               "batchRetrySound: retry cause"
@@ -308,6 +320,15 @@ module private EndpointModel =
               "batchRetrySound: stale EOF source"
           if s.RetryFrom <> BATCH_OFF && s.RetryFrom <> BATCH_KILLED && s.RetryFrom <> BATCH_STALE_EOF
              && s.RetryFrom <> BATCH_NOT_DELIVERED then "batchRetrySound: retry source"
+          if s.BatchPolicy <> BATCH_POLICY_REPLAYABLE && s.BatchPolicy <> BATCH_POLICY_NON_REPLAYABLE then
+              "batchOutcomeSound: policy bounds"
+          if s.BatchPolicy = BATCH_POLICY_NON_REPLAYABLE && s.BatchExecs > 1 then
+              "batchOutcomeSound: non-replayable item executed twice"
+          if s.Batch = BATCH_OUTCOME_UNKNOWN
+             && (s.BatchPolicy <> BATCH_POLICY_NON_REPLAYABLE || s.BatchRetries <> 0) then
+              "batchOutcomeSound: outcomeUnknown without the non-replayable policy"
+          if s.BatchPolicy = BATCH_POLICY_REPLAYABLE && s.Batch = BATCH_OUTCOME_UNKNOWN then
+              "batchOutcomeSound: replayable item reported outcomeUnknown"
           if s.Stream < STREAM_OFF || s.Stream > STREAM_DISCONNECTED then "streamSound: stream state bounds"
           if s.StreamChunks < 0 || s.StreamChunks > 2 then "streamSound: chunk bound"
           if s.StreamTerminal < 0 || s.StreamTerminal > 1 then "streamSound: terminal bound"
@@ -443,6 +464,11 @@ module private EndpointModel =
           "batch-fresh-eof", (fun states ->
               anyState (fun s -> s.Batch = BATCH_SENT_FRESH) states
               && lastState (fun s -> s.Batch = BATCH_FAILED && s.RetryCause = RETRY_NONE && s.BatchReused = 0) states)
+          "batch-outcome-unknown", (fun states ->
+              anyState (fun s -> s.Batch = BATCH_KILLED && s.BatchPolicy = BATCH_POLICY_NON_REPLAYABLE) states
+              && lastState (fun s ->
+                  s.Batch = BATCH_OUTCOME_UNKNOWN && s.BatchPolicy = BATCH_POLICY_NON_REPLAYABLE
+                  && s.BatchExecs = 1 && s.BatchRetries = 0 && s.BatchResps = 0) states)
           "stream-chunks", (fun states ->
               anyState (fun s -> s.Stream = STREAM_CHUNKING) states
               && lastState (fun s ->

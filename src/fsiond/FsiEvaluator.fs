@@ -15,199 +15,8 @@ open Fsion.Protocol
 open Fsiond.Ambient
 open Fsiond.GlobalHooks
 open Fsiond.HandleTracker
+open Fsiond.RunTextWriter
 open Fsiond.RuntimeGuards
-
-let private isLocationHeader (text: string) (startAfterParen: int) =
-    let mutable pos = startAfterParen
-    let len = text.Length
-
-    while pos < len && Char.IsDigit text.[pos] do
-        pos <- pos + 1
-
-    if pos > startAfterParen && pos < len && text.[pos] = ',' then
-        let colStart = pos + 1
-        pos <- colStart
-
-        while pos < len && Char.IsDigit text.[pos] do
-            pos <- pos + 1
-
-        pos > colStart
-        && pos + 3 <= len
-        && text.[pos] = ')'
-        && text.[pos + 1] = ':'
-        && text.[pos + 2] = ' '
-    else
-        false
-
-let normalizeDiagnosticLine (sourcePath: string) (fileName: string) (line: string) =
-    let oldPrefix = sourcePath + "("
-
-    if
-        line.StartsWith(oldPrefix, StringComparison.Ordinal)
-        && isLocationHeader line oldPrefix.Length
-    then
-        fileName + "(" + line.Substring(oldPrefix.Length)
-    else
-        line
-
-let private mapLines (transform: string -> string) (text: string) =
-    if text.Length = 0 then
-        text
-    else
-        let builder = StringBuilder(text.Length)
-        let mutable start = 0
-
-        for index in 0 .. text.Length - 1 do
-            if text.[index] = '\n' then
-                builder.Append(transform (text.Substring(start, index - start))).Append('\n') |> ignore
-                start <- index + 1
-
-        if start < text.Length then
-            builder.Append(transform (text.Substring start)) |> ignore
-
-        builder.ToString()
-
-type RunTextWriter() =
-    inherit TextWriter()
-
-    let inner = new StringWriter()
-    let gate = obj ()
-    let pending = new StringBuilder()
-    let mutable sink: (string -> unit) option = None
-    let mutable marker = ""
-    let mutable stopped = false
-    let mutable lineBuffered = false
-    let mutable lineNormalizer = id
-
-    let emit (text: string) =
-        if text.Length > 0 then
-            match sink with
-            | Some write -> write text
-            | None -> ()
-
-    // Stream only text that cannot be part of the exit marker. Stdout flushes
-    // immediately; stderr holds complete lines so header normalization applies.
-    let pump () =
-        match sink with
-        | None -> ()
-        | Some _ ->
-            let text = pending.ToString()
-            let found = if marker.Length = 0 then -1 else text.IndexOf(marker, StringComparison.Ordinal)
-
-            if found >= 0 then
-                let before = text.Substring(0, found)
-                emit (if lineBuffered then mapLines lineNormalizer before else before)
-                stopped <- true
-                pending.Clear() |> ignore
-            elif lineBuffered then
-                let newline = text.LastIndexOf '\n'
-
-                if newline >= 0 then
-                    emit (mapLines lineNormalizer (text.Substring(0, newline + 1)))
-                    pending.Remove(0, newline + 1) |> ignore
-            elif marker.Length > 0 then
-                // Hold back only a suffix that could still become the marker; a fixed
-                // marker-length tail would delay the first short line by ~48 characters.
-                let maxKeep = min (marker.Length - 1) text.Length
-                let mutable keep = maxKeep
-
-                while keep > 0 && not (text.EndsWith(marker.Substring(0, keep), StringComparison.Ordinal)) do
-                    keep <- keep - 1
-
-                let safeLength = text.Length - keep
-
-                if safeLength > 0 then
-                    emit (text.Substring(0, safeLength))
-                    pending.Remove(0, safeLength) |> ignore
-            else
-                emit text
-                pending.Clear() |> ignore
-
-    let write (text: string) =
-        lock gate (fun () ->
-            inner.Write text
-
-            match sink with
-            | None -> ()
-            | Some _ ->
-                if stopped then () else pending.Append text |> ignore
-                pump ())
-
-    member _.SafeText() = lock gate (fun () -> inner.ToString())
-
-    member _.SafeLength() = lock gate (fun () -> inner.GetStringBuilder().Length)
-
-    member _.TruncateAt(index: int) = lock gate (fun () -> inner.GetStringBuilder().Length <- index)
-
-    member _.ReplaceInBuilder(oldValue: string, newValue: string) =
-        lock gate (fun () -> inner.GetStringBuilder().Replace(oldValue, newValue) |> ignore)
-
-    member _.ReplaceDiagnosticSource(sourcePath: string, fileName: string) =
-        lock gate (fun () ->
-            let builder = inner.GetStringBuilder()
-            let text = builder.ToString()
-            let normalized = mapLines (normalizeDiagnosticLine sourcePath fileName) text
-
-            if not (String.Equals(text, normalized, StringComparison.Ordinal)) then
-                builder.Clear().Append normalized |> ignore)
-
-    /// Stream every subsequent write to `write`; the exit marker and the trailing
-    /// partial line (when `normalizer` is given) are never emitted.
-    member _.EnableStreaming(write: string -> unit, exitMarker: string, normalizer: (string -> string) option) =
-        lock gate (fun () ->
-            sink <- Some write
-            marker <- exitMarker
-            stopped <- false
-            lineBuffered <- normalizer.IsSome
-            lineNormalizer <- defaultArg normalizer id
-            pending.Clear() |> ignore
-            pending.Append(inner.GetStringBuilder().ToString()) |> ignore
-            pump ())
-
-    member _.CompleteStreaming() =
-        lock gate (fun () ->
-            match sink with
-            | None -> ()
-            | Some _ ->
-                if stopped then pending.Clear() |> ignore
-                else
-                    let text = pending.ToString()
-                    let found = if marker.Length = 0 then -1 else text.IndexOf(marker, StringComparison.Ordinal)
-                    let before = if found >= 0 then text.Substring(0, found) else text
-                    emit (if lineBuffered then mapLines lineNormalizer before else before)
-                    stopped <- true
-                    pending.Clear() |> ignore)
-
-    override _.Encoding = inner.Encoding
-
-    override _.Write(value: char) =
-        lock gate (fun () ->
-            inner.Write value
-
-            match sink with
-            | None -> ()
-            | Some _ ->
-                if not stopped then pending.Append(value) |> ignore
-                pump ())
-
-    override _.Write(value: string) =
-        if not (isNull value) then write value
-
-    override _.Write(buffer: char[], index: int, count: int) =
-        lock gate (fun () ->
-            inner.Write(buffer, index, count)
-
-            match sink with
-            | None -> ()
-            | Some _ ->
-                if not stopped then pending.Append(buffer, index, count) |> ignore
-                pump ())
-
-    override _.WriteLine(value: string) = write (value + inner.NewLine)
-
-    override _.WriteLine() = write inner.NewLine
-
-    override _.Flush() = lock gate (fun () -> inner.Flush())
 
 type private NoopEventLoop() =
     member _.Run() = true
@@ -312,6 +121,7 @@ let removeOwnedHandlers (claimed: WarmSession) : HookSnapshot =
         remove owned
         owned
 
+[<NoComparison; NoEquality>]
 type PreparedSource =
     { SourceName: string
       SourcePath: string
@@ -319,7 +129,8 @@ type PreparedSource =
       ScriptDirectory: string
       LoadedText: string option
       Rewritten: (string * string) option
-      ManagedAssemblies: string list }
+      ManagedAssemblies: string list
+      StderrNormalizer: (string -> string) option }
 
 exception PreludeEvaluationFailure of attemptedTag: Prelude.Tag * inner: exn
 
@@ -757,13 +568,36 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
             |> Option.map (fun plan -> NugetCache.referenceBlock plan, plan.RewrittenSource, plan.ReferencedAssemblies)
         | _ -> None
 
+    let fileName = Path.GetFileName sourcePath
+
+    let stdinFix (line: string) =
+        line.Replace("stdin(1,1): error FS0078", "stdin(0,1): error FS0078")
+
+    // `dotnet fsi` strips the directory from diagnostic headers on Windows only
+    // when it actually runs the file. `--check` keeps the compiler's full path so
+    // plain and --json check output stay byte-identical.
+    let stderrNormalizer =
+        if request.Mode = "file" && not sourceExists then
+            Some stdinFix
+        elif
+            not request.CheckOnly
+            && request.Mode = "file"
+            && sourceExists
+            && OperatingSystem.IsWindows()
+            && not (String.Equals(sourcePath, fileName, StringComparison.Ordinal))
+        then
+            Some(fun line -> stdinFix (normalizeDiagnosticLine sourcePath fileName line))
+        else
+            None
+
     { SourceName = sourceName
       SourcePath = sourcePath
       SourceExists = sourceExists
       ScriptDirectory = scriptDirectory
       LoadedText = loadedText
       Rewritten = rewritten |> Option.map (fun (block, source, _) -> block, source)
-      ManagedAssemblies = rewritten |> Option.map (fun (_, _, paths) -> paths) |> Option.defaultValue [] }
+      ManagedAssemblies = rewritten |> Option.map (fun (_, _, paths) -> paths) |> Option.defaultValue []
+      StderrNormalizer = stderrNormalizer }
 
 let internal changeCompilerDirectory (claimed: WarmSession) (session: FsiEvaluationSession) (directory: string) =
     if not (String.Equals(claimed.CompilerDirectory, directory, StringComparison.Ordinal)) then
@@ -835,7 +669,7 @@ let evaluate
     let mutable attemptedDirectory = ""
     let mutable typesBeforeCurrentEval = 0
 
-    let evalCode (code: string) (scriptName: string) (normalizeWindowsHeader: bool) =
+    let evalCode (code: string) (scriptName: string) =
         let chunks = splitInteractions request.Defines code scriptName
 
         try
@@ -867,26 +701,17 @@ let evaluate
             if mayMutateCompilerDirectory code then
                 claimed.CompilerDirectory <- ""
 
-            // Windows `dotnet fsi` strips the directory from diagnostic headers when `sourcePath`
-            // shares the process drive (`file.fsx(l,c):`), whereas Linux/macOS `dotnet fsi` prints
-            // the full `/path/to/file.fsx(l,c):` header emitted by FCS (verified on 3-OS CI).
-            if normalizeWindowsHeader && OperatingSystem.IsWindows() then
-                let fileName = Path.GetFileName prepared.SourcePath
-
-                if not (String.Equals(prepared.SourcePath, fileName, StringComparison.Ordinal)) then
-                    errWriter.ReplaceDiagnosticSource(prepared.SourcePath, fileName)
-
     let run () =
         match prepared.Rewritten with
         | Some (referenceBlock, rewrittenSource) ->
             changeDirectory prepared.ScriptDirectory
             session.EvalInteraction(referenceBlock, "fsion-nuget-refs.fsx")
-            evalCode rewrittenSource checkedSourceName (request.Mode = "file" && prepared.SourceExists)
+            evalCode rewrittenSource checkedSourceName
         | None ->
             if request.Mode = "file" then
                 if prepared.SourceExists then
                     changeDirectory prepared.ScriptDirectory
-                    evalCode (defaultArg prepared.LoadedText "") checkedSourceName true
+                    evalCode (defaultArg prepared.LoadedText "") checkedSourceName
                 else
                     changeDirectory request.WorkingDirectory
                     checkedSource <- true
@@ -894,17 +719,12 @@ let evaluate
                     attemptedScriptName <- "stdin"
 
                     try
-                        try
-                            session.EvalInteraction(attemptedCode, "stdin")
-                        with :? FsiCompilationException ->
-                            // dotnet fsi reports the synthetic #load location as stdin(0,1); FCS uses stdin(1,1).
-                            errWriter.ReplaceInBuilder("stdin(1,1): error FS0078", "stdin(0,1): error FS0078")
-                            reraise ()
+                        session.EvalInteraction(attemptedCode, "stdin")
                     finally
                         claimed.CompilerDirectory <- ""
             else
                 changeDirectory request.WorkingDirectory
-                evalCode (defaultArg prepared.LoadedText "") prepared.SourceName false
+                evalCode (defaultArg prepared.LoadedText "") prepared.SourceName
 
     // Throwing Eval* APIs print diagnostics to the error writer but construct FsiCompilationException
     // with ErrorInfos = None (runtime failures throw the same type), so only a non-throwing evaluation

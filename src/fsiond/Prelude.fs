@@ -80,27 +80,83 @@ let hashFile (path: string) : string option =
     with _ ->
         None
 
-let private loadStringDirective =
-    Regex("^\\s*#load\\s+\"([^\"]+)\"", RegexOptions.Compiled)
-
-let private loadVerbatimDirective =
-    Regex("^\\s*#load\\s+@\"((?:[^\"]|\"\")*)\"", RegexOptions.Compiled)
+let private startsAt (text: string) (pos: int) (prefix: string) =
+    pos + prefix.Length <= text.Length
+    && String.CompareOrdinal(text, pos, prefix, 0, prefix.Length) = 0
 
 let private loadTargets (text: string) : string list =
     let targets = ResizeArray<string>()
 
     for line in text.Split '\n' do
-        let matchValue =
-            let verbatim = loadVerbatimDirective.Match line
-            if verbatim.Success then
-                Some(verbatim.Groups.[1].Value.Replace("\"\"", "\""))
-            else
-                let regular = loadStringDirective.Match line
-                if regular.Success then Some regular.Groups.[1].Value else None
+        let directive = line.TrimStart()
 
-        match matchValue with
-        | Some value when value.Length > 0 -> targets.Add value
-        | _ -> ()
+        if
+            directive.StartsWith("#load", StringComparison.Ordinal)
+            && directive.Length > 5
+            && Char.IsWhiteSpace directive.[5]
+        then
+            let rest = directive.Substring(5)
+            let mutable pos = 0
+            let mutable stopped = false
+
+            while not stopped && pos < rest.Length do
+                if Char.IsWhiteSpace rest.[pos] then
+                    pos <- pos + 1
+                elif startsAt rest pos "\"\"\"" then
+                    let start = pos + 3
+                    let finish = rest.IndexOf("\"\"\"", start, StringComparison.Ordinal)
+
+                    if finish < 0 then
+                        stopped <- true
+                    else
+                        let value = rest.Substring(start, finish - start)
+                        if value.Length > 0 then targets.Add value
+                        pos <- finish + 3
+                elif startsAt rest pos "@\"" then
+                    let builder = StringBuilder()
+                    let mutable index = pos + 2
+                    let mutable closed = false
+
+                    while not closed && index < rest.Length do
+                        if rest.[index] = '"' then
+                            if index + 1 < rest.Length && rest.[index + 1] = '"' then
+                                builder.Append('"') |> ignore
+                                index <- index + 2
+                            else
+                                closed <- true
+                                index <- index + 1
+                        else
+                            builder.Append(rest.[index]) |> ignore
+                            index <- index + 1
+
+                    if not closed then
+                        stopped <- true
+                    else
+                        if builder.Length > 0 then targets.Add(builder.ToString())
+                        pos <- index
+                elif rest.[pos] = '"' then
+                    let builder = StringBuilder()
+                    let mutable index = pos + 1
+                    let mutable closed = false
+
+                    while not closed && index < rest.Length do
+                        if rest.[index] = '\\' && index + 1 < rest.Length then
+                            builder.Append(rest.[index]).Append(rest.[index + 1]) |> ignore
+                            index <- index + 2
+                        elif rest.[index] = '"' then
+                            closed <- true
+                            index <- index + 1
+                        else
+                            builder.Append(rest.[index]) |> ignore
+                            index <- index + 1
+
+                    if not closed then
+                        stopped <- true
+                    else
+                        if builder.Length > 0 then targets.Add(builder.ToString())
+                        pos <- index
+                else
+                    stopped <- true
 
     List.ofSeq targets
 

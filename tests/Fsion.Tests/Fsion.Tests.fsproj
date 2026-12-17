@@ -11,6 +11,7 @@
     <Compile Include="FaultTests.fs" />
     <Compile Include="HygieneTests.fs" />
     <Compile Include="IsolationTests.fs" />
+    <Compile Include="AdaptivePoolTests.fs" />
     <Compile Include="JsonTests.fs" />
     <Compile Include="BatchTests.fs" />
     <Compile Include="BatchSafetyTests.fs" />
@@ -18,6 +19,7 @@
     <Compile Include="LoadGraphTests.fs" />
     <Compile Include="RuntimeGuardsTests.fs" />
     <Compile Include="SeamCTests.fs" />
+    <Compile Include="ProtocolStatusTests.fs" />
     <Compile Include="SeamDTests.fs" />
     <Compile Include="SessionTests.fs" />
     <Compile Include="RecoveryTests.fs" />

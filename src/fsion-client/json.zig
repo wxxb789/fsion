@@ -122,6 +122,10 @@ pub fn formatStatusInfo(out: *Buf, s: protocol.StatusInfo) void {
     out.appendFloatCompact(s.session_ttl_minutes);
     out.bytes(",\"generationId\":");
     appendJsonString(out, s.generation_id);
+    out.bytes(",\"warmTarget\":");
+    out.appendI64(s.warm_target);
+    out.bytes(",\"warmMax\":");
+    out.appendI64(s.warm_max);
     out.u8Val('}');
 }
 

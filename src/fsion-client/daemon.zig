@@ -512,6 +512,10 @@ pub fn formatStatusLine(out: *Buf, s: protocol.StatusInfo) void {
         out.bytes(s.build_fingerprint);
         out.bytes(", pool=");
         out.appendI64(s.pool_size);
+        out.bytes(", warmTarget=");
+        out.appendI64(s.warm_target);
+        out.bytes(", warmMax=");
+        out.appendI64(s.warm_max);
         out.bytes(", idleTtl=");
         out.appendFloatCompact(s.idle_ttl_minutes);
         out.bytes("m, sessionTtl=");

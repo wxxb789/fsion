@@ -22,6 +22,7 @@ type Options =
       TrimIdleMinutes: float
       Oneshot: bool
       PoolSize: int
+      WarmPolicy: WarmPoolPolicy
       LogPath: string option
       Prelude: Prelude.Spec }
 type [<NoEquality; NoComparison>] private Hooks =
@@ -554,6 +555,7 @@ let run (options: Options) (startListener: unit -> IListener) (releaseOwnership:
             { EndpointName = options.Endpoint.Name
               GenerationId = generationId
               PoolSize = options.PoolSize
+              WarmPolicy = options.WarmPolicy
               SessionTtlMinutes = options.SessionTtlMinutes
               TrimIdleMinutes = options.TrimIdleMinutes
               Oneshot = options.Oneshot
@@ -666,7 +668,9 @@ let run (options: Options) (startListener: unit -> IListener) (releaseOwnership:
                   PoolSize = options.PoolSize
                   IdleTtlMinutes = options.IdleTtlMinutes
                   SessionTtlMinutes = options.SessionTtlMinutes
-                  GenerationId = generationId }
+                  GenerationId = generationId
+                  WarmTarget = session.WarmTarget
+                  WarmMax = session.WarmMax }
           Metrics = fun () -> session.Metrics ()
           Retire = retire
           Respawn = respawn

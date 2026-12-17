@@ -182,6 +182,10 @@ type FsionContext(workingDirectory: string) =
         [ "FSION_PIPE", endpoint
           "FSIOND_PATH", fsiondBinary
           "FSION_PRELUDE", null
+          "FSION_WARM_DEPTH", null
+          "FSION_MAX_WARM_DEPTH", null
+          "FSION_WARM_DECAY_MS", null
+          "FSION_POOL_SIZE", null
           "FSION_CONFIG_DIR", Path.Combine(workingDirectory, ".fsion-config")
           "FSION_CACHE_DIR", Path.Combine(workingDirectory, ".fsion-cache") ]
 

@@ -30,6 +30,10 @@ let private processGone (pid: int) (timeoutMs: int) =
 let private waitFor (message: string) (condition: unit -> bool) =
     Assert.True(SpinWait.SpinUntil(Func<bool>(condition), TimeSpan.FromSeconds 30.0), message)
 
+let private workingSetBytes (pid: int) =
+    use proc = Process.GetProcessById pid
+    proc.WorkingSet64
+
 [<Collection("Serial")>]
 type HardeningTests(output: ITestOutputHelper) =
     [<Fact>]
@@ -319,14 +323,31 @@ printfn "CHILD_EXIT=%%d|ERR=%%s" p.ExitCode (stderr.Trim())
         Assert.True(conserveMemory >= 1 && conserveMemory <= 9, $"expected ConserveMemory in 1..9, got {conserveMemory}")
 
         if OperatingSystem.IsWindows() then
-            withContext "idle-trim" (fun context _ ->
-                let env = [ TrimIdleEnvironmentVariable, "0.02" ]
-                let prime = context.Run([ "--pool-size"; "1"; "-e"; "let a = Array.zeroCreate<byte> (8 * 1024 * 1024)\nprintfn \"%d\" a.Length" ], timeoutMs = 120000, extraEnv = env)
+            withContext "idle-trim" (fun context directory ->
+                let log = Path.Combine(directory, "daemon.log")
+                let env = [ TrimIdleEnvironmentVariable, "0.05"; "FSIOND_LOG", log ]
+                let started = context.Run([ "--pool-size"; "0"; "daemon"; "start" ], timeoutMs = 60000, extraEnv = env)
+                Assert.True(started.ExitCode = 0, started.Stderr)
+                let pid = context.DaemonPid(extraEnv = env).Value
+                let trimCount () =
+                    try
+                        if File.Exists log then
+                            File.ReadAllText(log).Split([| "trimmed idle working set" |], StringSplitOptions.None).Length - 1
+                        else
+                            0
+                    with _ ->
+                        0
+                let trimsBefore = trimCount ()
+                let prime = context.Run([ "-e"; "let a = Array.zeroCreate<byte> (8 * 1024 * 1024)\nprintfn \"%d\" a.Length" ], timeoutMs = 120000, extraEnv = env)
                 Assert.True(prime.ExitCode = 0, prime.Stderr)
-                let pid = context.DaemonPid().Value
-                let beforeWs = Process.GetProcessById(pid).WorkingSet64
-                Thread.Sleep 2500
-                let afterWs = Process.GetProcessById(pid).WorkingSet64
+                let beforeWs = workingSetBytes pid
+                let deadline = DateTime.UtcNow.AddSeconds 30.0
+                let mutable trimmed = false
+                while not trimmed && DateTime.UtcNow < deadline do
+                    trimmed <- trimCount () > trimsBefore
+                    if not trimmed then Thread.Sleep 50
+                Assert.True(trimmed, "fsiond did not log an idle working set trim within 30 s")
+                let afterWs = workingSetBytes pid
                 output.WriteLine($"Windows idle trim WorkingSet64: before={beforeWs / 1024L / 1024L} MB -> after={afterWs / 1024L / 1024L} MB")
                 Assert.True(afterWs < beforeWs, $"expected WorkingSet64 to shrink after idle trim: before={beforeWs}, after={afterWs}")
 

@@ -36,7 +36,7 @@ but does not install Quint, Node or the JVM.
 | Timeout | `t0` | shared `remainingGateMs`: hook-wait timeout vs queued timeout, only while the gate blocks |
 | Nested call | `t2`, with or without timeout | fast-rejected before claiming when no timeout and a conflicting epoch is active; with `--timeout` it queues and can time out |
 | File prelude | one | cold-claim and replenisher entry paths, exclusive against runs |
-| Pool | target `2`, up to three slots | claims are coupled to turn statuses, `Publishing` handoff, claim-protected two-slot trim, tag supersession |
+| Pool | adaptive target `1..2`, up to three slots | claims are coupled to turn statuses, `Publishing` handoff, claim-miss target bump, warmup raise, idle-decay trim, claim-protected two-slot trim, tag supersession |
 
 Cancellation (disconnect), timeout and `AbortWedged` are adversarial transitions, not clocks: a
 waiter may be canceled or timed out at any point and an admitted run may always exit. No liveness
@@ -50,7 +50,7 @@ claim beyond TLC's finite state space is made.
 | read/write token | `GlobalHooks.tryEnterHookIsolation` / `hookIsolationGate` (`ReaderWriterLockSlim`) |
 | `activeRuns`, `filePrelude`, `queue` | `ProcessStateGate.activeRuns`, `activeFilePreludes`, `waiters` |
 | `RELEASE_*` statuses | the in-between state after `ProcessStateGate.Exit` and before `exitHookIsolation` |
-| `creationGate`, `publishing`, `replenisher`, `claimers`, `warm`, `sessionsCreated`, `slots`, `claimedSlotPresent`, `poolTag` | `SessionPool.creationGate`, `slot.Publishing`, replenisher claimer, `slot.Claimers`, `slot.Warm`, created sessions, `pools` list trimming, claim pinning, `Prelude.Tag` |
+| `creationGate`, `publishing`, `replenisher`, `claimers`, `warm`, `warmTarget`, `sessionsCreated`, `slots`, `claimedSlotPresent`, `poolTag` | `SessionPool.creationGate`, `slot.Publishing`, replenisher claimer, `slot.Claimers`, `slot.Warm`, `warmTarget`, created sessions, `pools` list trimming, claim pinning, `Prelude.Tag` |
 | `budget` | the shared `remainingGateMs` budget across the hook wait and `ProcessStateGate.Enter` |
 | `namedGate`, `namedSaved`, `attached` | `NamedSessionEntry.Gate`, `entry.SavedHandlers`, `GlobalHooks.add` during the admitted turn |
 | `ensureState`, `demandedTag` | `EnsureWarm` / `waitForWarm` supersession |
@@ -72,6 +72,8 @@ claim beyond TLC's finite state space is made.
 - `poolAccounting`, `claimAccounting` — a claim is exactly a stateless turn's claim, a retained
   named-session claim or the replenisher; `Publishing` hands its created session to the pool
   without losing it, and `sessionsCreated >= warm + claimers` bounds the pool accounting.
+- `adaptiveBounds` — `warmTarget` stays within `MIN_WARM .. MAX_WARM` and `warm <= warmTarget`
+  across claim-miss bumps, `EnsureWarm` target raises, and idle-decay trimming.
 - `retentionProtectsClaimers` — a claimed slot is never trimmed: `evict` requires `claimers == 0`
   and the desired slot stays pinned (`claimedSlotPresent`) while claims exist.
 - `ensureTagSound` — a completed `EnsureWarm` observed the demanded tag (tag changes reset it).
@@ -101,6 +103,8 @@ also a non-vacuity witness:
 | `toctou-balance` | `DONE_INVALID_CWD` with `activeRuns == 0` |
 | `retention` | `slots == 3 && claimers > 0` (a claim blocks the two-slot trim) |
 | `ensure-warm` | `ensureState == 2 && warm == 2` (`EnsureWarm` completed) |
+| `adaptive-bump` | `warmTarget == 2 && ensureState == 0` (a pool miss raised the target) |
+| `adaptive-decay` | `ensureState == 2 && warmTarget == 1 && warm <= 1` (idle decay trimmed capacity) |
 
 ## Mutation witnesses
 
@@ -119,6 +123,8 @@ mutation passes):
 | `retention` | a pool with claimants may be trimmed | `retentionProtectsClaimers` |
 | `stale-wakeup` | a canceled waiter stays queued | `queueAccounting` |
 | `toctou-claim` | a failed cwd change still claims a run | `epochAccounting` |
+| `adaptive-bound` | a pool-miss bump raises `warmTarget` by 2 | `adaptiveBounds` |
+| `decay-trim` | idle decay drops the target without trimming warm sessions | `adaptiveBounds` |
 
 ## Endpoint finite configuration
 

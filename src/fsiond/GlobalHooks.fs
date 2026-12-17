@@ -9,31 +9,60 @@ open System.Threading.Tasks
 
 // Process-wide delegate hooks that user code can subscribe to and that a shared reactor must
 // clean up by ownership (declaring/target assembly), never by timestamp deltas across concurrent turns.
+[<Literal>]
+let HookSlotCount = 13
+
+let private emptyHandlers: Delegate[] = [||]
+
+let private slotBits: uint16[] =
+    Array.init HookSlotCount (fun slot -> uint16 (1u <<< slot))
+
 [<NoComparison; NoEquality>]
-type HookSnapshot = { Entries: (string * Delegate[])[] }
+type HookSnapshot private (slots: Delegate[][], active: uint16) =
+    member _.Slots = slots
+    member _.Active = active
+
+    static member Create(slots: Delegate[][]) : HookSnapshot =
+        let mutable active = 0us
+
+        for slot in 0 .. HookSlotCount - 1 do
+            let handlers = slots.[slot]
+
+            if isNull handlers then
+                slots.[slot] <- emptyHandlers
+            elif handlers.Length > 0 then
+                active <- active ||| slotBits.[slot]
+
+        HookSnapshot(slots, active)
 
 [<NoComparison; NoEquality>]
 type SessionHandlers = { Hooks: HookSnapshot }
 
-let emptySnapshot: HookSnapshot = { Entries = [||] }
+let private registryGate = obj ()
+
+let private createEmptySlots () =
+    Array.init HookSlotCount (fun _ -> emptyHandlers)
+
+let private makeSnapshot (slots: Delegate[][]) : HookSnapshot =
+    HookSnapshot.Create slots
+
+let emptySnapshot: HookSnapshot = makeSnapshot (createEmptySlots())
 
 let emptySessionHandlers: SessionHandlers = { Hooks = emptySnapshot }
 
-let private registryGate = obj ()
-
 let private invocationList (handler: Delegate) =
-    if isNull handler then [||] else handler.GetInvocationList()
+    handler.GetInvocationList()
 
 let private readField (field: FieldInfo) (target: obj) : Delegate[] =
     if isNull field then
-        [||]
+        emptyHandlers
     else
         try
             match field.GetValue target with
             | :? Delegate as chain -> invocationList chain
-            | _ -> [||]
+            | _ -> emptyHandlers
         with _ ->
-            [||]
+            emptyHandlers
 
 let private writeField (field: FieldInfo) (target: obj) (handlers: Delegate[]) =
     if not (isNull field) then
@@ -91,11 +120,101 @@ let private resolvingUnmanagedDllEvent = instanceEvent typeof<AssemblyLoadContex
 let private unloadingEvent = instanceEvent typeof<AssemblyLoadContext> "Unloading"
 
 [<NoComparison; NoEquality>]
-type private HookSite =
+type private HookSlot =
     { Name: string
-      Read: unit -> Delegate[]
-      Add: Delegate -> unit
-      Remove: Delegate -> unit }
+      Field: FieldInfo
+      FieldTarget: obj
+      Event: EventInfo
+      EventTarget: obj }
+
+let private slots =
+    [| { Name = "ProcessExit"
+         Field = processExitField
+         FieldTarget = box appDomain
+         Event = processExitEvent
+         EventTarget = box appDomain }
+       { Name = "DomainUnload"
+         Field = domainUnloadField
+         FieldTarget = box appDomain
+         Event = domainUnloadEvent
+         EventTarget = box appDomain }
+       { Name = "UnhandledException"
+         Field = unhandledExceptionField
+         FieldTarget = null
+         Event = appDomainUnhandledEvent
+         EventTarget = box appDomain }
+       { Name = "FirstChanceException"
+         Field = firstChanceField
+         FieldTarget = null
+         Event = appDomainFirstChanceEvent
+         EventTarget = box appDomain }
+       { Name = "UnobservedTaskException"
+         Field = unobservedTaskField
+         FieldTarget = null
+         Event = unobservedTaskEvent
+         EventTarget = null }
+       { Name = "CancelKeyPress"
+         Field = cancelCallbacksField
+         FieldTarget = null
+         Event = cancelKeyPressEvent
+         EventTarget = null }
+       { Name = "AssemblyLoad"
+         Field = assemblyLoadField
+         FieldTarget = null
+         Event = appDomainAssemblyLoadEvent
+         EventTarget = box appDomain }
+       { Name = "TypeResolve"
+         Field = typeResolveField
+         FieldTarget = null
+         Event = appDomainTypeResolveEvent
+         EventTarget = box appDomain }
+       { Name = "ResourceResolve"
+         Field = resourceResolveField
+         FieldTarget = null
+         Event = appDomainResourceResolveEvent
+         EventTarget = box appDomain }
+       { Name = "AssemblyResolve"
+         Field = assemblyResolveField
+         FieldTarget = null
+         Event = appDomainAssemblyResolveEvent
+         EventTarget = box appDomain }
+       { Name = "Resolving"
+         Field = resolvingField
+         FieldTarget = box defaultContext
+         Event = resolvingEvent
+         EventTarget = box defaultContext }
+       { Name = "ResolvingUnmanagedDll"
+         Field = resolvingUnmanagedDllField
+         FieldTarget = box defaultContext
+         Event = resolvingUnmanagedDllEvent
+         EventTarget = box defaultContext }
+       { Name = "Unloading"
+         Field = unloadingField
+         FieldTarget = box defaultContext
+         Event = unloadingEvent
+         EventTarget = box defaultContext } |]
+
+let private slotOfName (name: string) =
+    let mutable found = -1
+    let mutable slot = 0
+
+    while found < 0 && slot < HookSlotCount do
+        if String.Equals(slots.[slot].Name, name, StringComparison.Ordinal) then
+            found <- slot
+
+        slot <- slot + 1
+
+    found
+
+let private handlersAt (slot: int) (hooks: HookSnapshot) : Delegate[] =
+    if (hooks.Active &&& slotBits.[slot]) = 0us then
+        emptyHandlers
+    else
+        hooks.Slots.[slot]
+
+let private readSlot (slot: int) =
+    let spec = slots.[slot]
+    if isNull spec.Field then emptyHandlers else readField spec.Field spec.FieldTarget
 
 let private fieldAdd (field: FieldInfo) (target: obj) (handler: Delegate) =
     try
@@ -114,60 +233,75 @@ let private fieldRemove (field: FieldInfo) (target: obj) (handler: Delegate) =
                 chain <- Delegate.Combine(chain, existing)
 
             chain <- Delegate.Remove(chain, handler)
-            writeField field target (if isNull chain then [||] else chain.GetInvocationList())
+            writeField field target (if isNull chain then emptyHandlers else chain.GetInvocationList())
     with _ ->
         ()
 
-let private hookSite (name: string) (field: FieldInfo) (fieldTarget: obj) (eventInfo: EventInfo) (eventTarget: obj) =
-    let viaEvent (action: EventInfo -> unit) =
-        if isNull eventInfo then
+let private addSlot (slot: int) (handler: Delegate) =
+    let spec = slots.[slot]
+    let event = spec.Event
+
+    let added =
+        if isNull event then
             false
         else
             try
-                action eventInfo
+                event.AddEventHandler(spec.EventTarget, handler)
                 true
             with _ ->
                 false
 
-    { Name = name
-      Read = (fun () -> readField field fieldTarget)
-      Add =
-        (fun handler ->
-            if not (viaEvent (fun event -> event.AddEventHandler(eventTarget, handler))) then
-                fieldAdd field fieldTarget handler)
-      Remove =
-        (fun handler ->
-            if not (viaEvent (fun event -> event.RemoveEventHandler(eventTarget, handler))) then
-                fieldRemove field fieldTarget handler) }
+    if not added then
+        fieldAdd spec.Field spec.FieldTarget handler
 
-let private sites: HookSite[] =
-    [| hookSite "ProcessExit" processExitField (box appDomain) processExitEvent (box appDomain)
-       hookSite "DomainUnload" domainUnloadField (box appDomain) domainUnloadEvent (box appDomain)
-       hookSite "UnhandledException" unhandledExceptionField null appDomainUnhandledEvent (box appDomain)
-       hookSite "FirstChanceException" firstChanceField null appDomainFirstChanceEvent (box appDomain)
-       hookSite "UnobservedTaskException" unobservedTaskField null unobservedTaskEvent null
-       hookSite "CancelKeyPress" cancelCallbacksField null cancelKeyPressEvent null
-       hookSite "AssemblyLoad" assemblyLoadField null appDomainAssemblyLoadEvent (box appDomain)
-       hookSite "TypeResolve" typeResolveField null appDomainTypeResolveEvent (box appDomain)
-       hookSite "ResourceResolve" resourceResolveField null appDomainResourceResolveEvent (box appDomain)
-       hookSite "AssemblyResolve" assemblyResolveField null appDomainAssemblyResolveEvent (box appDomain)
-       hookSite "Resolving" resolvingField (box defaultContext) resolvingEvent (box defaultContext)
-       hookSite "ResolvingUnmanagedDll" resolvingUnmanagedDllField (box defaultContext) resolvingUnmanagedDllEvent (box defaultContext)
-       hookSite "Unloading" unloadingField (box defaultContext) unloadingEvent (box defaultContext) |]
+let private removeSlot (slot: int) (handler: Delegate) =
+    let spec = slots.[slot]
+    let event = spec.Event
+
+    let removed =
+        if isNull event then
+            false
+        else
+            try
+                event.RemoveEventHandler(spec.EventTarget, handler)
+                true
+            with _ ->
+                false
+
+    if not removed then
+        fieldRemove spec.Field spec.FieldTarget handler
 
 let snapshot () : HookSnapshot =
-    { Entries = sites |> Array.map (fun hookSite -> hookSite.Name, hookSite.Read ()) }
+    makeSnapshot (Array.init HookSlotCount readSlot)
 
 let handlersOf (name: string) (hooks: HookSnapshot) : Delegate[] =
-    match hooks.Entries |> Array.tryFind (fun (candidate, _) -> String.Equals(candidate, name, StringComparison.Ordinal)) with
-    | Some (_, handlers) -> handlers
-    | None -> [||]
+    let slot = slotOfName name
+    if slot < 0 then emptyHandlers else handlersAt slot hooks
+
+let ofEntries (entries: (string * Delegate[]) seq) : HookSnapshot =
+    let slotArrays = createEmptySlots ()
+
+    for name, handlers in entries do
+        let slot = slotOfName name
+        if slot >= 0 then
+            slotArrays.[slot] <- handlers
+
+    makeSnapshot slotArrays
 
 let combine (first: HookSnapshot) (second: HookSnapshot) : HookSnapshot =
-    { Entries =
-        sites
-        |> Array.map (fun hookSite ->
-            hookSite.Name, Array.append (handlersOf hookSite.Name first) (handlersOf hookSite.Name second)) }
+    let slots = createEmptySlots ()
+
+    for slot in 0 .. HookSlotCount - 1 do
+        let hasFirst = (first.Active &&& slotBits.[slot]) <> 0us
+        let hasSecond = (second.Active &&& slotBits.[slot]) <> 0us
+
+        match hasFirst, hasSecond with
+        | true, true -> slots.[slot] <- Array.append first.Slots.[slot] second.Slots.[slot]
+        | true, false -> slots.[slot] <- first.Slots.[slot]
+        | false, true -> slots.[slot] <- second.Slots.[slot]
+        | false, false -> ()
+
+    makeSnapshot slots
 
 let private contains (haystack: Delegate[]) (candidate: Delegate) =
     haystack |> Array.exists (fun existing -> Object.ReferenceEquals(existing, candidate))
@@ -193,28 +327,52 @@ let private subtract (source: Delegate[]) (candidates: Delegate[]) : Delegate[] 
             true)
 
 let diff (before: HookSnapshot) (after: HookSnapshot) : HookSnapshot =
-    { Entries =
-        sites
-        |> Array.map (fun hookSite ->
-            hookSite.Name, subtract (handlersOf hookSite.Name before) (handlersOf hookSite.Name after)) }
+    let slots = createEmptySlots ()
+    let mask = before.Active ||| after.Active
+
+    for slot in 0 .. HookSlotCount - 1 do
+        if (mask &&& slotBits.[slot]) <> 0us then
+            let remaining = subtract (handlersAt slot before) (handlersAt slot after)
+            if remaining.Length > 0 then slots.[slot] <- remaining
+
+    makeSnapshot slots
 
 let flatten (hooks: HookSnapshot) : Delegate[] =
-    hooks.Entries |> Array.collect snd
+    if hooks.Active = 0us then
+        emptyHandlers
+    else
+        let mutable count = 0
 
-let isEmpty (hooks: HookSnapshot) =
-    hooks.Entries |> Array.forall (fun (_, handlers) -> handlers.Length = 0)
+        for slot in 0 .. HookSlotCount - 1 do
+            if (hooks.Active &&& slotBits.[slot]) <> 0us then
+                count <- count + hooks.Slots.[slot].Length
+
+        let result = Array.zeroCreate<Delegate> count
+        let mutable offset = 0
+
+        for slot in 0 .. HookSlotCount - 1 do
+            if (hooks.Active &&& slotBits.[slot]) <> 0us then
+                let handlers = hooks.Slots.[slot]
+                Array.blit handlers 0 result offset handlers.Length
+                offset <- offset + handlers.Length
+
+        result
+
+let isEmpty (hooks: HookSnapshot) = hooks.Active = 0us
 
 let remove (hooks: HookSnapshot) =
     lock registryGate (fun () ->
-        for hookSite in sites do
-            for handler in handlersOf hookSite.Name hooks do
-                hookSite.Remove handler)
+        for slot in 0 .. HookSlotCount - 1 do
+            if (hooks.Active &&& slotBits.[slot]) <> 0us then
+                for handler in handlersAt slot hooks do
+                    removeSlot slot handler)
 
 let add (hooks: HookSnapshot) =
     lock registryGate (fun () ->
-        for hookSite in sites do
-            for handler in handlersOf hookSite.Name hooks do
-                hookSite.Add handler)
+        for slot in 0 .. HookSlotCount - 1 do
+            if (hooks.Active &&& slotBits.[slot]) <> 0us then
+                for handler in handlersAt slot hooks do
+                    addSlot slot handler)
 
 let private assemblyKey (assembly: Assembly) =
     try
@@ -286,9 +444,14 @@ let ownedSubset (assemblies: Assembly[]) (exempt: Delegate[]) (hooks: HookSnapsh
                     | None -> false)))
         && not (contains exempt handler)
 
-    { Entries =
-        sites
-        |> Array.map (fun hookSite -> hookSite.Name, handlersOf hookSite.Name hooks |> Array.filter isOwned) }
+    let slots = createEmptySlots ()
+
+    for slot in 0 .. HookSlotCount - 1 do
+        if (hooks.Active &&& slotBits.[slot]) <> 0us then
+            let filtered = handlersAt slot hooks |> Array.filter isOwned
+            if filtered.Length > 0 then slots.[slot] <- filtered
+
+    makeSnapshot slots
 
 [<NoComparison; NoEquality>]
 type private SessionOwnership =
@@ -360,13 +523,14 @@ let private ownedByRegisteredSession (keys: ResizeArray<string * Guid>) (handler
 let filterOtherSessionHandlers (registration: int) (hooks: HookSnapshot) : HookSnapshot =
     lock registryGate (fun () ->
         let otherKeys = registeredAssemblyKeysExcept registration
+        let slots = createEmptySlots ()
 
-        { Entries =
-            sites
-            |> Array.map (fun hookSite ->
-                hookSite.Name,
-                handlersOf hookSite.Name hooks
-                |> Array.filter (ownedByRegisteredSession otherKeys >> not)) })
+        for slot in 0 .. HookSlotCount - 1 do
+            if (hooks.Active &&& slotBits.[slot]) <> 0us then
+                let filtered = handlersAt slot hooks |> Array.filter (ownedByRegisteredSession otherKeys >> not)
+                if filtered.Length > 0 then slots.[slot] <- filtered
+
+        makeSnapshot slots)
 
 let private isHostOwned (handler: Delegate) =
     let owners, truncated = ownerAnalysis handler
@@ -405,19 +569,27 @@ let unexpectedHandlers (baseline: HookSnapshot) : (string * Delegate)[] =
 
         let current = snapshot ()
         let ownedKeys = registeredAssemblyKeys ()
+        let results = ResizeArray<string * Delegate>()
+        let mask = expected.Active ||| current.Active
 
-        sites
-        |> Array.collect (fun hookSite ->
-            let expectedHandlers = handlersOf hookSite.Name expected
-            let currentHandlers = handlersOf hookSite.Name current
+        for slot in 0 .. HookSlotCount - 1 do
+            if (mask &&& slotBits.[slot]) <> 0us then
+                let name = slots.[slot].Name
+                let expectedHandlers = handlersAt slot expected
+                let currentHandlers = handlersAt slot current
 
-            Array.append
-                (subtract expectedHandlers currentHandlers
-                 |> Array.filter (isHostOwned >> not)
-                 |> Array.filter (ownedByRegisteredSession ownedKeys >> not)
-                 |> Array.map (fun handler -> "added:" + hookSite.Name, handler))
-                (subtract currentHandlers expectedHandlers
-                 |> Array.map (fun handler -> "missing:" + hookSite.Name, handler))))
+                let added =
+                    subtract expectedHandlers currentHandlers
+                    |> Array.filter (isHostOwned >> not)
+                    |> Array.filter (ownedByRegisteredSession ownedKeys >> not)
+
+                for handler in added do
+                    results.Add("added:" + name, handler)
+
+                for handler in subtract currentHandlers expectedHandlers do
+                    results.Add("missing:" + name, handler)
+
+        results.ToArray())
 
 let snapshotSessionHandlers () : SessionHandlers =
     { Hooks = snapshot () }

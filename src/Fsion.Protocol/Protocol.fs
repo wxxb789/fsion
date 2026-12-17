@@ -17,6 +17,16 @@ let [<Literal>] PoolSizeEnvironmentVariable = "FSION_POOL_SIZE"
 
 let [<Literal>] DefaultPoolSize = 4
 
+let [<Literal>] WarmDepthEnvironmentVariable = "FSION_WARM_DEPTH"
+
+let [<Literal>] MaxWarmDepthEnvironmentVariable = "FSION_MAX_WARM_DEPTH"
+
+let [<Literal>] WarmDecayMillisecondsEnvironmentVariable = "FSION_WARM_DECAY_MS"
+
+let [<Literal>] DefaultMinWarmDepth = 1
+
+let [<Literal>] DefaultWarmDecayMs = 30000L
+
 let [<Literal>] SessionTtlEnvironmentVariable = "FSION_SESSION_TTL_MINUTES"
 
 let [<Literal>] TrimIdleEnvironmentVariable = "FSION_TRIM_IDLE_MINUTES"
@@ -44,6 +54,51 @@ let [<Literal>] MaxCollectionCount = 1000000
 let [<Literal>] MaxDiagnosticCount = 100000
 
 let [<Literal>] TimeoutExitCode = 124
+
+type WarmPoolPolicy =
+    { MinDepth: int
+      MaxDepth: int
+      IdleDecayMs: int64 }
+
+    member this.Adaptive = this.MaxDepth > this.MinDepth
+
+module WarmPoolPolicy =
+    let fixedDepth (depth: int) =
+        let clamped = max 0 depth
+
+        { MinDepth = clamped
+          MaxDepth = clamped
+          IdleDecayMs = 0L }
+
+    let resolve
+        (configuredMax: int)
+        (pinnedDepth: int option)
+        (maxWarmDepth: int option)
+        (idleDecayMs: int64 option)
+        =
+        let configuredMax = max 0 configuredMax
+
+        if configuredMax = 0 then
+            fixedDepth 0
+        else
+            match pinnedDepth with
+            | Some pinned -> fixedDepth (min (max 0 pinned) configuredMax)
+            | None ->
+                let maxDepth =
+                    match maxWarmDepth with
+                    | Some value -> min (max 0 value) configuredMax
+                    | None -> configuredMax
+
+                let minDepth = if maxDepth > 0 then min DefaultMinWarmDepth maxDepth else 0
+
+                let decayMs =
+                    match idleDecayMs with
+                    | Some value -> max 0L value
+                    | None -> DefaultWarmDecayMs
+
+                { MinDepth = minDepth
+                  MaxDepth = maxDepth
+                  IdleDecayMs = decayMs }
 
 let targetFrameworkMoniker =
     #if NET11_0_OR_GREATER
@@ -140,7 +195,9 @@ type StatusInfo =
       PoolSize: int
       IdleTtlMinutes: float
       SessionTtlMinutes: float
-      GenerationId: string }
+      GenerationId: string
+      WarmTarget: int
+      WarmMax: int }
 type MetricsInfo =
     { PoolTarget: int
       PoolWarm: int
@@ -315,6 +372,9 @@ let private writeResponsePayloadWithVersion (version: int) (writer: BinaryWriter
         writer.Write status.IdleTtlMinutes
         writer.Write status.SessionTtlMinutes
         writer.Write status.GenerationId
+        if version >= 8 then
+            writer.Write status.WarmTarget
+            writer.Write status.WarmMax
     | Metrics metrics ->
         writer.Write 16uy
         writer.Write metrics.PoolTarget
@@ -549,6 +609,11 @@ let parseResponse (payload: byte[]) : Response =
                 pv, t, fp, ps, it, st, gid
             else
                 version, "", "", 0, 0.0, 0.0, ""
+        let warmTarget, warmMax =
+            if stream.Length - stream.Position >= 8L then
+                reader.ReadInt32(), reader.ReadInt32()
+            else
+                poolSize, poolSize
         Status
             { Pid = pid
               Endpoint = endpoint
@@ -562,7 +627,9 @@ let parseResponse (payload: byte[]) : Response =
               PoolSize = poolSize
               IdleTtlMinutes = idleTtl
               SessionTtlMinutes = sessionTtl
-              GenerationId = genId }
+              GenerationId = genId
+              WarmTarget = warmTarget
+              WarmMax = warmMax }
     | 13uy ->
         ensureConsumed stream
         ShuttingDown

@@ -185,7 +185,7 @@ is process isolation, not a security sandbox. CLI reference rows cover `--`, `--
 - `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"` and the
   `net11.0` leg pass; `git ls-files --eol` is `i/lf` for every tracked file; every hand-written
   touched file is `<= 1000` LOC; `git status` is clean of untracked junk. Evidence is recorded
-  in [0013-evidence.md](../evidence/0013-evidence.md), mapping each clause to its test and
+  in [0013-evidence.md](../../evidence/0013-evidence.md), mapping each clause to its test and
   command output, and the work lands as one reviewable commit/PR without touching Goals
   0014/0015 material or cutting a tag.
 

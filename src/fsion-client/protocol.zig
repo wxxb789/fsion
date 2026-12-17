@@ -36,6 +36,8 @@ pub const StatusInfo = struct {
     idle_ttl_minutes: f64,
     session_ttl_minutes: f64,
     generation_id: []const u8,
+    warm_target: i32,
+    warm_max: i32,
 };
 
 pub const Response = union(enum) {
@@ -119,7 +121,12 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
                 gen_id = utf8Field(body, &off) orelse return .invalid;
             }
         }
-        if (off != body.len) return .invalid;
+        var warm_target: i32 = pool_size;
+        var warm_max: i32 = pool_size;
+        if (off + 8 <= body.len) {
+            warm_target = common.rdI32(body, &off) orelse return .invalid;
+            warm_max = common.rdI32(body, &off) orelse return .invalid;
+        }
         return .{ .status = .{
             .pid = pid,
             .endpoint = endpoint,
@@ -134,6 +141,8 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
             .idle_ttl_minutes = idle_ttl,
             .session_ttl_minutes = session_ttl,
             .generation_id = gen_id,
+            .warm_target = warm_target,
+            .warm_max = warm_max,
         } };
     }
     if (kind == 13) {
@@ -250,4 +259,86 @@ pub fn freeDiagnostics(diags: []Diagnostic) void {
     if (diags.len == 0) return;
     const byte_ptr: [*]u8 = @ptrCast(diags.ptr);
     common.osFree(byte_ptr[0 .. diags.len * @sizeOf(Diagnostic)]);
+}
+
+fn appendI64(b: *Buf, value: i64) void {
+    var tmp: [8]u8 = undefined;
+    std.mem.writeInt(i64, &tmp, value, .little);
+    b.bytes(&tmp);
+}
+
+fn appendF64(b: *Buf, value: f64) void {
+    var tmp: [8]u8 = undefined;
+    std.mem.writeInt(u64, &tmp, @bitCast(value), .little);
+    b.bytes(&tmp);
+}
+
+fn buildStatusBody(version: i32, pool_size: i32, warm_target: ?i32, warm_max: ?i32, trailing: []const u8) Buf {
+    var b = Buf{};
+    b.i32Le(version);
+    b.u8Val(12);
+    b.i32Le(42);
+    b.str("endpoint");
+    appendI64(&b, 1000);
+    appendI64(&b, 2000);
+    b.i32Le(3);
+    b.u8Val(1);
+    b.i32Le(version);
+    b.str("net10.0");
+    b.str("p8-test");
+    b.i32Le(pool_size);
+    appendF64(&b, 30.0);
+    appendF64(&b, 15.0);
+    b.str("generation");
+    if (warm_target) |target| {
+        b.i32Le(target);
+    }
+    if (warm_max) |max| {
+        b.i32Le(max);
+    }
+    b.bytes(trailing);
+    return b;
+}
+
+test "legacy status without warm fields falls back to pool size" {
+    var body = buildStatusBody(7, 4, null, null, &.{});
+    defer body.deinit();
+    var diags: []Diagnostic = &.{};
+    const response = parseResponse(body.slice(), &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+    switch (response) {
+        .status => |status| {
+            try std.testing.expectEqual(@as(i32, 7), status.protocol_version);
+            try std.testing.expectEqual(@as(i32, 4), status.pool_size);
+            try std.testing.expectEqual(@as(i32, 4), status.warm_target);
+            try std.testing.expectEqual(@as(i32, 4), status.warm_max);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "status reads warm pair together and ignores trailing extension bytes" {
+    var extended = buildStatusBody(8, 4, 2, 3, &.{ 0xAA, 0xBB });
+    defer extended.deinit();
+    var diags: []Diagnostic = &.{};
+    switch (parseResponse(extended.slice(), &diags)) {
+        .status => |status| {
+            try std.testing.expectEqual(@as(i32, 2), status.warm_target);
+            try std.testing.expectEqual(@as(i32, 3), status.warm_max);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+
+    var half = buildStatusBody(8, 4, 2, null, &.{});
+    defer half.deinit();
+    switch (parseResponse(half.slice(), &diags)) {
+        .status => |status| {
+            try std.testing.expectEqual(@as(i32, 4), status.pool_size);
+            try std.testing.expectEqual(@as(i32, 4), status.warm_target);
+            try std.testing.expectEqual(@as(i32, 4), status.warm_max);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
 }

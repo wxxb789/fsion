@@ -165,7 +165,7 @@ moves `0013` to the archive index and lists `0014` as the active goal.
   leg pass; `dotnet fsi build.fsx -- formal` passes if Quint/Node/JDK 25 is available on the host
   (reported honestly either way); `dotnet fsi build.fsx -- package --framework net10.0` passes;
   `git ls-files --eol` is `i/lf`; every hand-written touched file is `<= 1000` LOC; evidence is
-  recorded in [0014-evidence.md](../evidence/0014-evidence.md) mapping each clause to its test and
+  recorded in [0014-evidence.md](../../evidence/0014-evidence.md) mapping each clause to its test and
   command output; and the work lands as two commits on the feature branch without a tag or push.
 
 ## Evidence plan

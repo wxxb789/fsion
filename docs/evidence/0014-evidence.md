@@ -233,12 +233,14 @@ recorded pass.
 ## 7. Gate, package and hygiene commands
 
 - `dotnet fsi build.fsx -- gate --framework net11.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 31.46 s; Zig client 4.74 s; product tests **242 passed / 0 failed**
-  (23 m 12 s); harness tests **162 passed / 0 failed** (104 s); LF `209 tracked and 209
+  (8/8 checks): build 33.37 s; Zig client 4.92 s; product tests **244 passed / 0 failed**
+  (25 m 21 s); harness tests **162 passed / 0 failed** (72 s); LF `209 tracked and 209
   non-ignored files clean`; lockfile-hygiene clean; `92 source file(s) <= 1000 LOC`; secrets clean.
-- `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 21.66 s; Zig client 8.77 s; product tests **242 passed / 0 failed**
-  (20 m 14 s); harness tests **162 passed / 0 failed** (85 s); the same LF and LOC checks passed.
+- `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`: **GATE FAIL**
+  (7/8 checks): build 23.86 s; Zig client 3.63 s; product tests **243 passed / 1 failed**
+  (18 m 4 s); harness tests **162 passed / 0 failed** (45 s); LF and LOC checks passed. The
+  failure is the pre-existing `IsolationTests` numeric-handle-reuse assertion (`false:77`); the
+  same test passes focused, as do the other flaky tests from earlier attempts.
 - `dotnet fsi build.fsx -- package --framework net10.0`: **PACKAGE OK** (`win-x64`, net10.0;
   ReadyToRun publish, zero-CRT client, archive extract smoke from an unrelated `cwd` with
   `FSIOND_PATH` unset). Warmup, script file/helpers/`__SOURCE_DIRECTORY__`, exit 7 passthrough,
@@ -337,10 +339,10 @@ recorded pass.
   writer gate, marks the rest of that line for passthrough, then invokes the sink flush outside the
   gate. A streaming test reads `ERR-PROMPT:` before releasing the script from its wait.
 - **Large stream hardening**: queue insertion now waits up to 5 s for capacity instead of failing
-  immediately, the queue holds 65,536 chunks, and completion allows 10 s without byte progress
-  (60 s total) before aborting. `ParityTests` reports the actual fsion stderr and stdout preview on
-  an exit-code mismatch. The Windows CI `large output passes through unchanged` failure was not
-  reproducible in 8 focused net11.0 runs or either full local gate; the previous abort path was the
+  immediately, the queue holds 65,536 chunks, and completion waits while queued bytes drain,
+  aborting after 10 s without byte progress. `ParityTests` reports the actual fsion stderr and
+  stdout preview on an exit-code mismatch. The Windows CI `large output passes through unchanged`
+  failure was not reproducible in 8 focused net11.0 runs or either full local gate; the previous abort path was the
   queue-full immediate failure / 2 s no-progress cutoff, so those bounds and diagnostics are now
   hardened.
 - **Verification**: net10.0 and net11.0 each passed 236 product and 162 harness tests; the scoped
@@ -395,7 +397,22 @@ recorded pass.
   waits on a pre-existing replenishment scheduling race, and the changed prelude hashing adds only
   a parse of the prelude graph.
 
-## 15. Caveats
+## 15. PR #46 review fixes (R9)
+
+- **Progress-based completion drain**: `StreamSender.Complete` no longer enforces a fixed 60 s
+  wall-clock cap. It polls the sender in short slices and resets `lastProgress` whenever
+  `queuedBytes` changes; completion aborts only after `noProgressTimeoutMs` without progress
+  (default 10 s), or when the sender faults/exits, and still runs the terminal callback after the
+  queue drains. `noProgressTimeoutMs` is injectable for focused tests.
+- **Regression coverage**: `StreamingTests` adds a 300,000-byte slow-consumer case (50 ms per
+  chunk, 150 ms no-progress window, >400 ms total drain) that receives every byte and the terminal
+  callback, and a stalled-consumer case that aborts in 211 ms with no terminal callback.
+- **Verification**: net11.0 gate passed 244 product and 162 harness tests. net10.0 product tests
+  passed 242/244, 243/244, and 243/244 across three attempts; failures were the unrelated
+  `IsolationTests` LOH handle-reuse and `SeamDTests` batch-log timing flakes (focused reruns
+  passed), while both new completion tests passed. No Goal 0014 code path is involved.
+
+## 16. Caveats
 
 - The black-box kill test intentionally terminates the test's own `fsiond` with
   `Process.GetCurrentProcess().Kill()` inside the script; it never kills processes by name.

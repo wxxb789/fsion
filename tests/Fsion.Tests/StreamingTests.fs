@@ -403,3 +403,82 @@ let ``byte budget backpressure aborts when the run is cancelled`` () =
     finally
         consumerGate.Set()
         sender.Abort()
+
+[<Fact>]
+let ``completion waits while a slow consumer keeps draining`` () =
+    use received = new MemoryStream()
+    let mutable terminalOffset = -1
+
+    let writeChunk (_: byte) (segment: ArraySegment<byte>) =
+        Thread.Sleep 50
+        lock received (fun () -> received.Write(segment.Array, segment.Offset, segment.Count))
+
+    let sender =
+        new StreamSender(
+            Stream.Null,
+            writeChunk,
+            1024,
+            32 * 1024 * 1024,
+            CancellationToken.None,
+            (fun _ -> ()),
+            noProgressTimeoutMs = 150
+        )
+
+    try
+        let expected = String('z', 300_000)
+        let stopwatch = Stopwatch.StartNew()
+        let submit = Task.Run(fun () -> sender.Submit(18uy, expected))
+        Assert.True(submit.Wait 10000, "Submit did not enqueue before completion")
+        Assert.True(submit.Result)
+
+        let completed =
+            sender.Complete(fun () ->
+                terminalOffset <- lock received (fun () -> int received.Length))
+
+        stopwatch.Stop()
+        Assert.True(completed, "completion aborted while the slow consumer was making progress")
+        Assert.True(stopwatch.ElapsedMilliseconds >= 400L, "the test consumer did not drain long enough")
+
+        let bytes = lock received (fun () -> received.ToArray())
+        Assert.Equal(expected.Length, bytes.Length)
+        Assert.Equal(expected, Encoding.UTF8.GetString bytes)
+        Assert.Equal(expected.Length, terminalOffset)
+    finally
+        sender.Abort()
+
+[<Fact>]
+let ``completion aborts when a consumer stalls past the no-progress window`` () =
+    use consumerGate = new ManualResetEventSlim(false)
+    let mutable terminalWritten = false
+
+    let writeChunk (_: byte) (_: ArraySegment<byte>) = consumerGate.Wait()
+
+    let sender =
+        new StreamSender(
+            Stream.Null,
+            writeChunk,
+            1024,
+            32 * 1024 * 1024,
+            CancellationToken.None,
+            (fun _ -> ()),
+            noProgressTimeoutMs = 150
+        )
+
+    try
+        let submit = Task.Run(fun () -> sender.Submit(18uy, "stalled\n"))
+        Assert.True(submit.Wait 5000, "Submit did not enqueue before completion")
+        Assert.True(submit.Result)
+
+        let stopwatch = Stopwatch.StartNew()
+
+        let completed =
+            sender.Complete(fun () ->
+                terminalWritten <- true)
+
+        stopwatch.Stop()
+        Assert.False(completed, "completion succeeded despite a stalled consumer")
+        Assert.False(terminalWritten, "the terminal callback ran after the completion aborted")
+        Assert.True(stopwatch.ElapsedMilliseconds < 3000L, "completion did not abort within the no-progress window")
+    finally
+        consumerGate.Set()
+        sender.Abort()

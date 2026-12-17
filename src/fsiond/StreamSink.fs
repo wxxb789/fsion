@@ -25,7 +25,9 @@ type StreamSender
      capacity: int,
      maxQueuedBytes: int,
      runToken: CancellationToken,
-     logFailure: string -> unit) =
+     logFailure: string -> unit,
+     ?noProgressTimeoutMs: int) =
+    let noProgressTimeoutMs = defaultArg noProgressTimeoutMs 10000
     let queue = new BlockingCollection<PendingChunk>(capacity)
     let utf8 = UTF8Encoding(false)
     let stdoutEncoder = utf8.GetEncoder()
@@ -345,7 +347,8 @@ type StreamSender
             with _ -> ()
 
     /// Flush the persistent encoders, drain queued chunks, then run the terminal
-    /// frame under the same bounded wait. A stalled client is disconnected.
+    /// frame. Draining aborts only after queued bytes stop changing for the
+    /// no-progress window; a stalled client is disconnected.
     member _.Complete(writeTerminal: unit -> unit) =
         if Interlocked.Exchange(&completed.contents, 1) <> 0 then
             false
@@ -359,15 +362,15 @@ type StreamSender
             signalBudgetWaiters ()
             queue.CompleteAdding()
 
-            let deadline = Environment.TickCount64 + 60000L
+            let pollMs = max 1 (min 100 noProgressTimeoutMs)
             let mutable lastBytes = Volatile.Read(&queuedBytes.contents)
             let mutable lastProgress = Environment.TickCount64
             let mutable drained = false
             let mutable aborted = false
 
-            while not drained && not aborted && Environment.TickCount64 < deadline do
+            while not drained && not aborted do
                 try
-                    drained <- sender.Wait 100
+                    drained <- sender.Wait pollMs
                 with _ ->
                     aborted <- true
 
@@ -380,7 +383,7 @@ type StreamSender
                         if current <> lastBytes then
                             lastBytes <- current
                             lastProgress <- Environment.TickCount64
-                        elif Environment.TickCount64 - lastProgress > 10000L then
+                        elif Environment.TickCount64 - lastProgress >= int64 noProgressTimeoutMs then
                             aborted <- true
 
             try budgetCancellation.Dispose()

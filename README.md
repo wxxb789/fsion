@@ -4,8 +4,8 @@
 
 `fsion` runs short, freshly generated F# scripts at native-tool latency. It is a fast
 `dotnet fsi` replacement built for coding-agent Code Mode workflows and everyday `.fsx`
-scripting — especially on Windows, where `dotnet fsi` pays roughly 2.6 seconds of
-startup per invocation on loading `FSharp.Compiler.Service`, scanning SDK reference
+scripting — especially on Windows, where `dotnet fsi` pays a multi-second startup per
+invocation loading `FSharp.Compiler.Service`, scanning SDK reference
 assemblies, and importing `FSharp.Core`.
 
 A tiny zero-CRT Zig thin client (`fsion`, ~70–150 KB) talks over a private local IPC endpoint to a warm
@@ -28,7 +28,7 @@ fsion path/to/script.fsx
 ```
 
 `mise` selects the canonical-RID release asset (`win`/`osx`/`linux`, `x64`/`arm64`); pin a
-version with `mise use -g github:wxxb789/fsion@0.2.0`.
+version with `mise use -g github:wxxb789/fsion@0.3.0`.
 
 ### Verified installer scripts
 
@@ -66,36 +66,57 @@ a symlink (Homebrew/mise/`~/.local/bin` style). Set `FSIOND_PATH` only to overri
 ```yaml
 - uses: wxxb789/fsion/.github/actions/setup-fsion@<pinned-sha>
   with:
-    version: 0.2.0   # or omit / "latest"
+    version: 0.3.0   # or omit / "latest"
 - run: fsion -e 'printfn "hello from CI"'
 ```
 
 The composite action downloads and verifies `SHA256SUMS.txt`, extracts the bundle, and
 appends its directory to `GITHUB_PATH`.
 
+### Agent Skill
+
+[`skills/fsion/SKILL.md`](skills/fsion/SKILL.md) is an installable Agent Skill for coding
+agents. It covers when to use `fsion` instead of `dotnet fsi`, `-e` and script-file
+execution, `--check [--json]`, stateful `--session <id>`, `batch` NDJSON with
+`"replayable": false` / `outcomeUnknown`, `prelude.fsx` + transitive `#load` refresh,
+`daemon status --json` / `daemon doctor`, and the cases where `dotnet build`/`dotnet test`
+are the right tools instead. Copy or link `skills/fsion` into your agent's skills directory.
+
 ## Measured performance
 
-Latest Windows `win-x64` (`net10.0`) benchmark on `win-x64-dev` (post-PR #16 unified zero-CRT Zig client, 115 KB): 30 interleaved rounds
-per workload after three warmups (`--phase-samples 12`, salt `a37cb21f`).
-Every round generated fresh F# / TS / JS / Python / PowerShell source and verified byte-identical stdout across all
-seven runners (`fsion`, `dotnet-fsi`, `bun`, `node`, `python`, `pwsh` 7.6 `-NoProfile`, `powershell` 5.1 `-NoProfile`), followed by a 12-script zero-gap burst.
+Windows `win-x64` (`net10.0`) v0.3.0 benchmark on 2026-12-18 (`Windows-11-10.0.26300-SP0`,
+AMD EPYC 7763, salt `b0521a2a`, fsion 144,896 bytes): 30 interleaved rounds per workload after
+three warmups (`--phase-samples 12`). Every round generated fresh F# / TS / JS / Python /
+PowerShell source and verified byte-identical stdout across all seven runners (`fsion`,
+`dotnet-fsi`, `bun` 1.4.5, `node` 26.15.0, `python` 3.12.10, `pwsh` 7.7.1, `powershell` 5.1).
 
-| Workload | `fsion` median | `bun` median | `node` median | `python` median | `powershell` 5.1 | `pwsh` 7.6 | `dotnet fsi` | `fsion` speedup |
+| Workload | `fsion` median | `bun` | `node` | `python` | `powershell` 5.1 | `pwsh` 7.7.1 | `dotnet fsi` | `fsion` speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| `hello` (fresh script) | **41.5 ms** | 63.0 ms | 87.6 ms | 52.6 ms | 381.0 ms | 551.8 ms | 3289.5 ms | **79.2x** vs `fsi`, **1.52x** vs `bun`, **1.27x** vs `python` |
-| `typical` (JSON filter/sort + env) | **56.8 ms** | 63.0 ms | 88.9 ms | 82.8 ms | 705.1 ms | 700.2 ms | 3564.5 ms | **62.7x** vs `fsi`, **1.11x** vs `bun`, **1.46x** vs `python` |
-| `diverse` (4 rotating variants) | **44.3 ms** | 63.9 ms | 89.6 ms | 53.9 ms | 375.2 ms | 542.1 ms | 3429.6 ms | **77.3x** vs `fsi`, **1.44x** vs `bun`, **1.22x** vs `python` |
-| `burst` (12 zero-gap `typical`) | **82.2 ms** (max 768.0 ms) | 63.3 ms (max 80.0 ms) | — | — | 581.6 ms (max 828.1 ms) | 622.8 ms (max 678.7 ms) | — | **7.1x** vs PS 5.1, **7.6x** vs `pwsh`; 0 cold claims, 0 leaked sessions |
+| `hello` (fresh script) | **43.4 ms** | 61.9 ms | 97.7 ms | 70.4 ms | 371.8 ms | 493.8 ms | 1856.7 ms | **42.8x** vs `fsi`, **0.70x** `bun` |
+| `typical` (JSON filter/sort + env) | **57.3 ms** | 62.0 ms | 95.2 ms | 110.8 ms | 572.1 ms | 614.0 ms | 2014.7 ms | **35.2x** vs `fsi`, **0.92x** `bun` |
+| `diverse` (4 rotating variants) | **43.1 ms** | 59.2 ms | 97.2 ms | 73.0 ms | 363.9 ms | 507.5 ms | 2006.5 ms | **46.5x** vs `fsi`, **0.73x** `bun` |
+| `burst` (12 zero-gap warm `typical`) | **62.9 ms** (p95/max 85.1 ms) | 64.7 ms | — | — | 580.2 ms | 608.2 ms | — | 0 cold claims, 0 leaked sessions |
 
-Overall AC-07 verdict: **PASS** (`typical` 62.7x faster than `dotnet fsi`, `0.903x` `bun`'s median).
-See the [unified Zig client benchmark report](docs/evidence/0010-benchmark-report.md) for full distributions,
-[performance experiments](docs/evidence/0010-perf-experiments.md), and the
-[Goal 0009 benchmark report](docs/evidence/0009-benchmark-report.md) for the pre-Zig NativeAOT baseline (`hello` 67.2 ms / `typical` 90.2 ms / `diverse` 67.9 ms).
+Overall AC-07 verdict on this run: **PASS** (`typical` 35.2x faster than `dotnet fsi`, `0.924x`
+`bun`'s median). The stricter Goal 0006 speedup thresholds missed on this noisy run (`hello`
+42.8x vs 50x, `typical` 35.2x vs 40x); latency and burst thresholds passed. The
+[Goal 0015 evidence](docs/evidence/0015-evidence.md) records full medians/p95s, spread, and
+caveats; raw data live in the [benchmark report](docs/evidence/0015-benchmark-report.md) and
+[results JSON](docs/evidence/0015-benchmark-results.json).
 
-After the build and test gate has finished, run `python bench/run-bench.py` from the repository
-root. By default, exit 0 means the run completed and output parity held across all discovered runners
-(non-Windows hosts automatically skip Windows PowerShell 5.1). Never run the benchmark concurrently with
-the test suite.
+The adaptive-pool burst (daemon started at baseline target 1 with no warmup, `--pool-size 12`)
+scaled `warmTarget` 1 → 12 and `warm` 1 → 12 while serving the 12 fresh `typical` scripts:
+median **735.4 ms** (p95 878.8 ms), 11 cold claims — sequential zero-gap cold misses still pay
+FCS session creation; warm bursts served from a full pool stay at 62.9 ms. `fsion batch`
+carried 12 fresh `typical` NDJSON items in **416.4 ms** total (34.7 ms/item) versus 709.8 ms for
+12 separate `fsion` CLI invocations (55.0 ms median) and 21,976.1 ms for 12 `dotnet fsi` CLI
+invocations (1,810.1 ms median); `batch` is buffered NDJSON, not live streaming.
+
+After the build and test gate has finished, run `python bench/run-bench.py --phase-samples 12`
+from the repository root. It writes `docs/evidence/0015-benchmark-report.md` and
+`0015-benchmark-results.json`; exit 0 means the run completed and stdout parity held across all
+discovered runners (non-Windows hosts automatically skip Windows PowerShell 5.1). Never run the
+benchmark concurrently with the test suite.
 
 ## Architecture
 
@@ -114,9 +135,12 @@ black-box testing seam are in
 
 - **Zero disk-emitted assemblies on the hot path.** Scripts are compiled and executed in
   memory (`--optimize- --multiemit-`), so Windows Defender never scans a per-run `.dll`.
-- **Collectible pool with background replenishment.** `fsiond` defaults to 4 warm sessions per retained prelude
-  (`--pool-size`, `FSION_POOL_SIZE`) that already imported core BCL metadata and the
-  `Fsion` prelude; the pool refills in the background while the agent does other work.
+- **Bounded adaptive collectible pool.** `fsiond` keeps collectible `FSharp.Compiler.Service`
+  sessions that already imported core BCL metadata and the `Fsion` prelude. The warm target
+  starts at 1, rises on burst misses up to `--pool-size` / `FSION_POOL_SIZE` (default 4),
+  and decays back to 1 after the idle cooldown so excess sessions unload. `FSION_WARM_DEPTH`
+  pins a deterministic depth (including `0`), `FSION_MAX_WARM_DEPTH` caps the adaptive
+  maximum, and `FSION_WARM_DECAY_MS` sets the cooldown.
 - **Stateful named sessions.** `--session <id>` persists bindings across calls until
   `--reset` or the idle session TTL; default runs stay isolated and stateless.
 - **Fault containment.** `--timeout <ms>` cancels cooperatively first; a wedged
@@ -143,6 +167,7 @@ fsion --session alpha -e 'let x = 41'
 fsion --session alpha -e 'printfn "%d" (x + 1)'   # prints 42
 fsion --timeout 2000 slow.fsx     # cooperative cancel, exit 124 on timeout
 fsion -d:MY_SYM script.fsx        # #if MY_SYM ... (repeatable, dotnet fsi compatible)
+FSION_WARM_DEPTH=2 fsion script.fsx   # pin a fixed warm depth (0 disables warm pooling)
 ```
 
 ### CLI reference
@@ -169,12 +194,14 @@ fsion -d:MY_SYM script.fsx        # #if MY_SYM ... (repeatable, dotnet fsi compa
 | `--pipe <name>` | Daemon endpoint name (env: `FSION_PIPE`, default `fsion-<user>`) |
 | `--idle-ttl <minutes>` | Auto-started daemon idle TTL (env: `FSION_IDLE_TTL_MINUTES`, default 30) |
 | `--session-ttl <min>` | Named-session idle TTL (env: `FSION_SESSION_TTL_MINUTES`, default 15) |
-| `--pool-size <n>` | Warm session target per retained prelude for the auto-started daemon; `0` disables warm sessions (env: `FSION_POOL_SIZE`, default 4) |
+| `--pool-size <n>` | Configured maximum warm depth per retained prelude for the auto-started daemon; `0` disables warm sessions (env: `FSION_POOL_SIZE`, default 4) |
 | `-h`, `--help`, `--version` | Help / version |
 
 Other environment variables: `FSIOND_PATH` (daemon binary), `FSION_CONFIG_DIR` (default
 prelude directory), `FSION_CACHE_DIR` (NuGet resolution cache), `FSIOND_LOG` (daemon log
-file).
+file), `FSION_WARM_DEPTH` (pin a fixed warm depth; `0` disables warm pooling),
+`FSION_MAX_WARM_DEPTH` (override the adaptive maximum), and `FSION_WARM_DECAY_MS` (idle
+cooldown before decaying to the baseline; `0` disables decay).
 
 ### Honest boundary notes
 
@@ -218,6 +245,18 @@ file).
   extension, and the default endpoint embeds the build fingerprint. Pointing a v8 client
   at an older daemon by name fails the strict version/trailing-byte check instead of
   negotiating; restart that daemon or omit `--pipe`.
+
+### Non-goals
+
+- **Not a project build or test runner.** Use `dotnet build` / `dotnet test` for
+  `.fsproj`/`.slnx` projects, restore, analyzers, and test suites; `fsion` executes short
+  `.fsx` scripts and inline F# snippets.
+- **Not an interactive REPL, debugger, or language server.** Use `dotnet fsi` or your IDE
+  for interactive editing and debugging; `--session <id>` only keeps bindings across
+  separate invocations.
+- **Not a sandbox or exactly-once batch runner.** Scripts run with the invoking user's
+  privileges and .NET reach; `batch` replayable items are at-least-once, and
+  `outcomeUnknown` reports uncertainty rather than failure.
 
 ### Built-in `Fsion` helpers
 
@@ -317,6 +356,7 @@ to run only that comparison.
 | `tests/Fsion.Tests` | Black-box tests driving the built `fsion` over real IPC against `dotnet fsi` |
 | `tests/Fsion.Harness.Tests` | Unit tests for the build harness plus the real-YAML `ci.yml` parity proof |
 | `bench/` | Interleaved unseen-script benchmark (`run-bench.py`, `data.json`) |
+| `skills/fsion/` | Installable Agent Skill for coding agents (`SKILL.md`) |
 | `.harness/` | F# harness modules behind the entrypoint (see [`.harness/README.md`](.harness/README.md)) |
 | `build.fsx` | Thin dispatcher for `dotnet fsi build.fsx -- gate\|client\|package` |
 | `docs/` | Core design, spec, goal contracts, plans, evidence |

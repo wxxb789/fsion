@@ -27,8 +27,10 @@ budget, public semantics, repository gate, archived contracts, and historical ev
 ### 1. Batch outcome safety and linear NDJSON framing
 
 - **Opt-in non-replayable items.** A batch item whose side effects must not be repeated may declare
-  `"replayable": false`; `fsion batch --no-retry` makes that the batch-wide default. Items are
-  replayable by default, preserving every existing batch behavior.
+  `"replayable": false`; `fsion batch --no-retry` (or the equivalent `fsion --no-retry batch`)
+  makes that the batch-wide default. Trailing options are parsed, and unknown flags or item keys
+  are rejected instead of being silently ignored. Items are replayable by default, preserving every
+  existing batch behavior.
 - **`outcomeUnknown` category.** When a non-replayable item is dispatched and the connection then
   dies before a terminal response frame (`eof_before_response` on a reused connection, or any
   post-dispatch transport disconnect), the client must not retry it. It emits the ordinary NDJSON
@@ -62,9 +64,11 @@ budget, public semantics, repository gate, archived contracts, and historical ev
   `dotnet fsi`; the Windows diagnostic-header normalization and the synthetic `stdin(0,1)` fix are
   applied to streamed stderr too, not only to the buffered copy. Timeout and disconnect messages
   that are appended after evaluation still reach the client exactly once.
-- **Child-process inheritance check.** `.harness/Proc.fs` child spawns and `fsiond` stream capture
-  are inspected before relying on streaming: redirected child stdout/stderr must flow into the
-  run's writers in real time, and no inherited write end may keep the client waiting after exit.
+- **Child-process inheritance check.** `.harness/Proc.fs` `runStreaming` redirects child
+  stdout/stderr and pumps them into `Console.Out`/`Console.Error` when the daemon has no usable
+  inherited console handles (the detached-spawn case), while a real terminal keeps inheritance.
+  This makes `dotnet build`/`dotnet test` output from `fsion build.fsx -- gate` visible live under
+  `fsiond`, with no inherited write end keeping the client waiting after exit.
 - **Pooled buffers and lazy stdin.** Transient protocol frame buffers use
   `System.Buffers.ArrayPool<byte>.Shared` and are returned in `finally` on every path; read and
   write pooling must not retain a reference after return. `PullStdinStream`, its `StreamReader`,
@@ -95,12 +99,14 @@ budget, public semantics, repository gate, archived contracts, and historical ev
 - `RuntimeGuards` exposes a reflection canary that resolves every private FCS handle it depends
   on (`tcConfigBField`, `interactionProcessorField`, `interactionStateField`,
   `conditionalDefines` property, `typeCheckOnly` property, `implicitIncludeDir` property,
-  `checker` field and `FxResolver.ClearStaticCaches`) and asserts non-null plus the expected
-  type/writability. The daemon runs it at startup (fail closed with an explicit message) and a
-  dedicated unit test runs it on both `net10.0` and `net11.0`.
+  `tryGetMetadataSnapshot*` fields, `checker` field and `FxResolver.ClearStaticCaches`) and asserts
+  non-null plus the expected type/writability. The daemon runs it after options/log parsing at
+  startup (fail closed through the log file or stderr with the exact handle names) and a dedicated
+  unit test runs it on both `net10.0` and `net11.0`.
 - `NugetCacheTests` gains a 3-OS black-box integration test that packs a local `.nupkg` containing
   `runtimes/<rid>/native/` assets, restores it cold and warm, and verifies the native asset path
-  resolves and loads on Windows, Linux and macOS. No network access is required.
+  resolves and loads on Windows (including `System.IO.Compression.Native.dll`), Linux and macOS.
+  No network access is required.
 
 ### 5. Documentation
 
@@ -119,7 +125,7 @@ moves `0013` to the archive index and lists `0014` as the active goal.
 - Repeating the reverted `HandleTracker` prefilter/reuse experiment.
 - Streaming into `--json` or `batch` result documents, a public HTTP/WebSocket surface, or any
   change to the private IPC trust boundary.
-- A tag, release publication, or push; the work lands as one reviewable commit on
+- A tag, release publication, or push; the work lands as reviewable commits on
   `feat/goal-0014-batch-streaming-load-graph`.
 
 ## Failure controls
@@ -159,7 +165,7 @@ moves `0013` to the archive index and lists `0014` as the active goal.
   (reported honestly either way); `dotnet fsi build.fsx -- package --framework net10.0` passes;
   `git ls-files --eol` is `i/lf`; every hand-written touched file is `<= 1000` LOC; evidence is
   recorded in [0014-evidence.md](../evidence/0014-evidence.md) mapping each clause to its test and
-  command output; and the work lands as one commit on the feature branch without a tag or push.
+  command output; and the work lands as two commits on the feature branch without a tag or push.
 
 ## Evidence plan
 
@@ -182,4 +188,6 @@ are additive. It requires no tag, push, or release publication to be accepted.
 
 ## Completion
 
-Pending.
+Phase 1 implementation complete. Gate `net10.0` and `net11.0` each passed 228 product tests and
+162 harness tests; formal verification passed TLC, 32 endpoint witnesses, 22 endpoint mutants and
+dual-TFM conformance; the package smoke passed. Independent Stage 4 review and merge are pending.

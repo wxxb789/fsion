@@ -155,8 +155,8 @@ fsion -d:MY_SYM script.fsx        # #if MY_SYM ... (repeatable, dotnet fsi compa
 | `--check` | Typecheck the script (or `-e` code) without executing it; exit 1 on syntax/type errors |
 | `--exec`, `--quiet`, `--nologo` | Accepted for `dotnet fsi` command-line compatibility (`fsion` never prints a banner) |
 | `-d:<SYMBOL>`, `--define:<SYMBOL>` | Conditional compilation define (repeatable); applied to execution and `--check` and restored after the run |
-| `batch` | NDJSON streaming batch mode over stdin/stdout (one JSON request per line, one JSON result per line; eliminates per-call process spawn) |
-| `--no-retry` | `batch` only: treat every item as non-replayable unless it sets `"replayable": true` |
+| `batch [--no-retry]` | NDJSON streaming batch mode over stdin/stdout (one JSON request per line, one JSON result per line; eliminates per-call process spawn) |
+| `--no-retry` | `batch` only: treat every item as non-replayable unless it sets `"replayable": true`. Accepted before or after the `batch` keyword (`fsion --no-retry batch` == `fsion batch --no-retry`); a trailing unknown flag is rejected |
 | `warmup` | Start the daemon and wait for the pool to fill (`fsiond ready ... warm=True`) |
 | `daemon <start\|stop\|restart\|status\|doctor>` | Explicit daemon lifecycle/introspection management; `status` and `doctor` accept `--json` |
 | `--no-daemon` | Run a single-shot daemon with one session (cannot combine with `--session`) |
@@ -188,11 +188,17 @@ file).
   retried. `outcomeUnknown` means the item may have taken effect; it is not a promise of
   exactly-once delivery. `.not_delivered` writes leave an incomplete frame, so they are
   reconnected and resent even for non-replayable items.
+- **`outcomeUnknown` is never used for a replayable item.** Replayable items retain the
+  existing at-least-once retry and report a definite transport failure if that retry also
+  fails. Unknown item fields (for example a misspelled `"replayble"`) are rejected with a
+  per-item error instead of silently leaving replay enabled.
 - **The default lane streams live output.** Plain script runs receive `stdout`/`stderr`
   chunk frames while the script executes, so long commands show progress immediately and
   are not bounded by the 64 MiB single-frame cap. `--json` and `batch` remain fully
   buffered to keep one structured result per invocation. `exit <n>` still truncates at
   the internal marker, and output ordering/bytes on short scripts match `dotnet fsi`.
+  `--check` keeps the compiler's full diagnostic path on every OS, and plain vs `--json`
+  check stderr is byte-identical.
 - **`--timeout` starts at evaluation, not at invocation.** Warm-session acquisition,
   a cold session build, and first-time `#r "nuget:"` restore happen before the timeout
   timer is armed, so a cold start can outlast the script deadline. Warm runs are the

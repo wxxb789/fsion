@@ -301,6 +301,64 @@ let ``a stalled stream consumer cannot block timeout retirement or replacement``
         Assert.True(stopwatch.Elapsed.TotalSeconds < 30.0, "recovery waited on a stalled stream"))
 
 [<Fact>]
+let ``stdin pull detach does not deadlock a stalled stream teardown`` () =
+    withContext "stdin-stream-detach" (fun context directory ->
+        let logPath = Path.Combine(directory, "detach.log")
+        let logEnv = [ "FSIOND_LOG", logPath ]
+        let warm = context.Run([ "warmup" ], timeoutMs = 120000, extraEnv = logEnv)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+        let oldPid = context.DaemonPid(extraEnv = logEnv)
+        Assert.True(oldPid.IsSome)
+
+        use connection = connectEndpoint (endpointNameOf context)
+
+        sendRequest
+            connection
+            (executeStreamingTimeout
+                directory
+                "let line = stdin.ReadLine()\nwhile true do System.Console.Out.Write(System.String('z', 65536))"
+                800)
+
+        let requestDeadline = DateTime.UtcNow.AddSeconds 30.0
+        let mutable requested = false
+
+        while not requested && DateTime.UtcNow < requestDeadline do
+            match receiveWithTimeout connection 30000 with
+            | Some payload ->
+                match parseResponse payload with
+                | StdinReadRequest _ -> requested <- true
+                | _ -> ()
+            | None -> failwith "daemon closed before requesting stdin"
+
+        Assert.True(requested, "script did not reach stdin")
+        sendRequest connection (StdinChunk(Encoding.UTF8.GetBytes "go\n", false))
+
+        // Keep the connection open without reading. The script now produces
+        // enough output to block the sender while the timeout retires the run.
+        let retirementDeadline = DateTime.UtcNow.AddSeconds 15.0
+        let mutable retired = false
+
+        while not retired && DateTime.UtcNow < retirementDeadline do
+            let pid = context.DaemonPid(extraEnv = logEnv)
+            retired <- pid <> oldPid
+            if not retired then Thread.Sleep 250
+
+        if not retired then
+            let log = if File.Exists logPath then File.ReadAllText logPath else ""
+            failwithf "the stdin pull blocked stream teardown\n%s" log
+
+        let stopwatch = Stopwatch.StartNew()
+        let recovered = context.Run([ "-e"; "printfn \"RECOVERED\"" ], timeoutMs = 60000, extraEnv = logEnv)
+        stopwatch.Stop()
+
+        if recovered.ExitCode <> 0 then
+            let log = if File.Exists logPath then File.ReadAllText logPath else ""
+            failwithf "recovery failed: %s\n%s" recovered.Stderr log
+
+        Assert.Equal("RECOVERED", recovered.Stdout.Trim())
+        Assert.True(stopwatch.Elapsed.TotalSeconds < 30.0, "recovery waited on a detached stdin stream"))
+
+[<Fact>]
 let ``concurrent cold start spawns exactly one daemon through the autostart lock`` () =
     withContext "autostart-burst" (fun context directory ->
         let logPath = Path.Combine(directory, "daemon-burst.log")

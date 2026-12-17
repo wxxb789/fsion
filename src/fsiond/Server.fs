@@ -45,11 +45,14 @@ type internal PullStdinStream
     (
         connection: Stream,
         sendGate: obj,
-        readChunk: unit -> (byte[] * bool) option
+        runToken: CancellationToken,
+        readChunk: CancellationToken -> (byte[] * bool) option
     ) =
     inherit Stream()
 
     let bomPrefix = [| 0xEFuy; 0xBBuy; 0xBFuy |]
+    let stateGate = obj ()
+    let detachCts = CancellationTokenSource.CreateLinkedTokenSource(runToken)
     let mutable eof = false
     let mutable bomChecked = false
     let mutable prefixCount = 0
@@ -59,21 +62,38 @@ type internal PullStdinStream
     let mutable pendingOffset = 0
     let mutable detached = false
 
+    let isDetached () = lock stateGate (fun () -> detached)
+
     let pullChunk () =
-        try
-            lock sendGate (fun () ->
-                if detached then
+        let sent =
+            if isDetached () then
+                false
+            else
+                try
+                    lock sendGate (fun () ->
+                        if isDetached () then
+                            false
+                        else
+                            sendResponse connection (StdinReadRequest(64 * 1024))
+                            true)
+                with _ ->
                     eof <- true
-                else
-                    sendResponse connection (StdinReadRequest (64 * 1024)))
-        with _ ->
+                    false
+
+        if not sent then
             eof <- true
 
-        if not eof then
-            match readChunk () with
+        if not eof && not (isDetached ()) then
+            let chunk =
+                try
+                    readChunk detachCts.Token
+                with _ ->
+                    None
+
+            match chunk with
             | None -> eof <- true
             | Some (data, isEof) ->
-                if data.Length = 0 then
+                if isDetached () || data.Length = 0 then
                     eof <- true
                 else
                     pending <- data
@@ -81,7 +101,26 @@ type internal PullStdinStream
                     endAfterPending <- isEof
 
     member _.Detach() =
-        lock sendGate (fun () -> detached <- true)
+        let cancel =
+            lock stateGate (fun () ->
+                if detached then
+                    false
+                else
+                    detached <- true
+                    true)
+
+        if cancel then
+            try detachCts.Cancel ()
+            with _ -> ()
+
+    override _.Dispose(disposing) =
+        if disposing then
+            try detachCts.Cancel ()
+            with _ -> ()
+
+            detachCts.Dispose ()
+
+        base.Dispose(disposing)
 
     override _.CanRead = true
     override _.CanSeek = false
@@ -316,9 +355,10 @@ let private handleConnection
                         new PullStdinStream(
                             connection,
                             sendGate,
-                            fun () ->
+                            runToken,
+                            fun token ->
                                 try
-                                    channel.Take runToken
+                                    channel.Take token
                                 with _ ->
                                     None
                         )

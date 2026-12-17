@@ -86,10 +86,10 @@ let private readPullStreamCount (count: int) (chunks: (byte[] * bool) list) : by
     let queue = Queue<byte[] * bool>(chunks)
     use connection = new MemoryStream()
 
-    let readChunk () =
+    let readChunk (_: CancellationToken) =
         if queue.Count = 0 then None else Some(queue.Dequeue())
 
-    use stream = new PullStdinStream(connection, obj (), readChunk)
+    use stream = new PullStdinStream(connection, obj (), CancellationToken.None, readChunk)
     let buffer = Array.zeroCreate<byte> 64
     let collected = List<byte>()
     let mutable read = stream.Read(buffer, 0, count)
@@ -104,6 +104,39 @@ let private readPullStreamCount (count: int) (chunks: (byte[] * bool) list) : by
 
 let private readPullStream (chunks: (byte[] * bool) list) : byte[] =
     readPullStreamCount 64 chunks
+
+[<Fact>]
+let ``PullStdinStream Detach returns while the send gate is held`` () =
+    use connection = new MemoryStream()
+    let sendGate = obj ()
+    use gateHeld = new ManualResetEventSlim(false)
+    use releaseGate = new ManualResetEventSlim(false)
+
+    let holder =
+        Thread(fun () ->
+            lock sendGate (fun () ->
+                gateHeld.Set()
+                releaseGate.Wait()))
+
+    holder.IsBackground <- true
+    holder.Start()
+    Assert.True(gateHeld.Wait 5000, "the test thread did not acquire the send gate")
+
+    use stream = new PullStdinStream(connection, sendGate, CancellationToken.None, fun _ -> None)
+    let read = Task.Run(fun () -> stream.Read(Array.zeroCreate 1, 0, 1))
+    Thread.Sleep 100
+    Assert.False(read.IsCompleted, "the read did not reach the blocked send gate")
+
+    let stopwatch = Stopwatch.StartNew()
+    let detach = Task.Run(fun () -> stream.Detach())
+    Assert.True(detach.Wait 2000, "Detach blocked on the send gate")
+    stopwatch.Stop()
+    Assert.True(stopwatch.Elapsed.TotalSeconds < 2.0, "Detach waited for the send gate")
+
+    releaseGate.Set()
+    holder.Join(5000) |> ignore
+    Assert.True(read.Wait 5000, "the pending read did not observe detach")
+    Assert.Equal(0, read.Result)
 
 let private assertBytes (expected: byte[]) (actual: byte[]) =
     Assert.Equal(Convert.ToHexString expected, Convert.ToHexString actual)

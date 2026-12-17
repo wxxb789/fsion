@@ -233,12 +233,12 @@ recorded pass.
 ## 7. Gate, package and hygiene commands
 
 - `dotnet fsi build.fsx -- gate --framework net11.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 26.15 s; Zig client 3.42 s; product tests **236 passed / 0 failed**
-  (17 m 5 s); harness tests **162 passed / 0 failed** (1 m 2 s); LF `209 tracked and 209
+  (8/8 checks): build 20.09 s; Zig client 2.85 s; product tests **238 passed / 0 failed**
+  (15 m 41 s); harness tests **162 passed / 0 failed** (54 s); LF `209 tracked and 209
   non-ignored files clean`; lockfile-hygiene clean; `92 source file(s) <= 1000 LOC`; secrets clean.
 - `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 4.74 s; Zig client 4.85 s; product tests **236 passed / 0 failed**
-  (23 m 42 s); harness tests **162 passed / 0 failed** (1 m 18 s); the same LF and LOC checks passed.
+  (8/8 checks): build 17.89 s; Zig client 6.95 s; product tests **238 passed / 0 failed**
+  (17 m 58 s); harness tests **162 passed / 0 failed** (49 s); the same LF and LOC checks passed.
 - `dotnet fsi build.fsx -- package --framework net10.0`: **PACKAGE OK** (`win-x64`, net10.0;
   ReadyToRun publish, zero-CRT client, archive extract smoke from an unrelated `cwd` with
   `FSIOND_PATH` unset). Warmup, script file/helpers/`__SOURCE_DIRECTORY__`, exit 7 passthrough,
@@ -346,7 +346,25 @@ recorded pass.
 - **Verification**: net10.0 and net11.0 each passed 236 product and 162 harness tests; the scoped
   LoadGraph/Streaming/Parity/SeamD gate passed 21 product tests.
 
-## 12. Caveats
+## 12. PR #46 review fixes (R6)
+
+- **stdin detach independence**: `PullStdinStream` now owns a dedicated state lock and a
+  `CancellationTokenSource` linked to the run token. `Detach()` marks the stream detached and
+  cancels a pending chunk read without taking `sendGate`; the `StdinReadRequest` path checks
+  detached before and after acquiring `sendGate`. Tests hold `sendGate` while `Detach()` runs and
+  exercise a stalled streaming client that reads stdin before producing output; the daemon retires
+  and recovers instead of deadlocking.
+- **Prelude concurrency timing**: the `A2|1` failure was a test-side global side-effect race, not a
+  prelude/load-graph regression. The A2 prelude's `.count` file is shared by every background
+  refill; on a slow runner a bare-pool request started before the claimant registered could evict
+  the warm A2 slot, or a refill could append after the claim, producing `A2|2`. The test now starts
+  the bare request after `session-claim waiting`, and the prelude captures its own evaluation index
+  instead of reading the global count later. A cold-created second session still reports index 2.
+  Focused net11.0 repeats passed 5/5 and both full gates passed.
+- **Verification**: net10.0 and net11.0 each passed 238 product and 162 harness tests; the focused
+  PullStdinStream tests passed 4/4 and the PreludeConcurrency background test passed.
+
+## 13. Caveats
 
 - The black-box kill test intentionally terminates the test's own `fsiond` with
   `Process.GetCurrentProcess().Kill()` inside the script; it never kills processes by name.

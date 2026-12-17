@@ -412,7 +412,19 @@ recorded pass.
   `IsolationTests` LOH handle-reuse and `SeamDTests` batch-log timing flakes (focused reruns
   passed), while both new completion tests passed. No Goal 0014 code path is involved.
 
-## 16. Caveats
+## 16. PR #46 review fixes (R10)
+
+- **Sibling include accumulation**: `Prelude.graphHashOf` now keeps one ordered include list for
+  the whole DFS. Every active `#I` is resolved relative to its declaring file, deduplicated by
+  canonical path, and appended immediately, so a later sibling `#load` resolves against include
+  directories declared by an earlier loaded file, matching FSI's `ScriptClosure` order.
+- **Regression coverage**: `LoadGraphTests` adds a prelude that loads `setup.fsx` (`#I "lib"`)
+  followed by `consumer.fsx` (`#load "dep.fsx"`), where `dep.fsx` exists only under `lib`; editing
+  `lib/dep.fsx` refreshes the warm pool without replacing the daemon.
+- **Verification**: net11.0 gate passed 8/8 with 245 product and 162 harness tests; focused
+  net10.0 `LoadGraphTests` plus `StreamingTests` passed 25/25.
+
+## 17. Caveats
 
 - The black-box kill test intentionally terminates the test's own `fsiond` with
   `Process.GetCurrentProcess().Kill()` inside the script; it never kills processes by name.

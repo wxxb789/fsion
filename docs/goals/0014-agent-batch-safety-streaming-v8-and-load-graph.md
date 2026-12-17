@@ -189,7 +189,7 @@ are additive. It requires no tag, push, or release publication to be accepted.
 
 ## Completion
 
-Phase 1 implementation complete. The `net11.0` gate passed 244 product and 162 harness tests;
-`net10.0` passed 243/244 product tests with a pre-existing `IsolationTests` handle-reuse flake
-whose focused rerun passed. Formal verification passed TLC, 32 endpoint witnesses, 22 endpoint
-mutants and dual-TFM conformance; the package smoke passed. PR #46 is open for review and merge.
+Phase 1 implementation complete. The `net11.0` gate passed 245 product and 162 harness tests;
+`net10.0` scoped `LoadGraphTests` and `StreamingTests` passed 25/25. Formal verification passed
+TLC, 32 endpoint witnesses, 22 endpoint mutants and dual-TFM conformance; the package smoke
+passed. PR #46 is open for review and merge.

@@ -158,6 +158,31 @@ let ``include directories resolve load targets and refresh on edit`` () =
         Assert.Equal(pidBefore, context.DaemonPid(extraEnv = environment)))
 
 [<Fact>]
+let ``include directories accumulate across sibling loads and refresh on edit`` () =
+    withContext "load-graph-sibling-include" (fun context directory ->
+        let prelude = Path.Combine(directory, "prelude.fsx")
+        let environment = preludeEnv prelude
+
+        writeFile directory "prelude.fsx" "#load \"setup.fsx\"\n#load \"consumer.fsx\"\n"
+        writeFile directory "setup.fsx" "#I \"lib\"\n"
+        writeFile directory "consumer.fsx" "module Sibling\n\n#load \"dep.fsx\"\n\nlet version = Dep.version\n"
+        writeFile directory "lib/dep.fsx" "module Dep\n\nlet version = \"v1\"\n"
+
+        let first = context.Run([ "-e"; "printfn \"dep=%s\" Sibling.version" ], timeoutMs = 240000, extraEnv = environment)
+        Assert.True(first.ExitCode = 0, first.Stderr)
+        Assert.Equal("dep=v1", first.Stdout.Trim())
+
+        let pidBefore = context.DaemonPid(extraEnv = environment)
+        Assert.True(pidBefore.IsSome)
+
+        writeFile directory "lib/dep.fsx" "module Dep\n\nlet version = \"v2\"\n"
+
+        let second = context.Run([ "-e"; "printfn \"dep=%s\" Sibling.version" ], timeoutMs = 240000, extraEnv = environment)
+        Assert.True(second.ExitCode = 0, second.Stderr)
+        Assert.Equal("dep=v2", second.Stdout.Trim())
+        Assert.Equal(pidBefore, context.DaemonPid(extraEnv = environment)))
+
+[<Fact>]
 let ``block comments do not contribute include directories to the load graph`` () =
     withContext "load-graph-comment" (fun context directory ->
         let prelude = Path.Combine(directory, "prelude.fsx")

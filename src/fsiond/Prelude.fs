@@ -140,7 +140,7 @@ let private resolveIncludePath (containingFile: string) (literal: string) =
     with _ ->
         literal
 
-let private resolveLoadPath (containingFile: string) (includeDirectories: string list) (literal: string) =
+let private resolveLoadPath (containingFile: string) (includeDirectories: seq<string>) (literal: string) =
     try
         let candidates =
             if Path.IsPathRooted literal then
@@ -171,10 +171,12 @@ let private graphKey (path: string) =
 // terminate. Nothing outside the explicit directive graph is read.
 let private graphHashOf (rootPath: string) (rootBytes: byte[] option) : string option =
     let visited = HashSet<string>(StringComparer.Ordinal)
+    let includeDirectories = ResizeArray<string>()
+    let includeKeys = HashSet<string>(StringComparer.Ordinal)
     let builder = StringBuilder()
     let mutable rootReadable = false
 
-    let rec visit (path: string) (bytes: byte[] option) (isRoot: bool) (inheritedIncludes: string list) =
+    let rec visit (path: string) (bytes: byte[] option) (isRoot: bool) =
         if visited.Count < 4096 then
             let canonical = normalizePath path
 
@@ -198,16 +200,17 @@ let private graphHashOf (rootPath: string) (rootBytes: byte[] option) : string o
 
                     use reader = new StreamReader(new MemoryStream(value), Encoding.UTF8, true)
                     let text = reader.ReadToEnd()
-                    let mutable includes = inheritedIncludes
 
                     for directive in graphDirectives text do
                         match directive with
                         | IncludeDirectory literal ->
-                            includes <- includes @ [ resolveIncludePath canonical literal ]
+                            let includePath = resolveIncludePath canonical literal
+                            if includeKeys.Add(graphKey includePath) then
+                                includeDirectories.Add includePath
                         | LoadFile literal ->
-                            visit (resolveLoadPath canonical includes literal) None false includes
+                            visit (resolveLoadPath canonical includeDirectories literal) None false
 
-    visit rootPath rootBytes true []
+    visit rootPath rootBytes true
 
     if rootReadable then
         Some(digest (Encoding.UTF8.GetBytes(builder.ToString())))

@@ -225,7 +225,7 @@ type AdaptivePoolBlackBoxTests() =
     [<Fact>]
     member _.``idle decay returns warm target count and script assemblies to baseline`` () =
         withContext "adaptive-decay" (fun context _ ->
-            let env = [ "FSION_WARM_DECAY_MS", "800" ]
+            let env = [ "FSION_WARM_DECAY_MS", "4000" ]
             let warm = context.Run([ "warmup" ], timeoutMs = 120000, extraEnv = env)
             Assert.True(warm.ExitCode = 0, warm.Stderr)
 
@@ -233,9 +233,20 @@ type AdaptivePoolBlackBoxTests() =
             Assert.Equal(4, warmStatus.RootElement.GetProperty("warmTarget").GetInt32())
             Assert.Equal(4, warmStatus.RootElement.GetProperty("warmMax").GetInt32())
 
-            waitFor 30000 (fun () ->
-                use status = statusJson context env
-                status.RootElement.GetProperty("warmTarget").GetInt32() = 1)
+            let waitForDecay () =
+                let deadline = Environment.TickCount64 + 30000L
+                let mutable decayed = false
+
+                while not decayed && Environment.TickCount64 < deadline do
+                    use status = statusJson context env
+                    decayed <- status.RootElement.GetProperty("warmTarget").GetInt32() = 1
+
+                    if not decayed then
+                        Thread.Sleep 100
+
+                Assert.True(decayed, "warmTarget did not decay to 1 within 30000 ms")
+
+            waitForDecay ()
 
             let decayed = context.MetricsOrFail(60000)
             Assert.Equal(1, decayed.PoolTarget)

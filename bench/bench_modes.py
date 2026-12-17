@@ -26,6 +26,21 @@ from workloads import (
     typical_rows,
 )
 
+ENV_SCRUB_KEYS = (
+    "FSION_PRELUDE",
+    "FSION_WARM_DEPTH",
+    "FSION_MAX_WARM_DEPTH",
+    "FSION_WARM_DECAY_MS",
+    "FSION_POOL_SIZE",
+)
+
+
+def scrub_env(env: dict) -> dict:
+    cleaned = dict(env)
+    for key in ENV_SCRUB_KEYS:
+        cleaned.pop(key, None)
+    return cleaned
+
 
 def run_command(
     command: list[str],
@@ -223,7 +238,8 @@ def host_environment(tfm: str, fsion: Path, fsiond: Path) -> dict:
 
 def adaptive_burst(fsion_runner, data: dict, work_dir: Path, env: dict, timeout: float, salt: str) -> dict:
     count = data["burstRuns"]
-    adaptive_env = dict(env, FSION_PIPE=env["FSION_PIPE"] + "-adaptive")
+    adaptive_env = scrub_env(env)
+    adaptive_env["FSION_PIPE"] = env["FSION_PIPE"] + "-adaptive"
     command = fsion_runner.command
     start = run_command(
         command + ["--pool-size", str(count), "daemon", "start"], work_dir, adaptive_env, timeout
@@ -294,6 +310,7 @@ def batch_measurement(
     salt: str,
 ) -> dict:
     count = data["burstRuns"]
+    env = scrub_env(env)
 
     def warm_pool() -> None:
         warm = run_command(
@@ -396,6 +413,7 @@ def measure_phases(
     samples: int,
 ) -> dict:
     log = directory / "phases.log"
+    env = scrub_env(env)
     env = dict(env, FSIOND_LOG=str(log), FSION_PIPE=env["FSION_PIPE"] + "-phases")
     command = runner.command
     details = []

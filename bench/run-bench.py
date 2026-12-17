@@ -40,6 +40,7 @@ from bench_modes import (
     report_markdown,
     run_command,
     run_once,
+    scrub_env,
     stats,
     write_script,
     write_text,
@@ -336,9 +337,7 @@ def main(argv: list[str]) -> int:
             raise SystemExit(
                 f"default user prelude {default_prelude} exists; move it aside before running the default-path benchmark"
             )
-    base_env = dict(os.environ)
-    base_env.pop("FSION_PRELUDE", None)
-    base_env.pop("FSION_POOL_SIZE", None)
+    base_env = scrub_env(os.environ)
     base_env.pop("FSIOND_LOG", None)
     base_env.update(data["env"])
     base_env["FSION_PIPE"] = f"fsion-bench-{salt}"

@@ -110,3 +110,26 @@ let ``triple-quoted and multi-file load directives stay in the dependency graph`
 
         Assert.True(second.ExitCode = 0, second.Stderr)
         Assert.Equal("a1|b1|c2", second.Stdout.Trim()))
+
+[<Fact>]
+let ``regular string escapes resolve load targets and refresh on edit`` () =
+    withContext "load-graph-escapes" (fun context directory ->
+        let prelude = Path.Combine(directory, "prelude.fsx")
+        let environment = preludeEnv prelude
+
+        writeFile directory "prelude.fsx" "#load \"\\u006cib.fsx\"\n"
+        writeFile directory "lib.fsx" "module Lib\n\nlet version = \"v1\"\n"
+
+        let first = context.Run([ "-e"; "printfn \"dep=%s\" Lib.version" ], timeoutMs = 240000, extraEnv = environment)
+        Assert.True(first.ExitCode = 0, first.Stderr)
+        Assert.Equal("dep=v1", first.Stdout.Trim())
+
+        let pidBefore = context.DaemonPid(extraEnv = environment)
+        Assert.True(pidBefore.IsSome)
+
+        writeFile directory "lib.fsx" "module Lib\n\nlet version = \"v2\"\n"
+
+        let second = context.Run([ "-e"; "printfn \"dep=%s\" Lib.version" ], timeoutMs = 240000, extraEnv = environment)
+        Assert.True(second.ExitCode = 0, second.Stderr)
+        Assert.Equal("dep=v2", second.Stdout.Trim())
+        Assert.Equal(pidBefore, context.DaemonPid(extraEnv = environment)))

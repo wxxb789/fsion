@@ -76,7 +76,7 @@ Wire: `ProtocolVersion = 8`; `Execute` appends `StreamOutput` after `CheckOnly`;
 `StdoutChunk` (`18uy`) and `StderrChunk` (`19uy`) carry a length-prefixed UTF-8 byte payload; the
 terminal `Executed` carries diagnostics, exit code and only the unstreamed remainder.
 
-`Fsion.Tests.StreamingTests` (7 facts):
+`Fsion.Tests.StreamingTests` (9 facts):
 
 - `default lane streams stdout before a blocked script continues` warms the pool, runs
   `printfn "line-1"`, waits on `sync.flag`, then prints `line-2`. The test reads `line-1` within
@@ -98,6 +98,9 @@ terminal `Executed` carries diagnostics, exit code and only the unstreamed remai
   `--check` stderr to the `--check --json` document's `stderr` and requires the full script path.
 - `stdout and stderr stay interleaved in program order` reads two timed stdout lines and the
   intervening stderr line from the live client.
+- `streaming preserves a surrogate pair split across writes` writes a high surrogate followed by a
+  low surrogate through two `Console.Out.Write` calls and requires both the streamed lane and
+  `--json` to emit the same `😀` bytes as `dotnet fsi`.
 
 `SeamCTests` round-trips `StreamOutput = true`, encodes/decodes both chunk kinds, and rejects a
 truncated chunk length. `SeamDTests` reads the real frame sequence (chunks then exactly one
@@ -107,7 +110,12 @@ generation loss for a sub-grace disconnect. A second disconnect test uses an inf
 with a 500 ms timeout, closes the connection after the first `StderrChunk`, and requires the old
 generation to be retired and replaced before the next run succeeds. The stream sink catches
 `IOException`/`ObjectDisposedException`, returns `false`, and detaches permanently, so transport
-failure cannot throw into user/FCS code and skip retirement.
+failure cannot throw into user/FCS code and skip retirement. `StreamSender` coalesces small writes
+at line boundaries, encodes into a bounded queue (16,384 chunks / 32 MiB, 16 KiB text slices) and
+writes on one background task; `RunTextWriter` keeps at most 8 MiB of diagnostic copy once
+streaming starts. `SeamDTests.a stalled stream consumer cannot block timeout retirement or
+replacement` opens raw IPC, never reads the streamed response, and requires the timed-out
+generation to be replaced and a subsequent run to print `RECOVERED`.
 
 Pooling: `Fsion.Protocol` rents received frame buffers from `ArrayPool<byte>.Shared` in
 `tryReceiveFramePooled` and returns them in `finally`; a failed read returns before propagating.
@@ -115,9 +123,9 @@ Pooling: `Fsion.Protocol` rents received frame buffers from `ArrayPool<byte>.Sha
 thread-local scratch buffer, and chunk frames are written as a 13-byte header plus the payload
 without a `MemoryStream` or extra full-frame copy. `Server.handleConnection` parses the rented
 request payload through `parseRequestWithVersionSegment` and returns the buffer after the parsed DTO
-is queued (the parser copies all byte/string fields). The stream sink rents one UTF-8 encode buffer
-per write and returns it in `finally`. Zig chunks are written directly from the connection frame
-buffer before the next read.
+is queued (the parser copies all byte/string fields). `StreamSender` returns encoded buffers to the
+pool after the background writer consumes them; persistent encoders preserve split surrogate pairs.
+Zig chunks are written directly from the connection frame buffer before the next read.
 
 Lazy stdin: `Server.execute` no longer allocates a `BlockingCollection` or `PullStdinStream` per
 run. `LazyPullReader` creates the `PullStdinStream`, `StreamReader` and channel on the first
@@ -225,26 +233,26 @@ recorded pass.
 ## 7. Gate, package and hygiene commands
 
 - `dotnet fsi build.fsx -- gate --framework net11.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 22.71 s; Zig client 3.80 s; product tests **229 passed / 0 failed**
-  (17 m 36 s); harness tests **162 passed / 0 failed** (67.68 s); LF `208 tracked and 208
-  non-ignored files clean`; lockfile-hygiene clean; `91 source file(s) <= 1000 LOC`; secrets clean.
+  (8/8 checks): build 3.87 s; Zig client 3.39 s; product tests **232 passed / 0 failed**
+  (16 m 11 s); harness tests **162 passed / 0 failed** (55 s); LF `208 tracked and 209
+  non-ignored files clean`; lockfile-hygiene clean; `92 source file(s) <= 1000 LOC`; secrets clean.
 - `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 3.52 s; Zig client 2.91 s; product tests **229 passed / 0 failed**
-  (16 m 31 s); harness tests **162 passed / 0 failed** (60.29 s); the same LF and LOC checks passed.
+  (8/8 checks): build 26.07 s; Zig client 9.67 s; product tests **232 passed / 0 failed**
+  (19 m 23 s); harness tests **162 passed / 0 failed** (48.66 s); the same LF and LOC checks passed.
 - `dotnet fsi build.fsx -- package --framework net10.0`: **PACKAGE OK** (`win-x64`, net10.0;
   ReadyToRun publish, zero-CRT client, archive extract smoke from an unrelated `cwd` with
   `FSIOND_PATH` unset). Warmup, script file/helpers/`__SOURCE_DIRECTORY__`, exit 7 passthrough,
   `--json` diagnostics, `--check` plain/`--json`, `daemon status --json` (protocol 8, build
-  `p8-net10.0-3e89b425`), `doctor --json`, and stop/status-after-stop all passed. Archive:
-  `artifacts/package/fsion-win-x64-net10.0.zip` (20.5 MB, bundle 46.2 MB). The NuGet package smoke
+  `p8-net10.0-025567a9`), `doctor --json`, and stop/status-after-stop all passed. Archive:
+  `artifacts/package/fsion-win-x64-net10.0.zip` (20.6 MB, bundle 46.2 MB). The NuGet package smoke
   was skipped as designed (`FSION_PACKAGE_NUGET_SMOKE` unset).
 - `fsion build.fsx -- gate --framework net10.0 --filter "FullyQualifiedName~StreamingTests"`:
-  **GATE PASS** (8/8 checks; 8 streaming product tests, 162 harness tests). The outer `fsion`
+  **GATE PASS** (8/8 checks; 9 streaming product tests, 162 harness tests). The outer `fsion`
   and `fsiond` were copied outside the repository so the nested gate could replace its build
   outputs. Client stdout showed the child `dotnet build` restore/compile lines live (`Fsion.Protocol
   -> ...`, `Fsion.Tests -> ...`, `Build succeeded`) before the nested gate printed its PASS lines,
   proving `.harness/Proc.runStreaming` redirects and pumps child output through `fsiond`.
-- `git ls-files --eol` (all `i/lf` or `i/none`), the gate `loc-guard` (91 hand-written files
+- `git ls-files --eol` (all `i/lf` or `i/none`), the gate `loc-guard` (92 hand-written files
   `<= 1000` LOC), and `git status --short`.
 
 ## 8. Stage 3/4 review disposition
@@ -270,7 +278,35 @@ recorded pass.
 | R2-3 canary visibility | evidence/contract now state that the named failure is visible in `--log`/`FSIOND_LOG` or attached stderr, while a detached client can still observe the endpoint start timeout. |
 | R2-4 unknown-key leak | `parseBatchLine` returns an owned `Buf` for the dynamic unknown-key error; `batch.zig` frees it after emitting the per-item error. |
 
-## 9. Caveats
+## 9. PR #46 review fixes (R3)
+
+- **Streaming backpressure**: `StreamSender` (new `src/fsiond/StreamSink.fs`) coalesces writes at
+  line boundaries, stores frames in a bounded queue (16,384 chunks / 32 MiB), and performs all
+  transport writes on one background task. `RunTextWriter` locks only for enqueue and bounded
+  diagnostic copy (8 MiB once streaming starts); `SafeText`/`CompleteStreaming` no longer wait for a
+  stalled pipe. The terminal `Executed` is sent only after the queue drains or is aborted, so no
+  chunk can follow it. `SeamDTests` now covers a raw client that never reads a large runaway
+  stream and requires timeout retirement plus a `RECOVERED` replacement run.
+- **Surrogate pairs**: `StreamSender` keeps one persistent `Encoder` per stream, uses
+  `flush=false` per write and `flush=true` at completion, and returns pooled buffers only after
+  the background writer consumes them. The new streaming test writes `'\uD83D'` and `'\uDE00'`
+  separately and requires `😀` from `dotnet fsi`, the streamed lane, and `--json`.
+- **`#load` escapes**: `Prelude.loadTargets` decodes regular-string escapes (`\"`, `\\`, `\'`,
+  `\n`, `\r`, `\t`, `\b`, `\a`, `\f`, `\v`, `\uXXXX`, `\UXXXXXXXX`, `\xXX`, decimal `\ddd`)
+  before resolving paths, while keeping verbatim and triple-quoted forms unchanged. The new
+  LoadGraph test uses `#load "\u006cib.fsx"` and requires the edited `lib.fsx` to refresh in the
+  same daemon.
+- **macOS batch reconnect**: after the crash item, the next item could establish a socket while the
+  old generation was still tearing down. A fresh-connection EOF was treated as terminal for a
+  replayable item, and under `--no-retry` a non-replayable item could be written into that dying
+  endpoint, producing an empty stdout row. The fix retries one fresh replayable EOF and, for
+  non-replayable reconnects, probes the new connection with an in-band `GetStatus` before sending
+  the user frame; `BatchSafetyTests` now asserts the third item has no `error` and prints
+  `CONTINUED`.
+- `BatchSafetyTests` also surfaces the raw per-item error on failure instead of only reporting an
+  empty stdout, so the next macOS regression is diagnostic.
+
+## 10. Caveats
 
 - The black-box kill test intentionally terminates the test's own `fsiond` with
   `Process.GetCurrentProcess().Kill()` inside the script; it never kills processes by name.

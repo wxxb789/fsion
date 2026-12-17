@@ -21,6 +21,7 @@
     <Compile Include="GlobalHooks.fs" />
     <Compile Include="RuntimeGuards.fs" />
     <Compile Include="RunTextWriter.fs" />
+    <Compile Include="StreamSink.fs" />
     <Compile Include="ProcessStateGate.fs" />
     <Compile Include="FsiEvaluator.fs" />
     <Compile Include="CheckEvaluator.fs" />

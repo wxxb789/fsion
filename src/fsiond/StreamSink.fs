@@ -1,0 +1,251 @@
+module internal Fsiond.StreamSink
+
+open System
+open System.Buffers
+open System.Collections.Concurrent
+open System.IO
+open System.Text
+open System.Threading
+open System.Threading.Tasks
+
+type private PendingChunk =
+    { Kind: byte
+      Buffer: byte[]
+      Count: int
+      Allocated: int }
+
+/// Encodes and writes stream chunks on a single background sender. The writer
+/// lock only enqueues; a stalled transport can therefore never block
+/// SafeText/CompleteStreaming or the timeout path.
+type StreamSender
+    (connection: Stream, writeChunk: byte -> ArraySegment<byte> -> unit, capacity: int, maxQueuedBytes: int, logFailure: string -> unit) =
+    let queue = new BlockingCollection<PendingChunk>(capacity)
+    let utf8 = UTF8Encoding(false)
+    let stdoutEncoder = utf8.GetEncoder()
+    let stderrEncoder = utf8.GetEncoder()
+    let stdoutGate = obj ()
+    let stderrGate = obj ()
+    let active = ref 1
+    let failed = ref 0
+    let completed = ref 0
+    let queuedBytes = ref 0
+    let staging = new StringBuilder()
+    let stageGate = obj ()
+    let mutable stagingKind = 18uy
+
+    let sender =
+        Task.Run(fun () ->
+            for chunk in queue.GetConsumingEnumerable() do
+                try
+                    if Volatile.Read(&failed.contents) = 0 then
+                        try
+                            writeChunk
+                                chunk.Kind
+                                (ArraySegment<byte>(chunk.Buffer, 0, chunk.Count))
+                        with ex ->
+                            logFailure ("stream write failed: " + ex.Message)
+                            Interlocked.Exchange(&failed.contents, 1) |> ignore
+                finally
+                    Interlocked.Add(&queuedBytes.contents, -chunk.Allocated) |> ignore
+                    ArrayPool<byte>.Shared.Return chunk.Buffer)
+
+    let enqueue (kind: byte) (encoder: Encoder) (gate: obj) (text: string) =
+        if String.IsNullOrEmpty text || Volatile.Read(&active.contents) = 0 then
+            Volatile.Read(&active.contents) = 1
+        else
+            lock gate (fun () ->
+                let mutable offset = 0
+                let mutable ok = true
+
+                while ok && offset < text.Length do
+                    let take = min 16384 (text.Length - offset)
+                    let chars = text.ToCharArray(offset, take)
+                    let maxBytes = utf8.GetMaxByteCount(take) + 4
+                    let buffer =
+                        if Volatile.Read(&queuedBytes.contents) + maxBytes > maxQueuedBytes then
+                            null
+                        else
+                            ArrayPool<byte>.Shared.Rent maxBytes
+                    let mutable count = 0
+                    let mutable encoded = true
+
+                    if isNull buffer then
+                        logFailure "stream queue byte limit reached"
+                        Interlocked.Exchange(&failed.contents, 1) |> ignore
+                        Interlocked.Exchange(&active.contents, 0) |> ignore
+                        ok <- false
+                    else
+                        try
+                            count <- encoder.GetBytes(chars, 0, take, buffer, 0, false)
+                        with _ ->
+                            logFailure "stream encoding failed"
+                            encoded <- false
+                            Interlocked.Exchange(&failed.contents, 1) |> ignore
+
+                        if not encoded then
+                            ArrayPool<byte>.Shared.Return buffer
+                            ok <- false
+                        else
+                            offset <- offset + take
+
+                            if count > 0 then
+                                let chunk =
+                                    { Kind = kind
+                                      Buffer = buffer
+                                      Count = count
+                                      Allocated = buffer.Length }
+
+                                if queue.TryAdd chunk then
+                                    Interlocked.Add(&queuedBytes.contents, buffer.Length) |> ignore
+                                else
+                                    logFailure "stream queue capacity reached"
+                                    ArrayPool<byte>.Shared.Return buffer
+                                    Interlocked.Exchange(&failed.contents, 1) |> ignore
+                                    Interlocked.Exchange(&active.contents, 0) |> ignore
+                                    ok <- false
+                            else
+                                ArrayPool<byte>.Shared.Return buffer
+
+                ok && Volatile.Read(&failed.contents) = 0)
+
+    let flushStaging () =
+        if staging.Length = 0 then
+            true
+        else
+            let text = staging.ToString()
+            staging.Clear() |> ignore
+
+            if stagingKind = 18uy then
+                enqueue stagingKind stdoutEncoder stdoutGate text
+            else
+                enqueue stagingKind stderrEncoder stderrGate text
+
+    let flushEncoder (kind: byte) (encoder: Encoder) (gate: obj) =
+        lock gate (fun () ->
+            let buffer =
+                if Volatile.Read(&queuedBytes.contents) + 8 > maxQueuedBytes then null else ArrayPool<byte>.Shared.Rent 8
+            let mutable count = 0
+            let mutable encoded = true
+
+            if isNull buffer then
+                logFailure "stream flush byte limit reached"
+                Interlocked.Exchange(&failed.contents, 1) |> ignore
+            else
+                try
+                    count <- encoder.GetBytes(Array.empty<char>, 0, 0, buffer, 0, true)
+                with _ ->
+                    logFailure "stream flush encoding failed"
+                    encoded <- false
+                    Interlocked.Exchange(&failed.contents, 1) |> ignore
+
+                if not encoded then
+                    ArrayPool<byte>.Shared.Return buffer
+                elif count > 0 then
+                    let chunk =
+                        { Kind = kind
+                          Buffer = buffer
+                          Count = count
+                          Allocated = buffer.Length }
+
+                    if queue.TryAdd chunk then
+                        Interlocked.Add(&queuedBytes.contents, buffer.Length) |> ignore
+                    else
+                        logFailure "stream flush queue capacity reached"
+                        ArrayPool<byte>.Shared.Return buffer
+                        Interlocked.Exchange(&failed.contents, 1) |> ignore
+                else
+                    ArrayPool<byte>.Shared.Return buffer)
+
+    /// Enqueue body text. Returns false after a transport/backpressure failure.
+    member _.Submit(kind: byte, text: string) =
+        if String.IsNullOrEmpty text then
+            Volatile.Read(&active.contents) = 1
+        else
+            lock stageGate (fun () ->
+                let mutable ok = true
+
+                if staging.Length > 0 && stagingKind <> kind then
+                    ok <- flushStaging ()
+
+                if ok then
+                    stagingKind <- kind
+                    let newline = text.LastIndexOf '\n'
+
+                    if newline >= 0 then
+                        staging.Append(text.Substring(0, newline + 1)) |> ignore
+                        ok <- flushStaging ()
+
+                        if ok && newline + 1 < text.Length then
+                            staging.Append(text.Substring(newline + 1)) |> ignore
+                    else
+                        staging.Append text |> ignore
+
+                    if ok && staging.Length >= 16384 then
+                        ok <- flushStaging ()
+
+                ok)
+
+    /// Flush the persistent encoders, drain queued chunks, then run the terminal
+    /// frame under the same bounded wait. A stalled client is disconnected.
+    member _.Complete(writeTerminal: unit -> unit) =
+        if Interlocked.Exchange(&completed.contents, 1) <> 0 then
+            false
+        else
+            // Flush the encoders before closing the queue: a split surrogate
+            // pair only becomes a replacement here when no low surrogate follows.
+            lock stageGate (fun () -> flushStaging () |> ignore)
+            flushEncoder 18uy stdoutEncoder stdoutGate
+            flushEncoder 19uy stderrEncoder stderrGate
+            queue.CompleteAdding()
+
+            let deadline = Environment.TickCount64 + 30000L
+            let mutable lastBytes = Volatile.Read(&queuedBytes.contents)
+            let mutable lastProgress = Environment.TickCount64
+            let mutable drained = false
+            let mutable aborted = false
+
+            while not drained && not aborted && Environment.TickCount64 < deadline do
+                try
+                    drained <- sender.Wait 100
+                with _ ->
+                    aborted <- true
+
+                if not drained && not aborted then
+                    if Volatile.Read(&failed.contents) <> 0 then
+                        aborted <- true
+                    else
+                        let current = Volatile.Read(&queuedBytes.contents)
+
+                        if current <> lastBytes then
+                            lastBytes <- current
+                            lastProgress <- Environment.TickCount64
+                        elif Environment.TickCount64 - lastProgress > 2000L then
+                            aborted <- true
+
+            if not drained || aborted || Volatile.Read(&failed.contents) <> 0 then
+                try
+                    connection.Dispose()
+                with _ ->
+                    ()
+
+                false
+            else
+                try
+                    let terminal = Task.Run(Action writeTerminal)
+
+                    if terminal.Wait 2000 then
+                        true
+                    else
+                        try
+                            connection.Dispose()
+                        with _ ->
+                            ()
+
+                        false
+                with _ ->
+                    try
+                        connection.Dispose()
+                    with _ ->
+                        ()
+
+                    false

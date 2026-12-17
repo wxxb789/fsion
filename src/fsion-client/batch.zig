@@ -122,6 +122,21 @@ fn emitBatchOutcomeUnknown(id: ?[]const u8, elapsed_ms: f64, message: []const u8
     daemon.writeStdout(jbuf.slice());
 }
 
+fn probeConnection(conn: *Conn) bool {
+    var frame = protocol.buildGetStatusFrame(common.PROTOCOL_VERSION);
+    defer frame.deinit();
+    switch (daemon.sendAndReceiveImpl(conn, frame.slice(), 5000, .{ .allow_stdin = false })) {
+        .delivered => |delivery| {
+            defer protocol.freeDiagnostics(delivery.diags);
+            return switch (delivery.resp) {
+                .status => true,
+                else => false,
+            };
+        },
+        else => return false,
+    }
+}
+
 pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]const u8, endpoint: []const u8) i32 {
     var cached_env = Buf{};
     defer cached_env.deinit();
@@ -145,6 +160,11 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
     var reenabled_prelude: ?[]const u8 = null;
     var reenabled_error: ?[]const u8 = null;
     defer if (reenabled_prelude) |p| common.osFree(@constCast(p));
+    // Set after an item loses its connection. A newly connected socket may
+    // still belong to the dying generation on POSIX, so prove it answers a
+    // control request before sending a non-replayable frame.
+    var reconnect_probe = false;
+    var probe_attempts: usize = 0;
 
     var first_line = true;
     while (reader.nextLine()) |raw_line| {
@@ -301,9 +321,11 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
 
         // One replay of an ambiguous accepted request, plus reconnect attempts for a
         // write that never reached a live daemon. Non-replayable items never retry.
+        const item_replayable = item.replayable orelse !base_options.no_retry;
         var attempt: usize = 0;
+        probe_attempts = 0;
         var delivered = false;
-        while (attempt < 3 and !delivered) : (attempt += 1) {
+        while (attempt < 8 and !delivered) : (attempt += 1) {
             // Detect peer close on an idle reused connection before writing any
             // request bytes so mid-stream daemon stop/retirement reconnects
             // cleanly without ever duplicating an accepted request.
@@ -311,8 +333,6 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
                 conn.deinit();
                 conn_live = false;
             }
-            const reused_conn = conn_live;
-
             if (!conn_live) {
                 const raw: RawConn = blk: {
                     if (attempt == 0) {
@@ -346,22 +366,39 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
                     break;
                 };
                 conn_live = true;
+
+                if (reconnect_probe and !item_replayable) {
+                    if (probe_attempts >= 3) {
+                        const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - item_start_ns)) / 1_000_000.0;
+                        emitBatchError(item.id, elapsed_ms, "fsiond did not become ready after reconnect");
+                        delivered = true;
+                        break;
+                    }
+                    probe_attempts += 1;
+                    if (!probeConnection(&conn)) {
+                        conn.deinit();
+                        conn_live = false;
+                        daemon.sleepMs(50);
+                        continue;
+                    }
+                }
             }
 
             const delivery = daemon.sendAndReceiveImpl(&conn, frame.slice(), eff_timeout, .{ .allow_stdin = false });
             // Reconnect when a write left an incomplete frame (safe for every item) or
-            // when a reused keep-alive closed after a complete write but before any
-            // response frame (a replay only allowed for replayable items).
-            const retry_stale_eof = reused_conn and delivery == .eof_before_response;
-            const replayable = item.replayable orelse !base_options.no_retry;
+            // when a complete write was followed by EOF before any response frame
+            // (a replay only allowed for replayable items).
+            const ambiguous_eof = delivery == .eof_before_response;
+            const replayable = item_replayable;
             // A non-replayable item whose frame was fully written must not be replayed:
             // the daemon may have run its side effect before the connection died. A
             // .not_delivered write leaves an incomplete frame, which no daemon executes,
             // so it is safe to reconnect even for a non-replayable item.
-            if (delivery == .not_delivered or (retry_stale_eof and replayable)) {
+            if (delivery == .not_delivered or (ambiguous_eof and replayable)) {
                 conn.deinit();
                 conn_live = false;
-                const retryable = if (retry_stale_eof) attempt == 0 else attempt < 2;
+                reconnect_probe = true;
+                const retryable = if (ambiguous_eof) attempt == 0 else attempt < 2;
                 if (retryable) {
                     // Give a dying generation's pipe instance time to disappear.
                     daemon.sleepMs(50);
@@ -372,6 +409,12 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
                 // out of sync: never reuse this connection for the next item.
                 conn.deinit();
                 conn_live = false;
+            }
+
+            if (delivery == .no_response or delivery == .eof_before_response or delivery == .not_delivered) {
+                reconnect_probe = true;
+            } else if (delivery == .delivered) {
+                reconnect_probe = false;
             }
 
             const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - item_start_ns)) / 1_000_000.0;

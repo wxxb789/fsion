@@ -35,7 +35,8 @@ type ExecutionReport =
 [<NoComparison; NoEquality>]
 type RunStreamSink =
     { WriteStdout: string -> bool
-      WriteStderr: string -> bool }
+      WriteStderr: string -> bool
+      Complete: (unit -> unit) -> bool }
 
 [<NoComparison>]
 type SessionHostOptions =

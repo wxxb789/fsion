@@ -84,6 +84,121 @@ let private startsAt (text: string) (pos: int) (prefix: string) =
     pos + prefix.Length <= text.Length
     && String.CompareOrdinal(text, pos, prefix, 0, prefix.Length) = 0
 
+let private hexDigit (c: char) =
+    if c >= '0' && c <= '9' then int c - int '0'
+    elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
+    elif c >= 'A' && c <= 'F' then int c - int 'A' + 10
+    else -1
+
+let private tryHex (text: string) (start: int) (length: int) =
+    if start + length > text.Length then
+        None
+    else
+        let mutable value = 0
+        let mutable valid = true
+
+        for index in start .. start + length - 1 do
+            let digit = hexDigit text.[index]
+
+            if digit < 0 then
+                valid <- false
+            else
+                value <- value * 16 + digit
+
+        if valid then Some value else None
+
+let private tryDecimal (text: string) (start: int) =
+    if start + 3 > text.Length then
+        None
+    else
+        let mutable value = 0
+        let mutable valid = true
+
+        for index in start .. start + 2 do
+            let c = text.[index]
+
+            if c < '0' || c > '9' then valid <- false
+            else value <- value * 10 + (int c - int '0')
+
+        if valid && value <= 255 then Some value else None
+
+// Decode the escapes of a regular F# string literal (not verbatim/triple-quoted).
+let private decodeRegularString (text: string) (start: int) : (string * int) option =
+    let builder = StringBuilder()
+    let mutable index = start
+    let mutable closed = false
+    let mutable valid = true
+
+    while valid && not closed && index < text.Length do
+        let c = text.[index]
+
+        if c = '"' then
+            closed <- true
+            index <- index + 1
+        elif c <> '\\' then
+            builder.Append c |> ignore
+            index <- index + 1
+        elif index + 1 >= text.Length then
+            valid <- false
+        else
+            match text.[index + 1] with
+            | '"'
+            | '\\'
+            | '\'' ->
+                builder.Append text.[index + 1] |> ignore
+                index <- index + 2
+            | 'n' ->
+                builder.Append '\n' |> ignore
+                index <- index + 2
+            | 'r' ->
+                builder.Append '\r' |> ignore
+                index <- index + 2
+            | 't' ->
+                builder.Append '\t' |> ignore
+                index <- index + 2
+            | 'b' ->
+                builder.Append '\b' |> ignore
+                index <- index + 2
+            | 'a' ->
+                builder.Append '\a' |> ignore
+                index <- index + 2
+            | 'f' ->
+                builder.Append '\f' |> ignore
+                index <- index + 2
+            | 'v' ->
+                builder.Append '\v' |> ignore
+                index <- index + 2
+            | 'u' ->
+                match tryHex text (index + 2) 4 with
+                | Some value ->
+                    builder.Append(char value) |> ignore
+                    index <- index + 6
+                | None -> valid <- false
+            | 'U' ->
+                match tryHex text (index + 2) 8 with
+                | Some value when value <= 0x10FFFF &&
+                                  not (value >= 0xD800 && value <= 0xDFFF) ->
+                    builder.Append(Char.ConvertFromUtf32 value) |> ignore
+                    index <- index + 10
+                | _ -> valid <- false
+            | 'x' ->
+                match tryHex text (index + 2) 2 with
+                | Some value ->
+                    builder.Append(char value) |> ignore
+                    index <- index + 4
+                | None -> valid <- false
+            | digit when Char.IsDigit digit ->
+                match tryDecimal text (index + 1) with
+                | Some value ->
+                    builder.Append(char value) |> ignore
+                    index <- index + 4
+                | None -> valid <- false
+            | other ->
+                builder.Append other |> ignore
+                index <- index + 2
+
+    if valid && closed then Some(builder.ToString(), index) else None
+
 let private loadTargets (text: string) : string list =
     let targets = ResizeArray<string>()
 
@@ -135,26 +250,11 @@ let private loadTargets (text: string) : string list =
                         if builder.Length > 0 then targets.Add(builder.ToString())
                         pos <- index
                 elif rest.[pos] = '"' then
-                    let builder = StringBuilder()
-                    let mutable index = pos + 1
-                    let mutable closed = false
-
-                    while not closed && index < rest.Length do
-                        if rest.[index] = '\\' && index + 1 < rest.Length then
-                            builder.Append(rest.[index]).Append(rest.[index + 1]) |> ignore
-                            index <- index + 2
-                        elif rest.[index] = '"' then
-                            closed <- true
-                            index <- index + 1
-                        else
-                            builder.Append(rest.[index]) |> ignore
-                            index <- index + 1
-
-                    if not closed then
-                        stopped <- true
-                    else
-                        if builder.Length > 0 then targets.Add(builder.ToString())
-                        pos <- index
+                    match decodeRegularString rest (pos + 1) with
+                    | None -> stopped <- true
+                    | Some (value, next) ->
+                        if value.Length > 0 then targets.Add value
+                        pos <- next
                 else
                     stopped <- true
 

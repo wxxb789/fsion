@@ -142,6 +142,29 @@ let ``streamed partial stderr before exit matches dotnet fsi and json`` () =
         Assert.DoesNotContain("FSION-EXIT", fsionRun.Stdout + fsionRun.Stderr))
 
 [<Fact>]
+let ``streaming preserves a surrogate pair split across writes`` () =
+    withContext "stream-surrogate" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        writeFile
+            directory
+            "surrogate.fsx"
+            ("System.Console.Out.Write('\\uD83D')\n"
+             + "System.Console.Out.Write('\\uDE00')\n")
+
+        let fsionRun = context.Run([ "surrogate.fsx" ], timeoutMs = 180000)
+        let fsiRun = runFsi directory [ "surrogate.fsx" ] None
+        let jsonRun = context.Run([ "--json"; "surrogate.fsx" ], timeoutMs = 180000)
+        use document = JsonDocument.Parse jsonRun.Stdout
+        let jsonOut = document.RootElement.GetProperty("stdout").GetString()
+
+        Assert.Equal(0, fsionRun.ExitCode)
+        Assert.Equal("😀", fsionRun.Stdout)
+        Assert.Equal(fsiRun.Stdout, fsionRun.Stdout)
+        Assert.Equal(jsonOut, fsionRun.Stdout))
+
+[<Fact>]
 let ``json and batch keep one complete buffered result after v8 streaming`` () =
     withContext "stream-json" (fun context directory ->
         let warm = context.Run([ "warmup" ], timeoutMs = 240000)

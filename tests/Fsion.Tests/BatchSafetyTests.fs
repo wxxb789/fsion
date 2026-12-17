@@ -34,6 +34,9 @@ let private errorCategory (document: JsonDocument) =
     let mutable error = Unchecked.defaultof<JsonElement>
     if document.RootElement.TryGetProperty("error", &error) then error.GetString() else null
 
+let private assertNoError (document: JsonDocument) =
+    Assert.True(isNull (errorCategory document), document.RootElement.GetRawText())
+
 [<Fact>]
 let ``a non-replayable item killed after dispatch reports outcomeUnknown and executes exactly once`` () =
     withContext "batch-outcome-unknown" (fun context directory ->
@@ -62,6 +65,7 @@ let ``a non-replayable item killed after dispatch reports outcomeUnknown and exe
         Assert.Contains("not replayed", results.[1].RootElement.GetProperty("stderr").GetString())
 
         Assert.Equal("after", results.[2].RootElement.GetProperty("id").GetString())
+        assertNoError results.[2]
         Assert.Equal("CONTINUED", results.[2].RootElement.GetProperty("stdout").GetString().Trim())
 
         Assert.Equal(1, (File.ReadAllText counter).Length))
@@ -86,6 +90,7 @@ let ``the replayable default keeps the retry path instead of outcomeUnknown`` ()
         Assert.True(isNull (errorCategory results.[1]))
         Assert.DoesNotContain("not replayed", results.[1].RootElement.GetProperty("stderr").GetString())
         Assert.Equal("REPLAYED", results.[1].RootElement.GetProperty("stdout").GetString().Trim())
+        assertNoError results.[2]
         Assert.Equal("CONTINUED", results.[2].RootElement.GetProperty("stdout").GetString().Trim())
 
         let executions = (File.ReadAllText counter).Length
@@ -108,6 +113,7 @@ let ``batch --no-retry makes every item non-replayable without a per-item field`
 
         let results = documents batch.Stdout
         Assert.Equal("outcomeUnknown", errorCategory results.[1])
+        assertNoError results.[2]
         Assert.Equal("CONTINUED", results.[2].RootElement.GetProperty("stdout").GetString().Trim())
         Assert.Equal(1, (File.ReadAllText counter).Length))
 
@@ -128,6 +134,7 @@ let ``batch accepts --no-retry after the subcommand`` () =
 
         let results = documents batch.Stdout
         Assert.Equal("outcomeUnknown", errorCategory results.[1])
+        assertNoError results.[2]
         Assert.Equal("CONTINUED", results.[2].RootElement.GetProperty("stdout").GetString().Trim())
         Assert.Equal(1, (File.ReadAllText counter).Length))
 

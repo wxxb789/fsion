@@ -46,6 +46,20 @@ let private execute (directory: string) (source: string) =
           PreludePath = None
           NoPrelude = true; Defines = [||]; CheckOnly = false; StreamOutput = false }
 
+let private executeStreamingTimeout (directory: string) (source: string) (timeoutMs: int) =
+    Execute
+        { Mode = "eval"
+          Source = source
+          WorkingDirectory = directory
+          Args = [| "eval.fsx" |]
+          Environment = environmentSnapshot ()
+          IncludeDiagnostics = false
+          SessionId = None
+          Reset = false
+          TimeoutMs = timeoutMs
+          PreludePath = None
+          NoPrelude = true; Defines = [||]; CheckOnly = false; StreamOutput = true }
+
 let private expectExecuted (payload: byte[] option) (expected: string) =
     match payload with
     | None -> failwith "daemon closed the connection before the result"
@@ -243,6 +257,48 @@ let ``fsion batch reconnects and keeps serving when the daemon stops mid-stream`
         Assert.True(child.WaitForExit 120000, "fsion batch did not exit after stdin EOF")
         Assert.Equal(0, child.ExitCode)
         Assert.Equal("", stderrTask.Result.Trim()))
+
+[<Fact>]
+let ``a stalled stream consumer cannot block timeout retirement or replacement`` () =
+    withContext "stream-backpressure" (fun context directory ->
+        let logPath = Path.Combine(directory, "backpressure.log")
+        let logEnv = [ "FSIOND_LOG", logPath ]
+        let warm = context.Run([ "warmup" ], timeoutMs = 120000, extraEnv = logEnv)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+        let oldPid = context.DaemonPid(extraEnv = logEnv)
+        Assert.True(oldPid.IsSome)
+
+        use connection = connectEndpoint (endpointNameOf context)
+
+        sendRequest
+            connection
+            (executeStreamingTimeout directory "while true do System.Console.Out.Write (System.String('x', 65536))" 800)
+
+        // Never read from this connection: the server must bound its chunk
+        // queue, enforce the timeout, retire the wedged generation, and remain
+        // able to serve a replacement.
+        let retirementDeadline = DateTime.UtcNow.AddSeconds 15.0
+        let mutable retired = false
+
+        while not retired && DateTime.UtcNow < retirementDeadline do
+            let pid = context.DaemonPid(extraEnv = logEnv)
+            retired <- pid <> oldPid
+            if not retired then Thread.Sleep 250
+
+        if not retired then
+            let log = if File.Exists logPath then File.ReadAllText logPath else ""
+            failwithf "the wedged generation was not replaced before the deadline\n%s" log
+
+        let stopwatch = Stopwatch.StartNew()
+        let recovered = context.Run([ "-e"; "printfn \"RECOVERED\"" ], timeoutMs = 60000, extraEnv = logEnv)
+        stopwatch.Stop()
+
+        if recovered.ExitCode <> 0 then
+            let log = if File.Exists logPath then File.ReadAllText logPath else ""
+            failwithf "recovery failed: %s\n%s" recovered.Stderr log
+
+        Assert.Equal("RECOVERED", recovered.Stdout.Trim())
+        Assert.True(stopwatch.Elapsed.TotalSeconds < 30.0, "recovery waited on a stalled stream"))
 
 [<Fact>]
 let ``concurrent cold start spawns exactly one daemon through the autostart lock`` () =

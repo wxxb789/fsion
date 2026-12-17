@@ -65,6 +65,7 @@ type RunTextWriter() as this =
     let mutable normalizer: (string -> string) option = None
     let mutable stopped = false
     let mutable lastStreamed = '\n'
+    let streamingBufferLimit = 8 * 1024 * 1024
 
     let emit (text: string) =
         if text.Length > 0 && not stopped then
@@ -112,6 +113,31 @@ type RunTextWriter() as this =
         else
             pending.Append text |> ignore
             pump ()
+
+    // Streaming already delivered the bytes. Keep a bounded copy only for the
+    // diagnostic/truncation helpers so a runaway producer cannot exhaust memory
+    // while the timeout/retirement path is trying to report.
+    let appendInnerText (text: string) =
+        if sink.IsNone then
+            inner.Write text
+        else
+            let remaining = streamingBufferLimit - inner.GetStringBuilder().Length
+
+            if remaining > 0 then
+                inner.Write(text, 0, min text.Length remaining)
+
+    let appendInnerChar (value: char) =
+        if sink.IsNone || inner.GetStringBuilder().Length < streamingBufferLimit then
+            inner.Write value
+
+    let appendInnerChars (buffer: char[], index: int, count: int) =
+        if sink.IsNone then
+            inner.Write(buffer, index, count)
+        else
+            let remaining = streamingBufferLimit - inner.GetStringBuilder().Length
+
+            if remaining > 0 then
+                inner.Write(buffer, index, min count remaining)
 
     let writeCore (appendInner: unit -> unit) (appendBuffered: unit -> unit) =
         lock gate (fun () ->
@@ -176,16 +202,16 @@ type RunTextWriter() as this =
 
     override _.Write(value: char) =
         writeCore
-            (fun () -> inner.Write value)
+            (fun () -> appendInnerChar value)
             (fun () -> pending.Append(value) |> ignore; pump ())
 
     override _.Write(value: string) =
         if not (isNull value) then
-            writeCore (fun () -> inner.Write value) (fun () -> appendPending value)
+            writeCore (fun () -> appendInnerText value) (fun () -> appendPending value)
 
     override _.Write(buffer: char[], index: int, count: int) =
         writeCore
-            (fun () -> inner.Write(buffer, index, count))
+            (fun () -> appendInnerChars(buffer, index, count))
             (fun () -> pending.Append(buffer, index, count) |> ignore; pump ())
 
     override _.WriteLine(value: string) = this.Write(value + inner.NewLine)

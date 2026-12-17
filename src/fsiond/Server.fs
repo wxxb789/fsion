@@ -12,6 +12,7 @@ open Fsion.Ipc
 open Fsion.Protocol
 open Fsiond.Prelude
 open Fsiond.SessionHost
+open Fsiond.StreamSink
 
 [<NoComparison>]
 type Options =
@@ -322,50 +323,26 @@ let private handleConnection
             if not request.StreamOutput then
                 None
             else
-                let utf8 = UTF8Encoding(false)
-                let mutable active = true
+                let writeChunk (kind: byte) (segment: ArraySegment<byte>) =
+                    lock sendGate (fun () ->
+                        if kind = 18uy then
+                            sendStdoutChunk connection segment
+                        else
+                            sendStderrChunk connection segment)
 
-                let send (kind: byte) (text: string) : bool =
-                    if not active || String.IsNullOrEmpty text then
-                        active
-                    else
-                        let count = utf8.GetByteCount text
-                        let bytes = ArrayPool<byte>.Shared.Rent count
-
-                        try
-                            try
-                                utf8.GetBytes(text, 0, text.Length, bytes, 0) |> ignore
-                                let mutable offset = 0
-
-                                while offset < count do
-                                    let mutable take = min 65536 (count - offset)
-
-                                    // Never split a UTF-8 continuation from its lead byte.
-                                    while (offset + take < count && take > 1 && (bytes.[offset + take] &&& 0xC0uy) = 0x80uy) do
-                                        take <- take - 1
-
-                                    let segment = ArraySegment<byte>(bytes, offset, take)
-
-                                    lock sendGate (fun () ->
-                                        if kind = 18uy then
-                                            sendStdoutChunk connection segment
-                                        else
-                                            sendStderrChunk connection segment)
-
-                                    offset <- offset + take
-
-                                true
-                            with
-                            | :? IOException
-                            | :? ObjectDisposedException ->
-                                active <- false
-                                false
-                        finally
-                            ArrayPool<byte>.Shared.Return bytes
+                let sender =
+                    new StreamSender(
+                        connection,
+                        writeChunk,
+                        16384,
+                        32 * 1024 * 1024,
+                        fun message -> Log.error options.LogPath message
+                    )
 
                 Some
-                    { WriteStdout = send 18uy
-                      WriteStderr = send 19uy }
+                    { WriteStdout = fun text -> sender.Submit(18uy, text)
+                      WriteStderr = fun text -> sender.Submit(19uy, text)
+                      Complete = fun writeTerminal -> sender.Complete writeTerminal }
 
         try
             let started = Stopwatch.GetTimestamp()
@@ -400,15 +377,20 @@ let private handleConnection
 
                 clearExecuteState ()
 
-                lock sendGate (fun () ->
-                    sendResponse
-                        connection
-                        (Executed
-                            { ExitCode = report.Outcome.ExitCode
-                              StandardOut = report.Outcome.StandardOut
-                              StandardError = report.Outcome.StandardError
-                              Diagnostics = report.Outcome.Diagnostics
-                              TimedOut = report.Outcome.TimedOut }))
+                let sendExecuted () =
+                    lock sendGate (fun () ->
+                        sendResponse
+                            connection
+                            (Executed
+                                { ExitCode = report.Outcome.ExitCode
+                                  StandardOut = report.Outcome.StandardOut
+                                  StandardError = report.Outcome.StandardError
+                                  Diagnostics = report.Outcome.Diagnostics
+                                  TimedOut = report.Outcome.TimedOut }))
+
+                match streamSink with
+                | Some sink -> sink.Complete sendExecuted |> ignore
+                | None -> sendExecuted ()
 
                 logExecuted ()
 

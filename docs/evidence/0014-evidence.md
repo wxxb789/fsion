@@ -86,10 +86,14 @@ terminal `Executed` carries diagnostics, exit code and only the unstreamed remai
   characters in one `Console.Out.Write`; asserts exact length and prefix.
 - `streamed short scripts match dotnet fsi byte for byte and preserve exit codes` compares stdout,
   stderr and `exit 7` against `dotnet fsi`.
+- `streamed partial stderr before exit matches dotnet fsi and json` runs `eprintf "bye"; exit 2`
+  and requires the streamed stderr bytes (`bye`) and exit code to match both `dotnet fsi` and
+  `--json`.
 - `json and batch keep one complete buffered result after v8 streaming` asserts `--json` fields and
   one NDJSON batch document.
 - `streaming timeout prints the timeout message exactly once` runs a runaway stderr loop with
-  `--timeout 500` and requires exactly one `fsion: script timed out after 500 ms` line.
+  `--timeout 1500` after a partial line (`working...`), requires exactly one
+  `fsion: script timed out after 1500 ms` line, and compares the bytes to the `--json` stderr.
 - `streamed check stderr matches the buffered json stderr including the full path` compares plain
   `--check` stderr to the `--check --json` document's `stderr` and requires the full script path.
 - `stdout and stderr stay interleaved in program order` reads two timed stdout lines and the
@@ -165,9 +169,10 @@ the writable `TcConfigBuilder.tryGetMetadataSnapshot*` fields, `FsiInteractionPr
 `AsyncLocal` clearers. `Program.main` parses options first, then calls
 `assertReflectionCanary ()` before installing Ambient or opening the endpoint; a failure is written
 through the configured `--log`/`FSIOND_LOG` path (or stderr) with the handle names and exits 1, so
-it is visible instead of an opaque 30 s client start timeout. `Fsion.Tests.RuntimeGuardsTests`
-asserts an empty failure list and a non-throwing startup assertion; it runs under both target
-frameworks in the gate.
+the named failure is visible when that log is inspected or stderr is attached. A detached client
+still waits for the endpoint and can report the opaque start timeout when no log path is checked.
+`Fsion.Tests.RuntimeGuardsTests` asserts an empty failure list and a non-throwing startup
+assertion; it runs under both target frameworks in the gate.
 
 `Fsion.Tests.NugetCacheTests.native assets survive cold restore and warm cache-hit resolution`
 packs a local `.nupkg` whose `runtimes/<host-rid>/native/` carries the host runtime's native
@@ -196,13 +201,13 @@ the local `dist/src/cli.js`):
 
 | Step | Result |
 |---|---|
-| reactor: TLC | PASS, 110,576,011 generated / 15,699,705 distinct, depth 45 (249.11 s) |
-| reactor: observations | PASS, 11 witnesses (72.80 s) |
-| reactor: mutations | PASS, 9 counterexamples (320.76 s) |
-| endpoint: TLC | PASS, 2,810,145 generated / 1,891,959 distinct, depth 46 (41.95 s) |
-| endpoint: observations | PASS, 32 witnesses (147.12 s) |
-| endpoint: mutations | PASS, 22 counterexamples (83.17 s), including `batch-non-replayable-retry`, `stream-chunk-bound` and `stream-terminal-state` |
-| conformance | PASS (218.57 s), real `Fsion.Protocol`/`Server`/`SessionHost`/IPC tests on net10.0 and net11.0 against the generated ITF traces |
+| reactor: TLC | PASS, 110,576,011 generated / 15,699,705 distinct, depth 45 (253.36 s) |
+| reactor: observations | PASS, 11 witnesses (70.09 s) |
+| reactor: mutations | PASS, 9 counterexamples (285.80 s) |
+| endpoint: TLC | PASS, 2,810,145 generated / 1,891,959 distinct, depth 46 (28.78 s) |
+| endpoint: observations | PASS, 32 witnesses (122.01 s) |
+| endpoint: mutations | PASS, 22 counterexamples (80.79 s), including `batch-non-replayable-retry`, `stream-chunk-bound` and `stream-terminal-state` |
+| conformance | PASS (218.39 s), real `Fsion.Protocol`/`Server`/`SessionHost`/IPC tests on net10.0 and net11.0 against the generated ITF traces |
 | hygiene | PASS, no `_apalache-out` in the repository |
 
 The endpoint trace count moved from 31 to 32 and all checked-in endpoint ITF fixtures were
@@ -210,7 +215,7 @@ regenerated with `batchPolicy` plus the streaming fields. `FormalEndpointReplayT
 missing field, validates every state against `batchOutcomeSound`/`streamSound`, and requires the
 `batch-outcome-unknown` witness in both TFMs.
 
-The complete formal command took **1147.37 s (19.1 min)**; `FORMAL: PASS` with `11 steps, 0
+The complete formal command took **1073.61 s (17.9 min)**; `FORMAL: PASS` with `11 steps, 0
 failed`. An earlier run hit the per-mutation 180 s timeout in the unchanged reactor model while a
 killed verification process's JVM was still competing for CPU; after the process tree was clean,
 the recorded run passed all 9 reactor and 22 endpoint mutants. That earlier run also exposed a
@@ -220,21 +225,21 @@ recorded pass.
 ## 7. Gate, package and hygiene commands
 
 - `dotnet fsi build.fsx -- gate --framework net11.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 17.73 s; Zig client 2.79 s; product tests **228 passed / 0 failed**
-  (17 m 5 s); harness tests **162 passed / 0 failed** (57.41 s); LF `206 tracked and 208
+  (8/8 checks): build 22.71 s; Zig client 3.80 s; product tests **229 passed / 0 failed**
+  (17 m 36 s); harness tests **162 passed / 0 failed** (67.68 s); LF `208 tracked and 208
   non-ignored files clean`; lockfile-hygiene clean; `91 source file(s) <= 1000 LOC`; secrets clean.
 - `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8 checks): build 3.32 s; Zig client 2.72 s; product tests **228 passed / 0 failed**
-  (17 m 29 s); harness tests **162 passed / 0 failed** (44.90 s); the same LF and LOC checks passed.
+  (8/8 checks): build 3.52 s; Zig client 2.91 s; product tests **229 passed / 0 failed**
+  (16 m 31 s); harness tests **162 passed / 0 failed** (60.29 s); the same LF and LOC checks passed.
 - `dotnet fsi build.fsx -- package --framework net10.0`: **PACKAGE OK** (`win-x64`, net10.0;
   ReadyToRun publish, zero-CRT client, archive extract smoke from an unrelated `cwd` with
   `FSIOND_PATH` unset). Warmup, script file/helpers/`__SOURCE_DIRECTORY__`, exit 7 passthrough,
   `--json` diagnostics, `--check` plain/`--json`, `daemon status --json` (protocol 8, build
-  `p8-net10.0-51972f97`), `doctor --json`, and stop/status-after-stop all passed. Archive:
+  `p8-net10.0-3e89b425`), `doctor --json`, and stop/status-after-stop all passed. Archive:
   `artifacts/package/fsion-win-x64-net10.0.zip` (20.5 MB, bundle 46.2 MB). The NuGet package smoke
   was skipped as designed (`FSION_PACKAGE_NUGET_SMOKE` unset).
 - `fsion build.fsx -- gate --framework net10.0 --filter "FullyQualifiedName~StreamingTests"`:
-  **GATE PASS** (8/8 checks; 7 streaming product tests, 162 harness tests). The outer `fsion`
+  **GATE PASS** (8/8 checks; 8 streaming product tests, 162 harness tests). The outer `fsion`
   and `fsiond` were copied outside the repository so the nested gate could replace its build
   outputs. Client stdout showed the child `dotnet build` restore/compile lines live (`Fsion.Protocol
   -> ...`, `Fsion.Tests -> ...`, `Build succeeded`) before the nested gate printed its PASS lines,
@@ -260,6 +265,10 @@ recorded pass.
 | P2-11 Native Assets | Windows candidate list includes `System.IO.Compression.Native.dll`; the focused test passed with `load=true` cold and warm. |
 | P2-13 weak tests | replayable path asserts `REPLAYED` and exactly two executions; streaming timeout/check-parity/interleaving and disconnect-retirement tests were added. |
 | S1-S14 | implemented in the simplify commit: direct frame writes/reads, unified chunk codec, pooled UTF-8 encoding, extracted `RunTextWriter.fs`, single normalizer policy, explicit suffix, unified retry condition, `new LazyPullReader`, daemon options struct, model reset helper and duplicate assertion removal. |
+| R2-1 partial stderr before exit | a marker hit flushes the normalized pre-marker pending text, so `eprintf "bye"; exit 2` streams `bye`; parity with `dotnet fsi` and `--json` is tested. |
+| R2-2 Windows timeout boundary | `SessionHost` stores the bare terminal message and `boundary` alone inserts one `Environment.NewLine`; the partial-line timeout test compares streamed bytes to `--json`. |
+| R2-3 canary visibility | evidence/contract now state that the named failure is visible in `--log`/`FSIOND_LOG` or attached stderr, while a detached client can still observe the endpoint start timeout. |
+| R2-4 unknown-key leak | `parseBatchLine` returns an owned `Buf` for the dynamic unknown-key error; `batch.zig` frees it after emitting the per-item error. |
 
 ## 9. Caveats
 

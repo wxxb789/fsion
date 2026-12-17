@@ -199,6 +199,8 @@ pub const BatchItem = struct {
 pub const BatchParseResult = union(enum) {
     ok: BatchItem,
     err: []const u8,
+    /// Heap-backed error text owned by the caller, which must free it.
+    owned_err: Buf,
 };
 
 const Parser = struct {
@@ -643,7 +645,7 @@ pub fn parseBatchLine(line: []const u8) BatchParseResult {
                 unknown.bytes("unknown batch field: ");
                 unknown.bytes(key);
                 item.deinit();
-                return .{ .err = unknown.slice() };
+                return .{ .owned_err = unknown };
             }
 
             const next = p.peek() orelse {

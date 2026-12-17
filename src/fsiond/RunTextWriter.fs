@@ -103,7 +103,10 @@ type RunTextWriter() as this =
             if found > 0 then
                 pending.Append(text.Substring(0, found)) |> ignore
 
-            pump ()
+            // The run is ending: flush the held partial line too, matching
+            // CompleteStreaming (pump alone would discard it on Windows).
+            let before = pending.ToString()
+            emit (match normalizer with Some transform -> mapLines transform before | None -> before)
             stopped <- true
             pending.Clear() |> ignore
         else
@@ -142,8 +145,8 @@ type RunTextWriter() as this =
                 if not (String.Equals(text, normalized, StringComparison.Ordinal)) then
                     builder.Clear().Append normalized |> ignore)
 
-    /// Stream every subsequent write through `write`; the exit marker and the
-    /// trailing partial line (when `normalizer` is given) are never emitted.
+    /// Stream every subsequent write through `write`; the exit marker is never
+    /// emitted, while the partial line before it is flushed when the run ends.
     /// `write` returns false after a transport failure, permanently detaching it.
     member _.EnableStreaming(write: string -> bool, exitMarker: string, lineNormalizer: (string -> string) option) =
         lock gate (fun () ->

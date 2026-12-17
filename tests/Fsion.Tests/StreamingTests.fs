@@ -117,6 +117,31 @@ let ``streamed short scripts match dotnet fsi byte for byte and preserve exit co
         Assert.DoesNotContain("FSION-EXIT", fsionRun.Stdout + fsionRun.Stderr))
 
 [<Fact>]
+let ``streamed partial stderr before exit matches dotnet fsi and json`` () =
+    withContext "stream-exit-partial" (fun context directory ->
+        let warm = context.Run([ "warmup" ], timeoutMs = 240000)
+        Assert.True(warm.ExitCode = 0, warm.Stderr)
+
+        writeFile
+            directory
+            "exit-partial.fsx"
+            ("eprintf \"bye\"\n"
+             + "exit 2\n")
+
+        let fsionRun = context.Run([ "exit-partial.fsx" ], timeoutMs = 180000)
+        let fsiRun = runFsi directory [ "exit-partial.fsx" ] None
+        let jsonRun = context.Run([ "--json"; "exit-partial.fsx" ], timeoutMs = 180000)
+        use document = JsonDocument.Parse jsonRun.Stdout
+        let jsonError = document.RootElement.GetProperty("stderr").GetString()
+
+        Assert.Equal(2, fsionRun.ExitCode)
+        Assert.Equal(fsiRun.ExitCode, fsionRun.ExitCode)
+        Assert.Equal("bye", fsionRun.Stderr)
+        Assert.Equal(fsiRun.Stderr, fsionRun.Stderr)
+        Assert.Equal(jsonError, fsionRun.Stderr)
+        Assert.DoesNotContain("FSION-EXIT", fsionRun.Stdout + fsionRun.Stderr))
+
+[<Fact>]
 let ``json and batch keep one complete buffered result after v8 streaming`` () =
     withContext "stream-json" (fun context directory ->
         let warm = context.Run([ "warmup" ], timeoutMs = 240000)
@@ -142,16 +167,30 @@ let ``streaming timeout prints the timeout message exactly once`` () =
         let warm = context.Run([ "warmup" ], timeoutMs = 240000)
         Assert.True(warm.ExitCode = 0, warm.Stderr)
 
+        let code = "eprintf \"working...\"; while true do ()"
+
         let result =
             context.Run(
-                [ "--timeout"; "500"; "-e"; "while true do eprintfn \"tick\"" ],
+                [ "--timeout"; "1500"; "-e"; code ],
                 timeoutMs = 60000
             )
 
+        let jsonRun =
+            context.Run(
+                [ "--timeout"; "1500"; "--json"; "-e"; code ],
+                timeoutMs = 60000
+            )
+
+        use document = JsonDocument.Parse jsonRun.Stdout
+        let jsonError = document.RootElement.GetProperty("stderr").GetString()
+
         Assert.Equal(124, result.ExitCode)
+        Assert.Equal(124, jsonRun.ExitCode)
         let count = result.Stderr.Split("script timed out", StringSplitOptions.None).Length - 1
         Assert.Equal(1, count)
-        Assert.Contains("fsion: script timed out after 500 ms", result.Stderr))
+        Assert.Contains("fsion: script timed out after 1500 ms", result.Stderr)
+        Assert.Equal(jsonError, result.Stderr)
+        Assert.DoesNotContain("working...\r\n\r\nfsion:", result.Stderr))
 
 [<Fact>]
 let ``streamed check stderr matches the buffered json stderr including the full path`` () =

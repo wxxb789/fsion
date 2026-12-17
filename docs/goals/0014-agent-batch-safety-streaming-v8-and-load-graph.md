@@ -101,7 +101,8 @@ budget, public semantics, repository gate, archived contracts, and historical ev
   `conditionalDefines` property, `typeCheckOnly` property, `implicitIncludeDir` property,
   `tryGetMetadataSnapshot*` fields, `checker` field and `FxResolver.ClearStaticCaches`) and asserts
   non-null plus the expected type/writability. The daemon runs it after options/log parsing at
-  startup (fail closed through the log file or stderr with the exact handle names) and a dedicated
+  startup, writes the exact failing handle names to `--log`/`FSIOND_LOG` (and stderr when attached)
+  and exits 1; a detached client can still time out unless that log path is inspected. A dedicated
   unit test runs it on both `net10.0` and `net11.0`.
 - `NugetCacheTests` gains a 3-OS black-box integration test that packs a local `.nupkg` containing
   `runtimes/<rid>/native/` assets, restores it cold and warm, and verifies the native asset path
@@ -188,6 +189,7 @@ are additive. It requires no tag, push, or release publication to be accepted.
 
 ## Completion
 
-Phase 1 implementation complete. Gate `net10.0` and `net11.0` each passed 228 product tests and
+Phase 1 implementation complete. Gate `net10.0` and `net11.0` each passed 229 product tests and
 162 harness tests; formal verification passed TLC, 32 endpoint witnesses, 22 endpoint mutants and
-dual-TFM conformance; the package smoke passed. Independent Stage 4 review and merge are pending.
+dual-TFM conformance; the package smoke passed. Round 2 review is complete; PR creation and merge
+are pending.

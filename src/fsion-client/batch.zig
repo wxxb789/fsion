@@ -164,6 +164,12 @@ pub fn run(env_block: EnvSlice, base_options: cli.Options, base_prelude: ?[]cons
                 emitBatchError(null, elapsed_ms, msg);
                 continue;
             },
+            .owned_err => |owned| {
+                defer common.osFree(owned.data);
+                const elapsed_ms: f64 = @as(f64, @floatFromInt(daemon.nowNs() - item_start_ns)) / 1_000_000.0;
+                emitBatchError(null, elapsed_ms, owned.slice());
+                continue;
+            },
             .ok => |v| v,
         };
         defer item.deinit();

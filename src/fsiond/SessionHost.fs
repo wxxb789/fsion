@@ -595,7 +595,7 @@ type SessionHost(options: SessionHostOptions) =
                 let appended = appendMessage outcome.StandardError message
 
                 if outWriter.StreamingStarted then
-                    unstreamedErr.Value <- appended.Substring(outcome.StandardError.Length)
+                    unstreamedErr.Value <- message
 
                 { outcome with
                     ExitCode = TimeoutExitCode
@@ -620,7 +620,9 @@ type SessionHost(options: SessionHostOptions) =
                     let boundary (suffix: string) (writer: RunTextWriter) =
                         if
                             suffix.Length > 0
+                            && not (suffix.StartsWith(Environment.NewLine, StringComparison.Ordinal))
                             && suffix.[0] <> '\n'
+                            && suffix.[0] <> '\r'
                             && writer.LastStreamedChar <> '\n'
                         then
                             Environment.NewLine + suffix
@@ -689,7 +691,7 @@ type SessionHost(options: SessionHostOptions) =
                         let appended = appendMessage baseError message
 
                         if outWriter.StreamingStarted then
-                            unstreamedErr.Value <- appended.Substring(baseError.Length)
+                            unstreamedErr.Value <- message
 
                         { Outcome =
                             finalizeOutcome
@@ -706,7 +708,7 @@ type SessionHost(options: SessionHostOptions) =
                     let appended = appendMessage baseError message
 
                     if outWriter.StreamingStarted then
-                        unstreamedErr.Value <- appended.Substring(baseError.Length)
+                        unstreamedErr.Value <- message
 
                     { Outcome =
                         finalizeOutcome

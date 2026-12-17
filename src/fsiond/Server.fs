@@ -666,7 +666,9 @@ let run (options: Options) (startListener: unit -> IListener) (releaseOwnership:
                   PoolSize = options.PoolSize
                   IdleTtlMinutes = options.IdleTtlMinutes
                   SessionTtlMinutes = options.SessionTtlMinutes
-                  GenerationId = generationId }
+                  GenerationId = generationId
+                  WarmTarget = session.WarmTarget
+                  WarmMax = session.WarmMax }
           Metrics = fun () -> session.Metrics ()
           Retire = retire
           Respawn = respawn

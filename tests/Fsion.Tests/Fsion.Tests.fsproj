@@ -11,6 +11,7 @@
     <Compile Include="FaultTests.fs" />
     <Compile Include="HygieneTests.fs" />
     <Compile Include="IsolationTests.fs" />
+    <Compile Include="AdaptivePoolTests.fs" />
     <Compile Include="JsonTests.fs" />
     <Compile Include="BatchTests.fs" />
     <Compile Include="BatchSafetyTests.fs" />

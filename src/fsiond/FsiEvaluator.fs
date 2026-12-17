@@ -130,13 +130,9 @@ type PreparedSource =
       LoadedText: string option
       Rewritten: (string * string) option
       ManagedAssemblies: string list
-      StderrNormalizer: (string -> string) option }
+      StderrNormalizer: DiagnosticNormalizer option }
 
 exception PreludeEvaluationFailure of attemptedTag: Prelude.Tag * inner: exn
-
-let stripExitMarker (marker: string) (text: string) =
-    let idx = text.IndexOf(marker, StringComparison.Ordinal)
-    if idx >= 0 then text.Substring(0, idx) else text
 
 let private severityText (severity: FSharpDiagnosticSeverity) =
     match severity with
@@ -209,8 +205,13 @@ let internal splitInteractions (defines: string[]) (source: string) (scriptName:
             if forceEmit || chunks.Count = 0 || body.Trim().Length > 0 || chunkOpenIfs > 0 then
                 let hasCodeOnFirstLine =
                     let nl = body.IndexOf '\n'
-                    let firstLine = if nl >= 0 then body.Substring(0, nl) else body
-                    firstLine.Trim().Length > 0
+                    let limit = if nl >= 0 then nl else body.Length
+                    let mutable index = 0
+
+                    while index < limit && Char.IsWhiteSpace body.[index] do
+                        index <- index + 1
+
+                    index < limit
 
                 let colPrefix =
                     if chunkStartCols > 0 && hasCodeOnFirstLine then
@@ -251,11 +252,11 @@ let internal splitInteractions (defines: string[]) (source: string) (scriptName:
                     | "COMMENT"
                     | "INACTIVECODE" -> ()
                     | "HASH_IF" ->
-                        let slice = lineText.Substring tok.LeftColumn
+                        let slice = lineText.AsSpan(tok.LeftColumn)
 
-                        if slice.StartsWith("#if", StringComparison.Ordinal) then
+                        if slice.StartsWith("#if".AsSpan(), StringComparison.Ordinal) then
                             hashIfDepth <- hashIfDepth + 1
-                        elif slice.StartsWith("#endif", StringComparison.Ordinal) then
+                        elif slice.StartsWith("#endif".AsSpan(), StringComparison.Ordinal) then
                             hashIfDepth <- max 0 (hashIfDepth - 1)
                     | "INTERP_STRING_BEGIN_PART" ->
                         chunkHasNonWs <- true
@@ -570,15 +571,12 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
 
     let fileName = Path.GetFileName sourcePath
 
-    let stdinFix (line: string) =
-        line.Replace("stdin(1,1): error FS0078", "stdin(0,1): error FS0078")
-
     // `dotnet fsi` strips the directory from diagnostic headers on Windows only
     // when it actually runs the file. `--check` keeps the compiler's full path so
     // plain and --json check output stay byte-identical.
     let stderrNormalizer =
         if request.Mode = "file" && not sourceExists then
-            Some stdinFix
+            Some DiagnosticNormalizer.StdinFs0078
         elif
             not request.CheckOnly
             && request.Mode = "file"
@@ -586,7 +584,7 @@ let prepareExecution (logPath: string option) (checker: FSharpChecker) (request:
             && OperatingSystem.IsWindows()
             && not (String.Equals(sourcePath, fileName, StringComparison.Ordinal))
         then
-            Some(fun line -> stdinFix (normalizeDiagnosticLine sourcePath fileName line))
+            Some(DiagnosticNormalizer.WindowsPath(sourcePath, fileName))
         else
             None
 
@@ -689,14 +687,11 @@ let evaluate
                 // FCS `EvalInteraction` returns without throwing on syntax/indentation errors (printing
                 // `): error FSxxxx:` without emitting any CLR types), whereas warning-only empty/stray-`;`
                 // interactions print only `warning FSxxxx:` and must stay exit 0.
-                if errWriter.SafeLength() > errLenBefore then
-                    let errAfter = errWriter.SafeText()
-
-                    if
-                        errAfter.IndexOf("): error FS", errLenBefore, StringComparison.Ordinal) >= 0
-                        && emittedTypeCount () = typesBeforeCurrentEval
-                    then
-                        raise (FsiCompilationException("compile error", None))
+                if
+                    errWriter.SafeContainsFrom(errLenBefore, "): error FS")
+                    && emittedTypeCount () = typesBeforeCurrentEval
+                then
+                    raise (FsiCompilationException("compile error", None))
         finally
             if mayMutateCompilerDirectory code then
                 claimed.CompilerDirectory <- ""
@@ -775,17 +770,8 @@ let evaluate
 
     let applyExitIfTriggered () =
         if claimed.ExitedProperty.Value.GetValue state :?> bool then
-            let outText = outWriter.SafeText()
-            let outIdx = outText.IndexOf(claimed.ExitMarker, StringComparison.Ordinal)
-
-            if outIdx >= 0 then
-                outWriter.TruncateAt outIdx
-
-            let errText = errWriter.SafeText()
-            let errIdx = errText.IndexOf(claimed.ExitMarker, StringComparison.Ordinal)
-
-            if errIdx >= 0 then
-                errWriter.TruncateAt errIdx
+            outWriter.TruncateBeforeMarker claimed.ExitMarker |> ignore
+            errWriter.TruncateBeforeMarker claimed.ExitMarker |> ignore
 
             Some(claimed.ExitCodeProperty.Value.GetValue state :?> int, [||])
         else

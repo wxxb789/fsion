@@ -36,6 +36,8 @@ pub const StatusInfo = struct {
     idle_ttl_minutes: f64,
     session_ttl_minutes: f64,
     generation_id: []const u8,
+    warm_target: i32,
+    warm_max: i32,
 };
 
 pub const Response = union(enum) {
@@ -108,6 +110,9 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
         var idle_ttl: f64 = 0.0;
         var session_ttl: f64 = 0.0;
         var gen_id: []const u8 = "";
+        var warm_target: i32 = 0;
+        var warm_max: i32 = 0;
+        var has_warm_target = false;
         if (off < body.len) {
             proto_ver = common.rdI32(body, &off) orelse return .invalid;
             tfm = utf8Field(body, &off) orelse return .invalid;
@@ -118,6 +123,15 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
             if (off < body.len) {
                 gen_id = utf8Field(body, &off) orelse return .invalid;
             }
+            if (off < body.len) {
+                has_warm_target = true;
+                warm_target = common.rdI32(body, &off) orelse return .invalid;
+                warm_max = if (off < body.len) (common.rdI32(body, &off) orelse return .invalid) else warm_target;
+            }
+        }
+        if (!has_warm_target) {
+            warm_target = pool_size;
+            warm_max = pool_size;
         }
         if (off != body.len) return .invalid;
         return .{ .status = .{
@@ -134,6 +148,8 @@ pub fn parseResponse(body: []const u8, diag_alloc_out: *[]Diagnostic) Response {
             .idle_ttl_minutes = idle_ttl,
             .session_ttl_minutes = session_ttl,
             .generation_id = gen_id,
+            .warm_target = warm_target,
+            .warm_max = warm_max,
         } };
     }
     if (kind == 13) {

@@ -22,7 +22,8 @@ module reactor {
   pure val DONE_ABORTED = 12 pure val DONE_INVALID_CWD = 13 pure val DONE_NESTED = 14
   pure val CLAIM_WAIT = 15
   pure val BUDGET_INF = 0  pure val BUDGET_FULL = 1 pure val BUDGET_SHARED = 2
-  pure val TARGET_WARM = 2 pure val MAX_SESSIONS = 4
+  pure val MIN_WARM = 1 pure val MAX_WARM = 2 pure val TARGET_WARM = MAX_WARM
+  pure val MAX_SESSIONS = 4
 
   pure def turns: Set[int] = 0.to(TURN_COUNT - 1)
 
@@ -36,7 +37,7 @@ module reactor {
     queue: List[int], wedged: int, status: int -> int, token: int -> int, budget: int -> int,
     namedGate: int, namedSaved: int, attached: int, namedClaim: int,
     creationGate: int, publishing: int, replenisher: int, creationStale: int,
-    warm: int, sessionsCreated: int, claimers: int, slots: int, claimedSlotPresent: int,
+    warm: int, warmTarget: int, sessionsCreated: int, claimers: int, slots: int, claimedSlotPresent: int,
     poolTag: int, ensureState: int, demandedTag: int, abortDrain: int, finished: int,
   }
 
@@ -85,6 +86,7 @@ module reactor {
   // (creationGate serializes cold creation; a file pool needs the file prelude).
   // A cold claim is serialized on creationGate: a second cold claimant blocks inside Claim
   // before it ever touches the file prelude, so the model admits one cold claimant at a time.
+  def bumpedWarmTarget: int = if (st.warm == 0 and st.warmTarget < MAX_WARM) st.warmTarget + 1 else st.warmTarget   // mutant:adaptive-bound
   def canClaimNow: bool =
     st.claimedSlotPresent == 1
       and (st.warm > 0
@@ -97,6 +99,7 @@ module reactor {
       .with("status", st.status.set(t, if (st.warm > 0) HOOK_WAIT else CLAIM_WAIT))
       .with("budget", st.budget.set(t, budget))
       .with("warm", if (st.warm > 0) st.warm - 1 else st.warm)
+      .with("warmTarget", bumpedWarmTarget)
       .with("claimers", st.claimers + 1)
       .with("sessionsCreated", if (st.warm > 0) st.sessionsCreated else st.sessionsCreated + 1)
       .with("slots", if (st.slots == 0) 1 else st.slots)
@@ -120,7 +123,7 @@ module reactor {
       status: turns.mapBy(t => IDLE), token: turns.mapBy(t => NO_TOKEN), budget: turns.mapBy(t => BUDGET_INF),
       namedGate: 0, namedSaved: 0, attached: 0, namedClaim: 0,
       creationGate: 0, publishing: 0, replenisher: 0, creationStale: 0,
-      warm: 0, sessionsCreated: 0, claimers: 0, slots: 1, claimedSlotPresent: 1,
+      warm: 0, warmTarget: MIN_WARM, sessionsCreated: 0, claimers: 0, slots: 1, claimedSlotPresent: 1,
       poolTag: TAG_BUILTIN, ensureState: 0, demandedTag: TAG_BUILTIN, abortDrain: 0, finished: 0,
     },
   }
@@ -483,7 +486,7 @@ module reactor {
     st.creationGate == 0,
     st.publishing == 0,
     st.slots >= 1,
-    st.warm < TARGET_WARM,
+    st.warm < st.warmTarget,
     st.sessionsCreated < MAX_SESSIONS,
     st.activeRuns == 0,
     st.queue.length() == 0,
@@ -522,7 +525,7 @@ module reactor {
     st.publishing == 1,
     st.replenisher == 1,
     st.creationStale == 0,
-    st.warm < TARGET_WARM,
+    st.warm < st.warmTarget,
     st' =
       st
         .with("publishing", 0)
@@ -581,6 +584,32 @@ module reactor {
     st' = activatedState(tag),
   }
   action activateSpec = any { activateSpecTo(TAG_BUILTIN), activateSpecTo(TAG_FILE_V1), activateSpecTo(TAG_FILE_V2) }
+
+  // EnsureWarm raises the adaptive target to the configured maximum before waiting for a
+  // full warm pool; a named activation does not take this warmup transition.
+  action ensureRaiseTarget = all {
+    st.finished == 0,
+    st.ensureState == 1,
+    st.warmTarget == MIN_WARM,
+    st' = st.with("warmTarget", MAX_WARM),
+  }
+
+  // Idle cooldown: with no active claimers, replenisher, publication or pending warmup,
+  // drop the adaptive target back to MIN_WARM and retire idle warm capacity above it.
+  action decayWarmTarget = all {
+    st.finished == 0,
+    st.warmTarget == MAX_WARM,
+    st.claimers == 0,
+    st.replenisher == 0,
+    st.publishing == 0,
+    st.creationGate == 0,
+    st.ensureState != 1,
+    st' =
+      st
+        .with("warmTarget", MIN_WARM)
+        .with("warm", if (st.warm > MIN_WARM) MIN_WARM else st.warm),
+  }
+
   action ensureOk = all {
     st.finished == 0,
     st.ensureState == 1,
@@ -662,7 +691,7 @@ module reactor {
     coldCreate(0), coldCreate(1), coldCreate(2),
     abortWedged,
     replenishBegin, replenishTryFile, replenishCreate, publishLandWarm, publishLandStale,
-    tagChange, activateSpec, ensureOk, ensureFailFast, evict, disposeNamed,
+    tagChange, activateSpec, ensureRaiseTarget, decayWarmTarget, ensureOk, ensureFailFast, evict, disposeNamed,
     finish,
     stutter,
   }
@@ -768,6 +797,12 @@ module reactor {
     st.claimedSlotPresent == 1 implies st.slots >= 1,
   }
 
+  val adaptiveBounds: bool = and {
+    st.warmTarget >= MIN_WARM,
+    st.warmTarget <= MAX_WARM,
+    st.warm <= st.warmTarget,
+  }
+
   val retentionProtectsClaimers: bool = st.claimers == 0 or st.claimedSlotPresent == 1
 
   val ensureTagSound: bool = and {
@@ -828,6 +863,7 @@ module reactor {
     namedOwnership,
     claimAccounting,
     poolAccounting,
+    adaptiveBounds,
     retentionProtectsClaimers,
     ensureTagSound,
     nestedRejectBeforeWait,
@@ -871,4 +907,12 @@ module reactor {
   val observeRetention: bool = st.slots == 3 and st.claimers > 0
 
   val observeEnsureWarm: bool = st.ensureState == 2 and st.warm == TARGET_WARM
+
+  // A cold pool miss raises the adaptive target to MAX_WARM without an EnsureWarm activation.
+  val observeAdaptiveBump: bool = st.warmTarget == MAX_WARM and st.ensureState == 0
+
+  // After a completed warmup (ensureState == 2, warm == MAX_WARM), idle decay returns both
+  // the adaptive target and warm capacity to MIN_WARM.
+  val observeAdaptiveDecay: bool =
+    st.ensureState == 2 and st.warmTarget == MIN_WARM and st.warm <= MIN_WARM
 }

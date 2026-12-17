@@ -4,7 +4,15 @@ open System
 open System.IO
 open System.Text
 
-let private isLocationHeader (text: string) (startAfterParen: int) =
+[<RequireQualifiedAccess>]
+type DiagnosticNormalizer =
+    | StdinFs0078
+    | WindowsPath of sourcePath: string * fileName: string
+
+let private stdinNeedle = "stdin(1,1): error FS0078"
+let private stdinReplacement = "stdin(0,1): error FS0078"
+
+let private isLocationHeader (text: ReadOnlySpan<char>) (startAfterParen: int) =
     let mutable pos = startAfterParen
     let len = text.Length
 
@@ -26,33 +34,171 @@ let private isLocationHeader (text: string) (startAfterParen: int) =
     else
         false
 
-let normalizeDiagnosticLine (sourcePath: string) (fileName: string) (line: string) =
-    let oldPrefix = sourcePath + "("
+let private normalizeDiagnosticLine (sourcePath: string) (fileName: string) (line: ReadOnlySpan<char>) =
+    let prefixLength = sourcePath.Length
+    let length = line.Length
+    let mutable matched = 0
 
-    if
-        line.StartsWith(oldPrefix, StringComparison.Ordinal)
-        && isLocationHeader line oldPrefix.Length
-    then
-        fileName + "(" + line.Substring(oldPrefix.Length)
+    while matched < prefixLength && matched < length && line.[matched] = sourcePath.[matched] do
+        matched <- matched + 1
+
+    if matched = prefixLength && length > prefixLength && line.[prefixLength] = '(' && isLocationHeader line (prefixLength + 1) then
+        let full = line.ToString()
+        Some(fileName + "(" + full.Substring(prefixLength + 1))
     else
-        line
+        None
 
-let private mapLines (transform: string -> string) (text: string) =
+let private normalizeStdinLine (line: ReadOnlySpan<char>) =
+    if line.IndexOf(stdinNeedle.AsSpan(), StringComparison.Ordinal) >= 0 then
+        Some(line.ToString().Replace(stdinNeedle, stdinReplacement, StringComparison.Ordinal))
+    else
+        None
+
+let private applyNormalizer (normalizer: DiagnosticNormalizer) (line: ReadOnlySpan<char>) =
+    match normalizer with
+    | DiagnosticNormalizer.StdinFs0078 -> normalizeStdinLine line
+    | DiagnosticNormalizer.WindowsPath(sourcePath, fileName) -> normalizeDiagnosticLine sourcePath fileName line
+
+let private mapLines (normalizer: DiagnosticNormalizer) (text: string) =
     if text.Length = 0 then
         text
     else
-        let builder = StringBuilder(text.Length)
-        let mutable start = 0
+        let span = text.AsSpan()
+        let mutable builder: StringBuilder = null
+        let mutable lineStart = 0
+        let mutable pos = 0
 
-        for index in 0 .. text.Length - 1 do
-            if text.[index] = '\n' then
-                builder.Append(transform (text.Substring(start, index - start))).Append('\n') |> ignore
-                start <- index + 1
+        while pos <= span.Length do
+            if pos = span.Length || span.[pos] = '\n' then
+                let line = span.Slice(lineStart, pos - lineStart)
 
-        if start < text.Length then
-            builder.Append(transform (text.Substring start)) |> ignore
+                match applyNormalizer normalizer line with
+                | Some replacement ->
+                    if isNull builder then
+                        builder <- StringBuilder(text.Length + 16)
+                        builder.Append(span.Slice(0, lineStart)) |> ignore
 
-        builder.ToString()
+                    builder.Append replacement |> ignore
+                | None ->
+                    if not (isNull builder) then
+                        builder.Append line |> ignore
+
+                if pos < span.Length then
+                    if not (isNull builder) then
+                        builder.Append '\n' |> ignore
+
+                    lineStart <- pos + 1
+
+            pos <- pos + 1
+
+        if isNull builder then text else builder.ToString()
+
+let private indexOfInBuilderFrom (builder: StringBuilder) (needle: string) (startIndex: int) : int =
+    if needle.Length = 0 then
+        max 0 startIndex
+    else
+        let prefix = Array.zeroCreate<int> needle.Length
+        let mutable len = 0
+        let mutable index = 1
+
+        while index < needle.Length do
+            let mutable candidate = len
+
+            while candidate > 0 && needle.[index] <> needle.[candidate] do
+                candidate <- prefix.[candidate - 1]
+
+            if needle.[index] = needle.[candidate] then
+                candidate <- candidate + 1
+
+            prefix.[index] <- candidate
+            len <- candidate
+            index <- index + 1
+
+        let mutable matched = 0
+        let mutable absolute = 0
+        let mutable found = -1
+
+        for chunk in builder.GetChunks() do
+            if found < 0 then
+                let span = chunk.Span
+                let mutable offset = 0
+
+                while offset < span.Length && found < 0 do
+                    let c = span.[offset]
+
+                    while matched > 0 && c <> needle.[matched] do
+                        matched <- prefix.[matched - 1]
+
+                    if c = needle.[matched] then
+                        matched <- matched + 1
+
+                    if matched = needle.Length then
+                        let start = absolute + offset - matched + 1
+                        if start >= startIndex then found <- start
+                        matched <- prefix.[matched - 1]
+
+                    offset <- offset + 1
+
+            absolute <- absolute + chunk.Length
+
+        found
+
+let private hasDiagnosticHeader (builder: StringBuilder) (sourcePath: string) =
+    let length = builder.Length
+    let prefixLength = sourcePath.Length
+    let mutable found = false
+    let mutable lineStart = 0
+
+    while lineStart < length && not found do
+        let mutable matched = 0
+
+        while matched < prefixLength && lineStart + matched < length && builder.[lineStart + matched] = sourcePath.[matched] do
+            matched <- matched + 1
+
+        if
+            matched = prefixLength
+            && lineStart + prefixLength < length
+            && builder.[lineStart + prefixLength] = '('
+        then
+            let afterParen = lineStart + prefixLength + 1
+            let mutable pos = afterParen
+
+            while pos < length && Char.IsDigit builder.[pos] do
+                pos <- pos + 1
+
+            if pos > afterParen && pos < length && builder.[pos] = ',' then
+                let colStart = pos + 1
+                pos <- colStart
+
+                while pos < length && Char.IsDigit builder.[pos] do
+                    pos <- pos + 1
+
+                if
+                    pos > colStart
+                    && pos + 3 <= length
+                    && builder.[pos] = ')'
+                    && builder.[pos + 1] = ':'
+                    && builder.[pos + 2] = ' '
+                then
+                    found <- true
+
+        if not found then
+            let mutable next = lineStart
+
+            while next < length && builder.[next] <> '\n' do
+                next <- next + 1
+
+            lineStart <- next + 1
+
+    found
+
+let private needsNormalization (normalizer: DiagnosticNormalizer) (builder: StringBuilder) =
+    if builder.Length = 0 then
+        false
+    else
+        match normalizer with
+        | DiagnosticNormalizer.StdinFs0078 -> indexOfInBuilderFrom builder stdinNeedle 0 >= 0
+        | DiagnosticNormalizer.WindowsPath(sourcePath, _) -> hasDiagnosticHeader builder sourcePath
 
 type RunTextWriter() as this =
     inherit TextWriter()
@@ -63,7 +209,7 @@ type RunTextWriter() as this =
     let mutable sink: (string -> bool) option = None
     let mutable flusher: (unit -> bool) option = None
     let mutable marker = ""
-    let mutable normalizer: (string -> string) option = None
+    let mutable normalizer: DiagnosticNormalizer option = None
     let mutable stopped = false
     let mutable lastStreamed = '\n'
     let mutable passthroughLine = false
@@ -89,12 +235,12 @@ type RunTextWriter() as this =
             let text = pending.ToString()
 
             match normalizer with
-            | Some transform ->
+            | Some activeNormalizer ->
                 let newline = text.LastIndexOf '\n'
 
                 if newline >= 0 then
                     pending.Remove(0, newline + 1) |> ignore
-                    emit (mapLines transform (text.Substring(0, newline + 1)))
+                    emit (mapLines activeNormalizer (text.Substring(0, newline + 1)))
             | None ->
                 pending.Clear() |> ignore
                 emit text
@@ -106,8 +252,8 @@ type RunTextWriter() as this =
             pending.Clear() |> ignore
 
             match normalizer with
-            | Some transform ->
-                emit (mapLines transform text)
+            | Some activeNormalizer ->
+                emit (mapLines activeNormalizer text)
                 passthroughLine <- true
             | None -> emit text
 
@@ -128,7 +274,7 @@ type RunTextWriter() as this =
             if passthroughLine then
                 emit before
             else
-                emit (match normalizer with Some transform -> mapLines transform before | None -> before)
+                emit (match normalizer with Some activeNormalizer -> mapLines activeNormalizer before | None -> before)
 
             stopped <- true
             pending.Clear() |> ignore
@@ -211,23 +357,56 @@ type RunTextWriter() as this =
 
     member _.TruncateAt(index: int) = lock gate (fun () -> inner.GetStringBuilder().Length <- index)
 
+    member _.SafeContainsFrom(startIndex: int, value: string) =
+        lock gate (fun () ->
+            let builder = inner.GetStringBuilder()
+            let start = max 0 startIndex
+
+            if start >= builder.Length then
+                false
+            else
+                indexOfInBuilderFrom builder value start >= 0)
+
+    member _.SafeTextBeforeMarker(marker: string) =
+        lock gate (fun () ->
+            let builder = inner.GetStringBuilder()
+
+            if String.IsNullOrEmpty marker then
+                builder.ToString()
+            else
+                let index = indexOfInBuilderFrom builder marker 0
+                if index < 0 then builder.ToString() else builder.ToString(0, index))
+
+    member _.TruncateBeforeMarker(marker: string) =
+        lock gate (fun () ->
+            let builder = inner.GetStringBuilder()
+            let index = if String.IsNullOrEmpty marker then -1 else indexOfInBuilderFrom builder marker 0
+
+            if index >= 0 then
+                builder.Length <- index
+                true
+            else
+                false)
+
     member _.StreamingStarted = lock gate (fun () -> sink.IsSome)
 
     member _.LastStreamedChar = lock gate (fun () -> lastStreamed)
 
     /// Normalize a fully buffered error text with the same line policy used for
     /// streamed stderr. No-op once streaming owns the writer.
-    member _.NormalizeBuffered(transform: string -> string) =
+    member _.NormalizeBuffered(activeNormalizer: DiagnosticNormalizer) =
         lock gate (fun () ->
             if sink.IsSome then
                 ()
             else
                 let builder = inner.GetStringBuilder()
-                let text = builder.ToString()
-                let normalized = mapLines transform text
 
-                if not (String.Equals(text, normalized, StringComparison.Ordinal)) then
-                    builder.Clear().Append normalized |> ignore)
+                if needsNormalization activeNormalizer builder then
+                    let text = builder.ToString()
+                    let normalized = mapLines activeNormalizer text
+
+                    if not (String.Equals(text, normalized, StringComparison.Ordinal)) then
+                        builder.Clear().Append normalized |> ignore)
 
     /// Stream every subsequent write through `write`; the exit marker is never
     /// emitted, while the partial line before it is flushed when the run ends.
@@ -237,7 +416,7 @@ type RunTextWriter() as this =
             write: string -> bool,
             flush: unit -> bool,
             exitMarker: string,
-            lineNormalizer: (string -> string) option
+            lineNormalizer: DiagnosticNormalizer option
         ) =
         lock gate (fun () ->
             sink <- Some write
@@ -265,7 +444,7 @@ type RunTextWriter() as this =
                     if passthroughLine then
                         emit before
                     else
-                        emit (match normalizer with Some transform -> mapLines transform before | None -> before)
+                        emit (match normalizer with Some activeNormalizer -> mapLines activeNormalizer before | None -> before)
 
                     stopped <- true
                     pending.Clear() |> ignore
@@ -303,8 +482,8 @@ type RunTextWriter() as this =
                         pending.Clear() |> ignore
 
                         match normalizer with
-                        | Some transform ->
-                            emit (mapLines transform text)
+                        | Some activeNormalizer ->
+                            emit (mapLines activeNormalizer text)
 
                             if text.Length > 0 then
                                 passthroughLine <- text.[text.Length - 1] <> '\n'

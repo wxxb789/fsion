@@ -64,10 +64,12 @@ module Formal =
               "nested-reject", "observeNestedReject", "19", 30
               "publishing", "observePublishing", "23", 30
               "timeout-queue", "observeQueueTimeout", "1", 30
-              "fifo-queue", "observeFifoQueue", "31", 30
+              "fifo-queue", "observeFifoQueue", "31", 50
               "toctou-balance", "observeToctouBalance", "37", 30
               "retention", "observeRetention", "41", 30
-              "ensure-warm", "observeEnsureWarm", "43", 30 ]
+              "ensure-warm", "observeEnsureWarm", "43", 30
+              "adaptive-bump", "observeAdaptiveBump", "3", 30
+              "adaptive-decay", "observeAdaptiveDecay", "1", 40 ]
           Mutations =
             // One deliberately broken rule per safety property. The spec marks the replaced line
             // with `// mutant:<id>`; a missing or duplicated anchor fails closed.
@@ -87,7 +89,10 @@ module Formal =
               "stale-wakeup", ".with(\"queue\", st.queue),   // mutant:stale-wakeup", "queueAccounting"
               "toctou-claim",
               ".with(\"activeRuns\", st.activeRuns + 1)   // mutant:toctou-claim",
-              "epochAccounting" ] }
+              "epochAccounting"
+              "adaptive-bound",
+              "def bumpedWarmTarget: int = if (st.warm == 0 and st.warmTarget < MAX_WARM) st.warmTarget + 2 else st.warmTarget",
+              "adaptiveBounds" ] }
 
     let endpointSpec =
         { Name = "endpoint"

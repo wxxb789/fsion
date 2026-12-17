@@ -180,7 +180,14 @@ type SessionHost(options: SessionHostOptions) =
     let runnerPool = RunnerThreadPool()
     let () = initializeBaseline ()
     let daemonBaselineGlobalState = captureGlobalState ()
-    let targetPoolSize = if options.Oneshot then 1 else max 0 options.PoolSize
+    let configuredPoolSize = if options.Oneshot then 1 else max 0 options.PoolSize
+
+    let warmPolicy =
+        if options.Oneshot then
+            WarmPoolPolicy.fixedDepth 1
+        else
+            WarmPoolPolicy.resolve options.PoolSize
+
     let claimWaiters = ref 0
     let creationGate = new SemaphoreSlim(1, 1)
     let processState = ProcessStateGate(options.EndpointName)
@@ -200,14 +207,15 @@ type SessionHost(options: SessionHostOptions) =
     let pool =
         SessionPool(
             options.Prelude,
-            targetPoolSize,
+            configuredPoolSize,
             options.Oneshot,
             options.LogPath,
             creationGate,
             processState,
             cleaner,
             claimWaiters,
-            logDetail
+            logDetail,
+            warmPolicy = warmPolicy
         )
 
     let namedStore =
@@ -243,6 +251,10 @@ type SessionHost(options: SessionHostOptions) =
     member _.EnsureWarm(spec: Prelude.Spec) = pool.EnsureWarm spec
 
     member _.IsWarm = pool.IsWarm
+
+    member _.WarmTarget = pool.TargetPoolSize
+
+    member _.WarmMax = pool.MaxPoolSize
 
     member _.AbortWedgedWaiters() = processState.AbortWedged()
 
@@ -303,8 +315,8 @@ type SessionHost(options: SessionHostOptions) =
 
         let exitOutcome code marker =
             { ExitCode = code
-              StandardOut = stripExitMarker marker (outWriter.SafeText())
-              StandardError = stripExitMarker marker (errWriter.SafeText())
+              StandardOut = outWriter.SafeTextBeforeMarker marker
+              StandardError = errWriter.SafeTextBeforeMarker marker
               Diagnostics = [||]
               TimedOut = false }
 
@@ -437,9 +449,11 @@ type SessionHost(options: SessionHostOptions) =
                                     if not request.CheckOnly then
                                         Interlocked.Increment(&executed.contents) |> ignore
 
+                                    let materializeOutputs = capturedExit.IsNone
+
                                     { ExitCode = exitCode
-                                      StandardOut = outWriter.SafeText()
-                                      StandardError = errWriter.SafeText()
+                                      StandardOut = if materializeOutputs then outWriter.SafeText() else ""
+                                      StandardError = if materializeOutputs then errWriter.SafeText() else ""
                                       Diagnostics = diagnostics
                                       TimedOut = false }
                                 finally

@@ -3,11 +3,70 @@ module internal Fsiond.SessionPool
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
+open System.Globalization
 open System.Threading
 open System.Threading.Tasks
+open Fsion.Protocol
 open Fsiond.FsiEvaluator
 open Fsiond.ProcessStateGate
 open Fsiond.SessionLifecycle
+
+[<NoComparison; NoEquality>]
+type WarmPoolPolicy =
+    { MinDepth: int
+      MaxDepth: int
+      Adaptive: bool
+      IdleDecayMs: int64 }
+
+module WarmPoolPolicy =
+    let fixedDepth (depth: int) =
+        let clamped = max 0 depth
+
+        { MinDepth = clamped
+          MaxDepth = clamped
+          Adaptive = false
+          IdleDecayMs = 0L }
+
+    let private parseNonNegative (raw: string) =
+        match Int32.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture) with
+        | true, value when value >= 0 -> Some value
+        | _ -> None
+
+    let private parseNonNegativeInt64 (raw: string) =
+        match Int64.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture) with
+        | true, value when value >= 0L -> Some value
+        | _ -> None
+
+    let private envValue name =
+        match Environment.GetEnvironmentVariable name with
+        | null | "" -> None
+        | value -> Some value
+
+    let resolve (configuredMax: int) =
+        let configuredMax = max 0 configuredMax
+
+        if configuredMax = 0 then
+            fixedDepth 0
+        else
+            match envValue WarmDepthEnvironmentVariable |> Option.bind parseNonNegative with
+            | Some pinned -> fixedDepth pinned
+            | None ->
+                let maxDepth =
+                    match envValue MaxWarmDepthEnvironmentVariable |> Option.bind parseNonNegative with
+                    | Some value -> value
+                    | None -> configuredMax
+
+                let minDepth = if maxDepth > 0 then min DefaultMinWarmDepth maxDepth else 0
+
+                let decayMs =
+                    match envValue WarmDecayMillisecondsEnvironmentVariable |> Option.bind parseNonNegativeInt64 with
+                    | Some value -> value
+                    | None -> DefaultWarmDecayMs
+
+                { MinDepth = minDepth
+                  MaxDepth = maxDepth
+                  Adaptive = maxDepth > minDepth
+                  IdleDecayMs = decayMs }
 
 type private PreludePool(spec: Prelude.Spec, tag: Prelude.Tag) =
     member _.Spec = spec
@@ -28,8 +87,14 @@ type SessionPool
         processState: ProcessStateGate,
         cleaner: SessionCleaner,
         claimWaiters: int ref,
-        logDetail: string -> unit
+        logDetail: string -> unit,
+        ?warmPolicy: WarmPoolPolicy
     ) =
+    let policy = defaultArg warmPolicy (WarmPoolPolicy.fixedDepth (max 0 targetPoolSize))
+    let minWarmDepth = policy.MinDepth
+    let maxWarmDepth = policy.MaxDepth
+    let adaptiveWarmDepth = policy.Adaptive
+    let idleDecayMs = policy.IdleDecayMs
     let poolGate = obj ()
     let pools = ResizeArray<PreludePool>()
     let discard = ConcurrentQueue<WarmSession>()
@@ -38,6 +103,8 @@ type SessionPool
     let mutable ensureWarmActive = 0
     let mutable sessionsCreated = 0
     let coldClaims = ref 0
+    let mutable warmTarget = minWarmDepth
+    let lastDemandMs = ref (Environment.TickCount64)
 
     let createSession failedWarmOut spec =
         createWarmSession
@@ -112,20 +179,47 @@ type SessionPool
         while discard.TryDequeue(&stale) do
             cleaner.EnqueueAndDrainIfCapped stale
 
+    let decayIdleTarget () =
+        if
+            adaptiveWarmDepth
+            && idleDecayMs > 0L
+            && Volatile.Read(&claimWaiters.contents) = 0
+            && Volatile.Read(&ensureWarmActive) = 0
+        then
+            lock poolGate (fun () ->
+                let idleLongEnough =
+                    Environment.TickCount64 - Volatile.Read(&lastDemandMs.contents) >= idleDecayMs
+
+                let hasActiveClaimers =
+                    pools |> Seq.exists (fun slot -> slot.Claimers > 0 || slot.WarmupWaiters > 0)
+
+                if warmTarget > minWarmDepth && idleLongEnough && not hasActiveClaimers then
+                    warmTarget <- minWarmDepth
+
+                    for slot in pools do
+                        while slot.Warm.Count > warmTarget do
+                            discard.Enqueue(slot.Warm.Dequeue())
+
+                    true
+                else
+                    false)
+        else
+            false
+
     let waitForWarm timeoutMs failOnEvict (expectedTagOpt: Prelude.Tag voption) (slot: PreludePool) =
         let deadline = Environment.TickCount64 + timeoutMs
-        let state () = lock poolGate (fun () -> slot.Warm.Count, slot.Failure, pools.Contains slot, slot.Tag)
+        let state () = lock poolGate (fun () -> slot.Warm.Count, slot.Failure, pools.Contains slot, slot.Tag, warmTarget)
 
         let matchesExpected tag =
             match expectedTagOpt with
             | ValueSome expected -> tag = expected
             | ValueNone -> true
 
-        let mutable count, failure, retained, currentTag = state ()
+        let mutable count, failure, retained, currentTag, target = state ()
         let mutable supersededTag: Prelude.Tag voption = ValueNone
         let mutable lastDiskCheckMs = Environment.TickCount64
 
-        while (count < targetPoolSize || not (matchesExpected currentTag))
+        while (count < target || not (matchesExpected currentTag))
               && failure.IsNone
               && supersededTag.IsNone
               && retained
@@ -153,11 +247,12 @@ type SessionPool
                     replenishSignal.Release() |> ignore
 
                 Thread.Sleep 5
-                let nextCount, nextFailure, nextRetained, nextTag = state ()
+                let nextCount, nextFailure, nextRetained, nextTag, nextTarget = state ()
                 count <- nextCount
                 failure <- nextFailure
                 retained <- nextRetained
                 currentTag <- nextTag
+                target <- nextTarget
 
         if not retained then
             if failOnEvict then
@@ -176,7 +271,7 @@ type SessionPool
             | ValueNone ->
                 match failure with
                 | Some message -> Some message
-                | None when count < targetPoolSize || not (matchesExpected currentTag) ->
+                | None when count < lock poolGate (fun () -> warmTarget) || not (matchesExpected currentTag) ->
                     Some("timed out waiting for warm session pool to fill within " + string timeoutMs + " ms")
                 | None ->
                     match expectedTagOpt with
@@ -208,10 +303,11 @@ type SessionPool
     let replenish () =
         while true do
             replenishSignal.Wait 125 |> ignore
+            decayIdleTarget () |> ignore
             drainDiscarded ()
             cleaner.DrainIfQuietOrCapped()
             cleaner.TryTrimIdleWorkingSet()
-            let mutable filling = targetPoolSize > 0
+            let mutable filling = maxWarmDepth > 0
 
             while filling
                   && Volatile.Read(&claimWaiters.contents) = 0
@@ -234,11 +330,13 @@ type SessionPool
 
                         let quietNow = processState.IsQuiet 250L
 
+                        let target = warmTarget
+
                         pools
                         |> Seq.rev
                         |> Seq.filter (fun slot ->
                             slot.Failure.IsNone
-                            && slot.Warm.Count < targetPoolSize
+                            && slot.Warm.Count < target
                             && (quietNow || slot.WarmupWaiters > 0)
                             && (match slot.Spec with
                                 | Prelude.Spec.File _ ->
@@ -271,7 +369,7 @@ type SessionPool
                                 if
                                     pools.Contains slot
                                     && slot.Failure.IsNone
-                                    && slot.Warm.Count < targetPoolSize
+                                    && slot.Warm.Count < warmTarget
                                     && (processState.IsQuiet 250L || slot.WarmupWaiters > 0)
                                 then
                                     slot.Claimers <- slot.Claimers + 1
@@ -388,7 +486,9 @@ type SessionPool
 
     member _.DesiredSpec = lock poolGate (fun () -> desiredSpec)
 
-    member _.TargetPoolSize = targetPoolSize
+    member _.TargetPoolSize = lock poolGate (fun () -> warmTarget)
+
+    member _.MaxPoolSize = maxWarmDepth
 
     member _.ColdClaims = coldClaims.Value
 
@@ -428,8 +528,22 @@ type SessionPool
                         if slot.Warm.Count = 0 then None else Some(slot.Warm.Dequeue()))
 
             match tryClaimOutsideGate (ValueSome initialTag) with
-            | Some warm -> warm
+            | Some warm ->
+                Volatile.Write(&lastDemandMs.contents, Environment.TickCount64)
+                warm
             | None ->
+                let bumped =
+                    lock poolGate (fun () ->
+                        Volatile.Write(&lastDemandMs.contents, Environment.TickCount64)
+
+                        if adaptiveWarmDepth && warmTarget < maxWarmDepth then
+                            warmTarget <- warmTarget + 1
+                            true
+                        else
+                            false)
+
+                if bumped then replenishSignal.Release() |> ignore
+
                 Interlocked.Increment(&claimWaiters.contents) |> ignore
 
                 try
@@ -564,11 +678,15 @@ type SessionPool
 
             lock poolGate (fun () ->
                 slot.Failure <- None
+                Volatile.Write(&lastDemandMs.contents, Environment.TickCount64)
 
-                if targetPoolSize > 0 then
+                if maxWarmDepth > 0 then
+                    if adaptiveWarmDepth && warmTarget < maxWarmDepth then
+                        warmTarget <- maxWarmDepth
+
                     slot.WarmupWaiters <- slot.WarmupWaiters + 1)
 
-            if targetPoolSize > 0 then
+            if maxWarmDepth > 0 then
                 Interlocked.Increment(&ensureWarmActive) |> ignore
 
                 try
@@ -580,6 +698,7 @@ type SessionPool
                 finally
                     lock poolGate (fun () -> slot.WarmupWaiters <- slot.WarmupWaiters - 1)
                     Interlocked.Decrement(&ensureWarmActive) |> ignore
+                    Volatile.Write(&lastDemandMs.contents, Environment.TickCount64)
             else
                 match spec with
                 | Prelude.Spec.File _ ->
@@ -628,7 +747,7 @@ type SessionPool
                 | _ -> ()
 
     member _.AwaitAllPoolsWarm(timeoutMs: int64) =
-        if not oneshot && targetPoolSize > 0 then
+        if not oneshot && maxWarmDepth > 0 then
             let slots = lock poolGate (fun () -> pools.ToArray())
             replenishSignal.Release() |> ignore
 

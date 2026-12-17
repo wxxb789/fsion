@@ -28,7 +28,7 @@ type private ModelState =
     { HookReaders: int; HookWriter: int; ActiveRuns: int; ActiveEpoch: int; FilePrelude: int
       Queue: int list; Wedged: int; Status: int list; Token: int list; Budget: int list
       NamedGate: int; NamedSaved: int; Attached: int; NamedClaim: int; CreationGate: int
-      Publishing: int; Replenisher: int; CreationStale: int; Warm: int; SessionsCreated: int
+      Publishing: int; Replenisher: int; CreationStale: int; Warm: int; WarmTarget: int; SessionsCreated: int
       Claimers: int; Slots: int; ClaimedSlotPresent: int; PoolTag: int; EnsureState: int
       DemandedTag: int; AbortDrain: int; Finished: int }
 
@@ -39,7 +39,7 @@ module private FormalModel =
     let FileWaiter, NoToken, ReadToken, WriteToken = 4, 0, 1, 2
     let NamedTurn, NestedTurn, TurnCount = 1, 2, 3
     let BudgetInf, BudgetFull, BudgetShared = 0, 1, 2
-    let TargetWarm, MaxSessions, TagBuiltin, TagFileV1, TagFileV2 = 2, 4, 0, 1, 2
+    let MinWarm, TargetWarm, MaxSessions, TagBuiltin, TagFileV1, TagFileV2 = 1, 2, 4, 0, 1, 2
     let EpochMarker = "FSION_FORMAL_EPOCH"
     let RelativeSource = "specs/quint/reactor.qnt"
     let epochOf (turn: int) = if turn <= 1 then 1 else 2
@@ -80,6 +80,7 @@ module private FormalModel =
           NamedGate = num "namedGate"; NamedSaved = num "namedSaved"; Attached = num "attached"
           NamedClaim = num "namedClaim"; CreationGate = num "creationGate"; Publishing = num "publishing"
           Replenisher = num "replenisher"; CreationStale = num "creationStale"; Warm = num "warm"
+          WarmTarget = num "warmTarget"
           SessionsCreated = num "sessionsCreated"; Claimers = num "claimers"; Slots = num "slots"
           ClaimedSlotPresent = num "claimedSlotPresent"; PoolTag = num "poolTag"; EnsureState = num "ensureState"
           DemandedTag = num "demandedTag"; AbortDrain = num "abortDrain"; Finished = num "finished" }
@@ -190,6 +191,10 @@ module private FormalModel =
                && state.ClaimedSlotPresent >= 0
                && state.ClaimedSlotPresent <= 1
                && (state.ClaimedSlotPresent = 0 || state.Slots >= 1))
+              "adaptiveBounds",
+              (state.WarmTarget >= MinWarm
+               && state.WarmTarget <= TargetWarm
+               && state.Warm <= state.WarmTarget)
               "retentionProtectsClaimers", (state.Claimers = 0 || state.ClaimedSlotPresent = 1)
               "ensureTagSound",
               (state.EnsureState >= 0
@@ -236,7 +241,7 @@ module private FormalModel =
             ([ state.HookReaders; state.HookWriter; state.ActiveRuns; state.ActiveEpoch; state.FilePrelude
                state.Wedged; state.NamedGate; state.NamedSaved; state.Attached; state.NamedClaim
                state.CreationGate; state.Publishing; state.Replenisher; state.CreationStale
-               state.Warm; state.SessionsCreated; state.Slots; state.ClaimedSlotPresent
+               state.Warm; state.WarmTarget; state.SessionsCreated; state.Slots; state.ClaimedSlotPresent
                state.EnsureState; state.AbortDrain ]
              |> List.map string)
         + "/"
@@ -340,7 +345,13 @@ module private FormalModel =
               |> List.exists (fun state ->
                   state.ActiveRuns = 0 && state.Status |> List.contains DoneInvalidCwd))
           "retention", (fun states -> states |> List.exists (fun state -> state.Slots = 3 && state.Claimers > 0))
-          "ensure-warm", (fun states -> states |> List.exists (fun state -> state.EnsureState = 2 && state.Warm = TargetWarm)) ]
+          "ensure-warm", (fun states -> states |> List.exists (fun state -> state.EnsureState = 2 && state.Warm = TargetWarm))
+          "adaptive-bump", (fun states -> states |> List.exists (fun state -> state.WarmTarget = TargetWarm && state.EnsureState = 0))
+          "adaptive-decay",
+          (fun states ->
+              states
+              |> List.exists (fun state ->
+                  state.EnsureState = 2 && state.WarmTarget = MinWarm && state.Warm <= MinWarm)) ]
         |> Map.ofList
     let loadTrace (path: string) : ModelState list =
         use stream = File.OpenRead path
@@ -633,7 +644,7 @@ module private FormalModel =
         let entry = NamedSessionEntry()
         let site = "ProcessExit"
         let handler = EventHandler(fun _ _ -> ())
-        let saved = { Entries = [| site, [| handler :> Delegate |] |] }
+        let saved = ofEntries [ site, [| handler :> Delegate |] ]
         let countAttached () =
             handlersOf site (snapshot ()) |> Array.filter ((=) handler) |> Array.length
         let failIfAttached (expected: int) (context: string) =

@@ -278,6 +278,7 @@ module Gate =
                     let nativePath = Client.buildClientWithOptions quiet repoRoot publishDirectory "" targetFramework None
                     built.Add(sprintf "%s:%s" targetFramework (Path.GetFileName nativePath))
 
+                Client.testProtocol repoRoot quiet |> ignore
                 Pass, String.concat ", " built, []
             | "product-tests" ->
                 let mutable failure: (string * string list) option = None

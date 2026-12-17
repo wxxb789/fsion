@@ -199,13 +199,13 @@ Pool target 1 -> 12; warm 1 -> 12; ColdClaims delta 11; executed delta 12.
 
 ## Batch mode
 
-One `fsion batch` process carried 12 fresh `typical` NDJSON items; CLI rows are 12 separate process invocations of the same generated scripts.
+One `fsion batch` process carried 12 fresh `typical` NDJSON items; CLI rows are 12 separate process invocations of the same generated scripts. The batch row's mean / item is whole-process wall time divided by item count; CLI median and p95 are per run.
 
-| Path | Total ms | Median / item ms | p95 / item ms | Items |
-|---|---|---|---|---|
-| fsion batch (one process) | 416.4 | 34.7 | — | 12 |
-| fsion CLI (separate processes) | 709.8 | 55.0 | 81.2 | 12 |
-| dotnet fsi CLI (separate processes) | 21976.1 | 1810.1 | 2019.0 | 12 |
+| Path | Total ms | Mean / item (wall) ms | Median / run ms | p95 / run ms | Items |
+|---|---:|---:|---:|---:|---:|
+| fsion batch (one process) | 416.4 | 34.7 | — | — | 12 |
+| fsion CLI (separate processes) | 709.8 | 59.1 | 55.0 | 81.2 | 12 |
+| dotnet fsi CLI (separate processes) | 21976.1 | 1831.3 | 1810.1 | 2019.0 | 12 |
 
 All batch items exited 0 with byte-identical stdout and matching item ids; batch is a buffered NDJSON lane (not live streaming).
 

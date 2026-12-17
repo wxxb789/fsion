@@ -33,9 +33,10 @@ historical evidence.
 ### 2. Bounded adaptive `SessionPool` sizing and formal alignment
 
 - **Warm-depth policy.** Keep `--pool-size` / `FSION_POOL_SIZE` as the configured upper bound
-  (default `4`, `0` disables warm sessions). Add `FSION_MAX_WARM_DEPTH` as an optional cap/override
-  for the adaptive maximum and `FSION_WARM_DEPTH` as an explicit deterministic pin
-  (`min == max == pinned`, including `0` to disable warm pooling). Without a pin, the baseline
+  (default `4`, `0` disables warm sessions). Add `FSION_MAX_WARM_DEPTH` as an optional cap for the
+  adaptive maximum and `FSION_WARM_DEPTH` as an explicit deterministic pin
+  (`min == max == pinned`, including `0` to disable warm pooling); both overrides clamp to the
+  configured `--pool-size` upper bound. Without a pin, the baseline
   `minWarmDepth` is `1`, the adaptive target starts at the baseline, and warmup raises it to the
   configured maximum while waiting for that depth.
 - **Burst scaling.** On a pool miss, update demand time and raise the target by `+1` up to

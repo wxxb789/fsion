@@ -28,7 +28,7 @@ fsion path/to/script.fsx
 ```
 
 `mise` selects the canonical-RID release asset (`win`/`osx`/`linux`, `x64`/`arm64`); pin a
-version with `mise use -g github:wxxb789/fsion@0.3.0`.
+version with `mise use -g github:wxxb789/fsion@0.2.0`.
 
 ### Verified installer scripts
 
@@ -66,7 +66,7 @@ a symlink (Homebrew/mise/`~/.local/bin` style). Set `FSIOND_PATH` only to overri
 ```yaml
 - uses: wxxb789/fsion/.github/actions/setup-fsion@<pinned-sha>
   with:
-    version: 0.3.0   # or omit / "latest"
+    version: 0.2.0   # or omit / "latest"
 - run: fsion -e 'printfn "hello from CI"'
 ```
 
@@ -84,18 +84,20 @@ are the right tools instead. Copy or link `skills/fsion` into your agent's skill
 
 ## Measured performance
 
-Windows `win-x64` (`net10.0`) v0.3.0 benchmark on 2026-12-18 (`Windows-11-10.0.26300-SP0`,
-AMD EPYC 7763, salt `b0521a2a`, fsion 144,896 bytes): 30 interleaved rounds per workload after
-three warmups (`--phase-samples 12`). Every round generated fresh F# / TS / JS / Python /
-PowerShell source and verified byte-identical stdout across all seven runners (`fsion`,
-`dotnet-fsi`, `bun` 1.4.5, `node` 26.15.0, `python` 3.12.10, `pwsh` 7.7.1, `powershell` 5.1).
+Windows `win-x64` (`net10.0`) Goal 0015 / v0.3.0 development benchmark on 2026-12-18
+(`Windows-11-10.0.26300-SP0`, AMD EPYC 7763, salt `b0521a2a`, fsion 144,896 bytes): 30
+interleaved rounds per workload after three warmups (`--phase-samples 12`). Every round
+generated fresh F# / TS / JS / Python / PowerShell source and verified byte-identical stdout
+across all seven runners (`fsion`, `dotnet-fsi`, `bun` 1.4.5, `node` 26.15.0, `python` 3.12.10,
+`pwsh` 7.7.1, `powershell` 5.1). The `fsion --version` string remains `0.2.0` until the v0.3.0
+release tag is cut.
 
 | Workload | `fsion` median | `bun` | `node` | `python` | `powershell` 5.1 | `pwsh` 7.7.1 | `dotnet fsi` | `fsion` speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | `hello` (fresh script) | **43.4 ms** | 61.9 ms | 97.7 ms | 70.4 ms | 371.8 ms | 493.8 ms | 1856.7 ms | **42.8x** vs `fsi`, **0.70x** `bun` |
 | `typical` (JSON filter/sort + env) | **57.3 ms** | 62.0 ms | 95.2 ms | 110.8 ms | 572.1 ms | 614.0 ms | 2014.7 ms | **35.2x** vs `fsi`, **0.92x** `bun` |
 | `diverse` (4 rotating variants) | **43.1 ms** | 59.2 ms | 97.2 ms | 73.0 ms | 363.9 ms | 507.5 ms | 2006.5 ms | **46.5x** vs `fsi`, **0.73x** `bun` |
-| `burst` (12 zero-gap warm `typical`) | **62.9 ms** (p95/max 85.1 ms) | 64.7 ms | — | — | 580.2 ms | 608.2 ms | — | 0 cold claims, 0 leaked sessions |
+| `burst` (12 zero-gap warm `typical`, `--pool-size 12`) | **62.9 ms** (p95/max 85.1 ms) | 64.7 ms | — | — | 580.2 ms | 608.2 ms | — | 0 cold claims, 0 leaked sessions |
 
 Overall AC-07 verdict on this run: **PASS** (`typical` 35.2x faster than `dotnet fsi`, `0.924x`
 `bun`'s median). The stricter Goal 0006 speedup thresholds missed on this noisy run (`hello`
@@ -108,9 +110,9 @@ The adaptive-pool burst (daemon started at baseline target 1 with no warmup, `--
 scaled `warmTarget` 1 → 12 and `warm` 1 → 12 while serving the 12 fresh `typical` scripts:
 median **735.4 ms** (p95 878.8 ms), 11 cold claims — sequential zero-gap cold misses still pay
 FCS session creation; warm bursts served from a full pool stay at 62.9 ms. `fsion batch`
-carried 12 fresh `typical` NDJSON items in **416.4 ms** total (34.7 ms/item) versus 709.8 ms for
-12 separate `fsion` CLI invocations (55.0 ms median) and 21,976.1 ms for 12 `dotnet fsi` CLI
-invocations (1,810.1 ms median); `batch` is buffered NDJSON, not live streaming.
+carried 12 fresh `typical` NDJSON items in **416.4 ms** total (34.7 ms mean wall time per item)
+versus 709.8 ms for 12 separate `fsion` CLI invocations (55.0 ms median) and 21,976.1 ms for 12
+`dotnet fsi` CLI invocations (1,810.1 ms median); `batch` is buffered NDJSON, not live streaming.
 
 After the build and test gate has finished, run `python bench/run-bench.py --phase-samples 12`
 from the repository root. It writes `docs/evidence/0015-benchmark-report.md` and
@@ -137,10 +139,14 @@ black-box testing seam are in
   memory (`--optimize- --multiemit-`), so Windows Defender never scans a per-run `.dll`.
 - **Bounded adaptive collectible pool.** `fsiond` keeps collectible `FSharp.Compiler.Service`
   sessions that already imported core BCL metadata and the `Fsion` prelude. The warm target
-  starts at 1, rises on burst misses up to `--pool-size` / `FSION_POOL_SIZE` (default 4),
-  and decays back to 1 after the idle cooldown so excess sessions unload. `FSION_WARM_DEPTH`
-  pins a deterministic depth (including `0`), `FSION_MAX_WARM_DEPTH` caps the adaptive
-  maximum, and `FSION_WARM_DECAY_MS` sets the cooldown.
+  starts at 1, rises on pool misses up to the configured maximum, and decays back to 1 after
+  the idle cooldown so excess sessions unload. `--pool-size` / `FSION_POOL_SIZE` (default 4;
+  `0` disables) is the hard upper bound: `FSION_WARM_DEPTH` pins a deterministic depth clamped
+  to it (including `0`), `FSION_MAX_WARM_DEPTH` caps the adaptive maximum within it, and
+  `FSION_WARM_DECAY_MS` sets the cooldown. Post-idle tradeoff: the default baseline of 1 with a
+  30 s cooldown means a parallel burst right after an idle pause pays cold session creation;
+  set `FSION_WARM_DEPTH=2` (or higher, up to `--pool-size`) for bursty parallel agent loops if
+  idle RSS is acceptable.
 - **Stateful named sessions.** `--session <id>` persists bindings across calls until
   `--reset` or the idle session TTL; default runs stay isolated and stateless.
 - **Fault containment.** `--timeout <ms>` cancels cooperatively first; a wedged
@@ -167,7 +173,7 @@ fsion --session alpha -e 'let x = 41'
 fsion --session alpha -e 'printfn "%d" (x + 1)'   # prints 42
 fsion --timeout 2000 slow.fsx     # cooperative cancel, exit 124 on timeout
 fsion -d:MY_SYM script.fsx        # #if MY_SYM ... (repeatable, dotnet fsi compatible)
-FSION_WARM_DEPTH=2 fsion script.fsx   # pin a fixed warm depth (0 disables warm pooling)
+FSION_WARM_DEPTH=2 fsion script.fsx   # auto-started daemon only; pin fixed warm depth (0 disables)
 ```
 
 ### CLI reference
@@ -194,14 +200,17 @@ FSION_WARM_DEPTH=2 fsion script.fsx   # pin a fixed warm depth (0 disables warm 
 | `--pipe <name>` | Daemon endpoint name (env: `FSION_PIPE`, default `fsion-<user>`) |
 | `--idle-ttl <minutes>` | Auto-started daemon idle TTL (env: `FSION_IDLE_TTL_MINUTES`, default 30) |
 | `--session-ttl <min>` | Named-session idle TTL (env: `FSION_SESSION_TTL_MINUTES`, default 15) |
-| `--pool-size <n>` | Configured maximum warm depth per retained prelude for the auto-started daemon; `0` disables warm sessions (env: `FSION_POOL_SIZE`, default 4) |
+| `--pool-size <n>` | Hard upper bound for warm depth per retained prelude for the auto-started daemon; `0` disables warm sessions (env: `FSION_POOL_SIZE`, default 4) |
 | `-h`, `--help`, `--version` | Help / version |
 
 Other environment variables: `FSIOND_PATH` (daemon binary), `FSION_CONFIG_DIR` (default
 prelude directory), `FSION_CACHE_DIR` (NuGet resolution cache), `FSIOND_LOG` (daemon log
-file), `FSION_WARM_DEPTH` (pin a fixed warm depth; `0` disables warm pooling),
-`FSION_MAX_WARM_DEPTH` (override the adaptive maximum), and `FSION_WARM_DECAY_MS` (idle
-cooldown before decaying to the baseline; `0` disables decay).
+file), `FSION_WARM_DEPTH` (pin a fixed warm depth within `--pool-size`, clamped to it; `0`
+disables warm pooling), `FSION_MAX_WARM_DEPTH` (cap the adaptive maximum within `--pool-size`,
+clamped to it), and `FSION_WARM_DECAY_MS` (idle cooldown before decaying to the baseline; `0`
+disables decay). The three warm-pool variables are daemon-start settings: a bare
+`FSION_WARM_DEPTH=2 fsion script.fsx` applies them only when that call auto-starts the daemon;
+restart a running daemon (or pass them to `daemon start|restart`) to change its policy.
 
 ### Honest boundary notes
 

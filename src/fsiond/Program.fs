@@ -11,6 +11,7 @@ open Fsiond.Ambient
 open Fsiond.Prelude
 open Fsiond.RuntimeGuards
 open Fsiond.Server
+open Fsiond.SessionPool
 
 [<NoComparison>]
 type private Options =
@@ -20,8 +21,25 @@ type private Options =
       TrimIdleMinutes: float
       Oneshot: bool
       PoolSize: int
+      WarmPolicy: WarmPoolPolicy
       LogPath: string option
       Prelude: Spec }
+
+let private parseNonNegativeInt (raw: string) =
+    match Int32.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture) with
+    | true, value when value >= 0 -> Some value
+    | _ -> None
+
+let private parseNonNegativeInt64 (raw: string) =
+    match Int64.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture) with
+    | true, value when value >= 0L -> Some value
+    | _ -> None
+
+let private environmentValue (name: string) =
+    match Environment.GetEnvironmentVariable name with
+    | null | "" -> None
+    | value -> Some value
+
 let private parse (argv: string[]) =
     let mutable endpointName = defaultEndpointName ()
     let mutable endpointSet = false
@@ -106,12 +124,19 @@ let private parse (argv: string[]) =
             if poolSizeSet then
                 poolSize
             else
-                match Environment.GetEnvironmentVariable PoolSizeEnvironmentVariable with
-                | null | "" -> poolSize
-                | value ->
-                    match Int32.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture) with
-                    | true, parsed when parsed >= 0 -> parsed
-                    | _ -> poolSize
+                match environmentValue PoolSizeEnvironmentVariable |> Option.bind parseNonNegativeInt with
+                | Some parsed -> parsed
+                | None -> poolSize
+        let warmPolicy =
+            if oneshot then
+                WarmPoolPolicy.fixedDepth 1
+            else
+                WarmPoolPolicy.resolve
+                    envPoolSize
+                    (environmentValue WarmDepthEnvironmentVariable |> Option.bind parseNonNegativeInt)
+                    (environmentValue MaxWarmDepthEnvironmentVariable |> Option.bind parseNonNegativeInt)
+                    (environmentValue WarmDecayMillisecondsEnvironmentVariable
+                     |> Option.bind parseNonNegativeInt64)
         let envSessionTtl =
             if sessionTtlSet then
                 sessionTtlMinutes
@@ -154,6 +179,7 @@ let private parse (argv: string[]) =
               TrimIdleMinutes = envTrimIdle
               Oneshot = oneshot
               PoolSize = envPoolSize
+              WarmPolicy = warmPolicy
               LogPath = logPath
               Prelude = prelude }
 
@@ -165,6 +191,7 @@ let private runDaemon (options: Options) (releaseOwnership: unit -> unit) =
           TrimIdleMinutes = options.TrimIdleMinutes
           Oneshot = options.Oneshot
           PoolSize = options.PoolSize
+          WarmPolicy = options.WarmPolicy
           LogPath = options.LogPath
           Prelude = options.Prelude }
     Server.run serverOptions (fun () -> createListener options.Endpoint) releaseOwnership

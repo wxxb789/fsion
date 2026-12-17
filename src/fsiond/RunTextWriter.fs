@@ -1,6 +1,7 @@
 module internal Fsiond.RunTextWriter
 
 open System
+open System.Buffers
 open System.IO
 open System.Text
 
@@ -43,8 +44,7 @@ let private normalizeDiagnosticLine (sourcePath: string) (fileName: string) (lin
         matched <- matched + 1
 
     if matched = prefixLength && length > prefixLength && line.[prefixLength] = '(' && isLocationHeader line (prefixLength + 1) then
-        let full = line.ToString()
-        Some(fileName + "(" + full.Substring(prefixLength + 1))
+        Some(String.Concat(fileName.AsSpan(), "(".AsSpan(), line.Slice(prefixLength + 1)))
     else
         None
 
@@ -57,7 +57,14 @@ let private normalizeStdinLine (line: ReadOnlySpan<char>) =
 let private applyNormalizer (normalizer: DiagnosticNormalizer) (line: ReadOnlySpan<char>) =
     match normalizer with
     | DiagnosticNormalizer.StdinFs0078 -> normalizeStdinLine line
-    | DiagnosticNormalizer.WindowsPath(sourcePath, fileName) -> normalizeDiagnosticLine sourcePath fileName line
+    | DiagnosticNormalizer.WindowsPath(sourcePath, fileName) ->
+        match normalizeDiagnosticLine sourcePath fileName line with
+        | Some replaced ->
+            if replaced.IndexOf(stdinNeedle, StringComparison.Ordinal) >= 0 then
+                Some(replaced.Replace(stdinNeedle, stdinReplacement, StringComparison.Ordinal))
+            else
+                Some replaced
+        | None -> normalizeStdinLine line
 
 let private mapLines (normalizer: DiagnosticNormalizer) (text: string) =
     if text.Length = 0 then
@@ -97,108 +104,84 @@ let private indexOfInBuilderFrom (builder: StringBuilder) (needle: string) (star
     if needle.Length = 0 then
         max 0 startIndex
     else
-        let prefix = Array.zeroCreate<int> needle.Length
-        let mutable len = 0
-        let mutable index = 1
-
-        while index < needle.Length do
-            let mutable candidate = len
-
-            while candidate > 0 && needle.[index] <> needle.[candidate] do
-                candidate <- prefix.[candidate - 1]
-
-            if needle.[index] = needle.[candidate] then
-                candidate <- candidate + 1
-
-            prefix.[index] <- candidate
-            len <- candidate
-            index <- index + 1
-
-        let mutable matched = 0
+        let needleLength = needle.Length
         let mutable absolute = 0
         let mutable found = -1
+        let mutable carryLength = 0
+        let carry =
+            if needleLength > 1 then
+                ArrayPool<char>.Shared.Rent(needleLength - 1)
+            else
+                null
 
-        for chunk in builder.GetChunks() do
-            if found < 0 then
-                let span = chunk.Span
-                let mutable offset = 0
+        try
+            for chunk in builder.GetChunks() do
+                if found < 0 then
+                    let span = chunk.Span
+                    let chunkStart = absolute
+                    let chunkEnd = chunkStart + span.Length
 
-                while offset < span.Length && found < 0 do
-                    let c = span.[offset]
+                    if chunkEnd > startIndex && span.Length > 0 then
+                        if chunkStart >= startIndex && carryLength > 0 then
+                            let mutable k = min carryLength (needleLength - 1)
 
-                    while matched > 0 && c <> needle.[matched] do
-                        matched <- prefix.[matched - 1]
+                            while found < 0 && k >= 1 do
+                                if chunkStart - k >= startIndex && span.Length >= needleLength - k then
+                                    let mutable prefixLength = 0
+                                    let mutable prefixOk = true
 
-                    if c = needle.[matched] then
-                        matched <- matched + 1
+                                    while prefixOk && prefixLength < k do
+                                        if carry.[carryLength - k + prefixLength] <> needle.[prefixLength] then
+                                            prefixOk <- false
+                                        else
+                                            prefixLength <- prefixLength + 1
 
-                    if matched = needle.Length then
-                        let start = absolute + offset - matched + 1
-                        if start >= startIndex then found <- start
-                        matched <- prefix.[matched - 1]
+                                    if prefixOk then
+                                        let mutable suffixLength = k
+                                        let mutable ok = true
 
-                    offset <- offset + 1
+                                        while ok && suffixLength < needleLength do
+                                            if span.[suffixLength - k] <> needle.[suffixLength] then
+                                                ok <- false
+                                            else
+                                                suffixLength <- suffixLength + 1
 
-            absolute <- absolute + chunk.Length
+                                        if ok then
+                                            found <- chunkStart - k
+
+                                k <- k - 1
+
+                        if found < 0 then
+                            let searchStart = max 0 (startIndex - chunkStart)
+
+                            if searchStart < span.Length then
+                                let hit = span.Slice(searchStart).IndexOf(needle.AsSpan(), StringComparison.Ordinal)
+
+                                if hit >= 0 then
+                                    found <- chunkStart + searchStart + hit
+
+                    if found < 0 && needleLength > 1 && span.Length > 0 && chunkEnd > startIndex then
+                        let capacity = needleLength - 1
+                        let keep = min capacity (carryLength + span.Length)
+
+                        if span.Length >= keep then
+                            span.Slice(span.Length - keep).CopyTo(Span(carry, 0, keep))
+                            carryLength <- keep
+                        else
+                            let oldKeep = keep - span.Length
+
+                            if oldKeep > 0 then
+                                Array.Copy(carry, carryLength - oldKeep, carry, 0, oldKeep)
+
+                            span.CopyTo(Span(carry, oldKeep, span.Length))
+                            carryLength <- keep
+
+                    absolute <- chunkEnd
+        finally
+            if not (isNull carry) then
+                ArrayPool<char>.Shared.Return carry
 
         found
-
-let private hasDiagnosticHeader (builder: StringBuilder) (sourcePath: string) =
-    let length = builder.Length
-    let prefixLength = sourcePath.Length
-    let mutable found = false
-    let mutable lineStart = 0
-
-    while lineStart < length && not found do
-        let mutable matched = 0
-
-        while matched < prefixLength && lineStart + matched < length && builder.[lineStart + matched] = sourcePath.[matched] do
-            matched <- matched + 1
-
-        if
-            matched = prefixLength
-            && lineStart + prefixLength < length
-            && builder.[lineStart + prefixLength] = '('
-        then
-            let afterParen = lineStart + prefixLength + 1
-            let mutable pos = afterParen
-
-            while pos < length && Char.IsDigit builder.[pos] do
-                pos <- pos + 1
-
-            if pos > afterParen && pos < length && builder.[pos] = ',' then
-                let colStart = pos + 1
-                pos <- colStart
-
-                while pos < length && Char.IsDigit builder.[pos] do
-                    pos <- pos + 1
-
-                if
-                    pos > colStart
-                    && pos + 3 <= length
-                    && builder.[pos] = ')'
-                    && builder.[pos + 1] = ':'
-                    && builder.[pos + 2] = ' '
-                then
-                    found <- true
-
-        if not found then
-            let mutable next = lineStart
-
-            while next < length && builder.[next] <> '\n' do
-                next <- next + 1
-
-            lineStart <- next + 1
-
-    found
-
-let private needsNormalization (normalizer: DiagnosticNormalizer) (builder: StringBuilder) =
-    if builder.Length = 0 then
-        false
-    else
-        match normalizer with
-        | DiagnosticNormalizer.StdinFs0078 -> indexOfInBuilderFrom builder stdinNeedle 0 >= 0
-        | DiagnosticNormalizer.WindowsPath(sourcePath, _) -> hasDiagnosticHeader builder sourcePath
 
 type RunTextWriter() as this =
     inherit TextWriter()
@@ -401,7 +384,7 @@ type RunTextWriter() as this =
             else
                 let builder = inner.GetStringBuilder()
 
-                if needsNormalization activeNormalizer builder then
+                if builder.Length > 0 then
                     let text = builder.ToString()
                     let normalized = mapLines activeNormalizer text
 

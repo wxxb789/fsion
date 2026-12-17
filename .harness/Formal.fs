@@ -92,6 +92,9 @@ module Formal =
               "epochAccounting"
               "adaptive-bound",
               "def bumpedWarmTarget: int = if (st.warm == 0 and st.warmTarget < MAX_WARM) st.warmTarget + 2 else st.warmTarget",
+              "adaptiveBounds"
+              "decay-trim",
+              ".with(\"warm\", st.warm),   // mutant:decay-trim",
               "adaptiveBounds" ] }
 
     let endpointSpec =

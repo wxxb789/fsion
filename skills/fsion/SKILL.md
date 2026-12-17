@@ -105,11 +105,19 @@ fsion warmup                  # start daemon and fill the configured pool
 fsion daemon stop             # stop this endpoint's daemon
 ```
 
-`--pool-size <n>` / `FSION_POOL_SIZE` (default 4) bounds the warm pool; `0` disables warm pooling.
-The pool adapts between a baseline depth of 1 and the bounded maximum (warm misses raise the
-target; idle cooldown decays it back). Pin a deterministic fixed depth with `FSION_WARM_DEPTH=<n>`
-(including `0`); optionally cap the adaptive maximum with `FSION_MAX_WARM_DEPTH=<n>` or change the
-idle cooldown with `FSION_WARM_DECAY_MS=<ms>`.
+`--pool-size <n>` / `FSION_POOL_SIZE` (default 4) is the hard upper bound for the warm pool; `0`
+disables warm pooling. The pool adapts between a baseline depth of 1 and that bound (pool misses
+raise the target; idle cooldown decays it back). `FSION_WARM_DEPTH=<n>` pins a deterministic fixed
+depth (including `0`), `FSION_MAX_WARM_DEPTH=<n>` caps the adaptive maximum, and
+`FSION_WARM_DECAY_MS=<ms>` changes the idle cooldown; the two depth overrides are clamped to
+`--pool-size`. These warm-pool variables are read when `fsiond` starts, so
+`FSION_WARM_DEPTH=2 fsion script.fsx` only applies them if that call auto-starts the daemon;
+restart a running daemon to change its policy.
+
+Post-idle tradeoff: the default baseline of 1 with a 30 s cooldown keeps idle RSS low, but a
+parallel burst right after an idle pause pays cold session creation for all but the first
+session. For bursty parallel agent loops where idle RSS is acceptable, pin `FSION_WARM_DEPTH=2`
+(or higher, within `--pool-size`) when starting the daemon.
 
 ## Honest boundaries
 

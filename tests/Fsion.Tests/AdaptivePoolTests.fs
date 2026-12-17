@@ -42,11 +42,10 @@ type AdaptivePoolUnitTests() =
         let policy =
             { MinDepth = 1
               MaxDepth = 3
-              Adaptive = true
               IdleDecayMs = 0L }
 
         let pool =
-            SessionPool(Spec.Builtin, 3, false, None, creationGate, processState, cleaner, ref 0, ignore, warmPolicy = policy)
+            SessionPool(Spec.Builtin, false, None, creationGate, processState, cleaner, ref 0, ignore, policy)
 
         pool.StartBackgroundReplenisher()
 
@@ -112,11 +111,10 @@ type AdaptivePoolUnitTests() =
         let policy =
             { MinDepth = 1
               MaxDepth = 3
-              Adaptive = true
               IdleDecayMs = 150L }
 
         let pool =
-            SessionPool(Spec.Builtin, 3, false, None, creationGate, processState, cleaner, ref 0, ignore, warmPolicy = policy)
+            SessionPool(Spec.Builtin, false, None, creationGate, processState, cleaner, ref 0, ignore, policy)
 
         pool.StartBackgroundReplenisher()
 
@@ -131,6 +129,31 @@ type AdaptivePoolUnitTests() =
         finally
             processState.AbortWedged()
             cleaner.DrainBlocking()
+
+    [<Fact>]
+    member _.``warm policy caps env overrides within configured pool size`` () =
+        let pinned = WarmPoolPolicy.resolve 3 (Some 9) (Some 2) None
+        Assert.Equal(3, pinned.MinDepth)
+        Assert.Equal(3, pinned.MaxDepth)
+        Assert.False(pinned.Adaptive)
+        Assert.Equal(0L, pinned.IdleDecayMs)
+
+        let maxCapped = WarmPoolPolicy.resolve 3 None (Some 9) (Some 500L)
+        Assert.Equal(1, maxCapped.MinDepth)
+        Assert.Equal(3, maxCapped.MaxDepth)
+        Assert.True(maxCapped.Adaptive)
+        Assert.Equal(500L, maxCapped.IdleDecayMs)
+
+        let disabled = WarmPoolPolicy.resolve 0 (Some 2) (Some 4) (Some 100L)
+        Assert.Equal(0, disabled.MinDepth)
+        Assert.Equal(0, disabled.MaxDepth)
+        Assert.False(disabled.Adaptive)
+
+        let zeroMax = WarmPoolPolicy.resolve 4 None (Some 0) None
+        Assert.Equal(0, zeroMax.MinDepth)
+        Assert.Equal(0, zeroMax.MaxDepth)
+        Assert.False(zeroMax.Adaptive)
+        Assert.Equal(DefaultWarmDecayMs, zeroMax.IdleDecayMs)
 
 type AdaptivePoolBlackBoxTests() =
     [<Fact>]
@@ -278,4 +301,14 @@ type AdaptivePoolBlackBoxTests() =
 
                 use zeroStatus = statusJson zeroContext zeroEnv
                 Assert.Equal(0, zeroStatus.RootElement.GetProperty("warmTarget").GetInt32())
-                Assert.Equal(0, zeroStatus.RootElement.GetProperty("warmMax").GetInt32())))
+                Assert.Equal(0, zeroStatus.RootElement.GetProperty("warmMax").GetInt32()))
+
+            withContext "adaptive-pin-clamped" (fun clampContext _ ->
+                let clampEnv = [ "FSION_WARM_DEPTH", "9"; "FSION_MAX_WARM_DEPTH", "99"; "FSION_WARM_DECAY_MS", "0" ]
+                let clamped = clampContext.Run([ "--pool-size"; "2"; "warmup" ], timeoutMs = 120000, extraEnv = clampEnv)
+                Assert.True(clamped.ExitCode = 0, clamped.Stderr)
+
+                use clampedStatus = statusJson clampContext clampEnv
+                Assert.Equal(2, clampedStatus.RootElement.GetProperty("poolSize").GetInt32())
+                Assert.Equal(2, clampedStatus.RootElement.GetProperty("warmTarget").GetInt32())
+                Assert.Equal(2, clampedStatus.RootElement.GetProperty("warmMax").GetInt32())))

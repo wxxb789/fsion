@@ -45,6 +45,7 @@ type SessionHostOptions =
     { EndpointName: string
       GenerationId: string
       PoolSize: int
+      WarmPolicy: WarmPoolPolicy
       SessionTtlMinutes: float
       TrimIdleMinutes: float
       Oneshot: bool
@@ -180,13 +181,6 @@ type SessionHost(options: SessionHostOptions) =
     let runnerPool = RunnerThreadPool()
     let () = initializeBaseline ()
     let daemonBaselineGlobalState = captureGlobalState ()
-    let configuredPoolSize = if options.Oneshot then 1 else max 0 options.PoolSize
-
-    let warmPolicy =
-        if options.Oneshot then
-            WarmPoolPolicy.fixedDepth 1
-        else
-            WarmPoolPolicy.resolve options.PoolSize
 
     let claimWaiters = ref 0
     let creationGate = new SemaphoreSlim(1, 1)
@@ -207,7 +201,6 @@ type SessionHost(options: SessionHostOptions) =
     let pool =
         SessionPool(
             options.Prelude,
-            configuredPoolSize,
             options.Oneshot,
             options.LogPath,
             creationGate,
@@ -215,7 +208,7 @@ type SessionHost(options: SessionHostOptions) =
             cleaner,
             claimWaiters,
             logDetail,
-            warmPolicy = warmPolicy
+            options.WarmPolicy
         )
 
     let namedStore =
@@ -449,13 +442,14 @@ type SessionHost(options: SessionHostOptions) =
                                     if not request.CheckOnly then
                                         Interlocked.Increment(&executed.contents) |> ignore
 
-                                    let materializeOutputs = capturedExit.IsNone
-
-                                    { ExitCode = exitCode
-                                      StandardOut = if materializeOutputs then outWriter.SafeText() else ""
-                                      StandardError = if materializeOutputs then errWriter.SafeText() else ""
-                                      Diagnostics = diagnostics
-                                      TimedOut = false }
+                                    match capturedExit with
+                                    | Some (code, marker) -> exitOutcome code marker
+                                    | None ->
+                                        { ExitCode = exitCode
+                                          StandardOut = outWriter.SafeText()
+                                          StandardError = errWriter.SafeText()
+                                          Diagnostics = diagnostics
+                                          TimedOut = false }
                                 finally
                                     Volatile.Write(&evaluationStarted.contents, 0)
                             finally
@@ -606,7 +600,7 @@ type SessionHost(options: SessionHostOptions) =
                 | :? InvalidWorkingDirectoryException as ex -> invalidWorkingDirectoryOutcome ex
 
             match capturedExit with
-            | Some (code, marker) -> exitOutcome code marker
+            | Some _ -> outcome
             | None when Volatile.Read(&timeoutFired.contents) = 1 ->
                 let message = timeoutMessage timeoutMs
                 let appended = appendMessage outcome.StandardError message

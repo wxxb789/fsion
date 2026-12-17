@@ -237,3 +237,16 @@ module Client =
         (protocolAssembly: string option)
         : string =
         buildClientWithOptions false repoRoot outputDirectory runtimeIdentifier framework protocolAssembly
+
+    let testProtocol (repoRoot: string) (quiet: bool) : string =
+        let zig = resolveZigBinary repoRoot
+        let source = Path.Combine(repoRoot, "src", "fsion-client", "protocol.zig")
+        let result = Proc.runCapture repoRoot [] (Some(TimeSpan.FromMinutes(2.0))) zig [ "test"; source ]
+
+        if result.ExitCode <> 0 then
+            failwithf "zig protocol tests failed with exit code %d: %s" result.ExitCode (Proc.combined result)
+
+        if not quiet then
+            printfn "zig protocol tests passed: protocol.zig"
+
+        "protocol.zig"

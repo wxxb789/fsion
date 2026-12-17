@@ -13,109 +13,142 @@ and OS-agnostic test bodies; it is not claimed as executed here.
 | Area | Files |
 |---|---|
 | Contract | `docs/goals/0015-adaptive-pool-hotpath-benchmarks-and-agent-skill.md`; `0013` and `0014` moved to `docs/goals/archive/` with archive-depth evidence links repaired only |
-| Adaptive pool runtime | `src/Fsion.Protocol/Protocol.fs` (`FSION_WARM_DEPTH`, `FSION_MAX_WARM_DEPTH`, `FSION_WARM_DECAY_MS`, additive `StatusInfo.WarmTarget`/`WarmMax`), `src/fsiond/SessionPool.fs` (`WarmPoolPolicy`, bounded target, idle decay), `src/fsiond/SessionHost.fs`, `src/fsiond/Server.fs` |
-| Zig status codec | `src/fsion-client/protocol.zig` (optional trailing `warm_target`/`warm_max` with `poolSize` fallback), `daemon.zig` plain status line, `json.zig` JSON keys |
-| Hot-path polish | `src/fsiond/RunTextWriter.fs` (`DiagnosticNormalizer`, span scans, marker truncation), `src/fsiond/FsiEvaluator.fs` (span whitespace/`#if` checks, normalizer reuse, no redundant output materialization), `src/fsiond/SessionHost.fs` (captured-exit one-materialization output), `src/fsiond/GlobalHooks.fs` (fixed 13-slot flat `HookSnapshot` + `uint16 Active` bitmask) |
-| Formal model | `specs/quint/reactor.qnt` (`MIN_WARM=1`, `MAX_WARM=2`, `warmTarget`, `bumpedWarmTarget`, `ensureRaiseTarget`, `decayWarmTarget`, `adaptiveBounds`, `observeAdaptiveBump`, `observeAdaptiveDecay`), `.harness/Formal.fs` (13 reactor witnesses, 10 reactor mutants), `specs/quint/traces/*.itf.json` (13 regenerated reactor traces including `adaptive-bump` and `adaptive-decay`), `tests/Fsion.Tests/FormalTraceReplayTests.fs` |
-| Tests | `tests/Fsion.Tests/AdaptivePoolTests.fs` (5 facts), `fsproj` include; existing `IsolationTests`, `ParityTests`, `StreamingTests`, `StateGuardTests`, `FormalTraceReplayTests` |
-| Benchmarks | `bench/run-bench.py` (Protocol v8 metrics, adaptive 12-script burst, batch mode, warm-pool reset before batch comparisons), `docs/evidence/0015-benchmark-report.md`, `docs/evidence/0015-benchmark-results.json` |
+| Adaptive pool runtime | `src/Fsion.Protocol/Protocol.fs` (`WarmPoolPolicy` with clamped `FSION_WARM_DEPTH`/`FSION_MAX_WARM_DEPTH` resolution and `FSION_WARM_DECAY_MS`, v8-gated `StatusInfo.WarmTarget`/`WarmMax`), `src/fsiond/SessionPool.fs` (required `warmPolicy`, bounded target, idle decay), `src/fsiond/Program.fs` (single env parse and policy resolution), `src/fsiond/SessionHost.fs`, `src/fsiond/Server.fs` |
+| Zig status codec | `src/fsion-client/protocol.zig` (reads `warm_target`/`warm_max` together or neither, `poolSize` fallback, ignores trailing status bytes; boundary tests), `daemon.zig` plain status line, `json.zig` JSON keys |
+| Hot-path polish | `src/fsiond/RunTextWriter.fs` (`DiagnosticNormalizer`, span line mapping, `String.Concat`, chunk scan with pooled carry, marker truncation), `src/fsiond/FsiEvaluator.fs` (span whitespace/`#if` checks, normalizer reuse including `WindowsPath` stdin FS0078 parity), `src/fsiond/SessionHost.fs` (direct captured-exit outcome), `src/fsiond/GlobalHooks.fs` (one 13-entry `HookSlot[]` table, privately constructed `HookSnapshot`, `uint16 Active` mask computed by factory) |
+| Formal model | `specs/quint/reactor.qnt` (`MIN_WARM=1`, `MAX_WARM=2`, `warmTarget`, `bumpedWarmTarget`, `ensureRaiseTarget`, `decayWarmTarget` with trim mutant, `adaptiveBounds`, `observeAdaptiveBump`, `observeAdaptiveDecay`), `.harness/Formal.fs` (13 reactor witnesses, 11 reactor mutants), `specs/quint/traces/*.itf.json` (13 regenerated reactor traces including `adaptive-bump` and `adaptive-decay`), `tests/Fsion.Tests/FormalTraceReplayTests.fs` (real adaptive `SessionPool` replay) |
+| Tests | `tests/Fsion.Tests/AdaptivePoolTests.fs` (6 facts), `tests/Fsion.Tests/ProtocolStatusTests.fs` (v7 legacy status), `tests/Fsion.Tests/FormalTraceReplayTests.fs` (adaptive trace pool replay), `src/fsion-client/protocol.zig` (2 Zig tests invoked by gate `zig-client`); existing `IsolationTests`, `ParityTests`, `StreamingTests`, `StateGuardTests` |
+| Benchmarks | `bench/run-bench.py` (core interleaved rounds, burst) and `bench/bench_modes.py` (adaptive burst, batch, phase probe, report), `docs/evidence/0015-benchmark-report.md`, `docs/evidence/0015-benchmark-results.json` |
 | Skill and docs | `skills/fsion/SKILL.md`, `README.md`, `docs/runtime-invariants.md`, `docs/goals/README.md` |
 
-Largest touched hand-written files: `bench/run-bench.py` 1000 lines, `specs/quint/reactor.qnt`
-918, `tests/Fsion.Tests/FormalTraceReplayTests.fs` 891, `src/fsiond/FsiEvaluator.fs` 794,
-`src/fsiond/SessionHost.fs` 758, `src/fsiond/SessionPool.fs` 755, `src/fsiond/Server.fs` 732,
-`src/fsion-client/daemon.zig` 730, `src/fsion-client/json.zig` 686, `src/Fsion.Protocol/Protocol.fs`
-664, `src/fsiond/GlobalHooks.fs` 660, `.harness/Formal.fs` 557, `src/fsiond/RunTextWriter.fs` 497,
-`tests/Fsion.Tests/AdaptivePoolTests.fs` 281, `src/fsion-client/protocol.zig` 269 — all
-`<= 1000` LOC (gate `loc-guard`).
+Largest touched hand-written files: `tests/Fsion.Tests/FormalTraceReplayTests.fs` 998 lines,
+`specs/quint/reactor.qnt` 917, `src/fsiond/FsiEvaluator.fs` 794, `src/fsiond/SessionHost.fs` 752,
+`src/Fsion.Protocol/Protocol.fs` 708, `src/fsiond/SessionPool.fs` 689, `bench/bench_modes.py`
+681, `src/fsiond/GlobalHooks.fs` 654, `bench/run-bench.py` 618, `.harness/Formal.fs` 560,
+`src/fsiond/RunTextWriter.fs` 480, `src/fsion-client/protocol.zig` 344,
+`tests/Fsion.Tests/AdaptivePoolTests.fs` 314, `tests/Fsion.Tests/ProtocolStatusTests.fs` 80 — all
+`<= 1000` LOC (gate `loc-guard`; the existing `SeamCTests.fs` remains untouched at 962 lines).
 
 ## 2. Bounded adaptive SessionPool and status extension
 
-Policy: `--pool-size` / `FSION_POOL_SIZE` is the configured upper bound (default 4; `0` disables
-warm sessions). Without a pin, `minWarmDepth = 1`, `maxWarmDepth` defaults to the configured
-maximum (or `FSION_MAX_WARM_DEPTH`), the target starts at `1`, a pool miss records demand time and
+Policy: `--pool-size` / `FSION_POOL_SIZE` is the hard configured upper bound (default 4; `0`
+disables warm sessions). `WarmPoolPolicy.resolve` clamps both `FSION_MAX_WARM_DEPTH` (adaptive
+maximum) and `FSION_WARM_DEPTH` (fixed pin, including `0`) to that configured bound; invalid or
+negative env values are ignored, `FSION_WARM_DECAY_MS` defaults to `30000` (`0` disables decay),
+and `Adaptive` is derived as `MaxDepth > MinDepth`. `Program.fs` parses the env values once and
+calls `WarmPoolPolicy.resolve` once next to `PoolSize`; `SessionPool` requires the resolved policy.
+Without a pin, `minWarmDepth = 1`, the target starts at `1`, a pool miss records demand time and
 raises the target `+1` up to `maxWarmDepth` (waking the replenisher), and `EnsureWarm` raises the
-target to `maxWarmDepth` before waiting. `FSION_WARM_DEPTH` pins `min == max == target` (including
-`0`); `FSION_WARM_DECAY_MS` sets the idle cooldown (default 30000 ms, `0` disables decay). After
-the cooldown with no claimants, warmup waiters, replenisher, publication, or creation gate,
-`decayWarmTarget` returns the target to `minWarmDepth` and drains excess warm sessions per slot
-through the existing discard/cleaner/collectible unload path.
+target to `maxWarmDepth` before waiting. The warm-pool variables are daemon-start settings: a
+bare `FSION_WARM_DEPTH=... fsion ...` applies them only when that call auto-starts the daemon.
 
-`StatusInfo` appends optional trailing `WarmTarget`/`WarmMax` after `GenerationId`; the Zig client
-accepts the extension or falls back to `poolSize`, and `daemon status --json` adds `warmTarget` and
-`warmMax` without removing any field. Example from the built net10.0 client during skill smoke:
-`{"running":true,...,"poolSize":4,...,"warmTarget":4,"warmMax":4}`.
+Decay: the replenisher calls `decayIdleTarget` only when `MaxDepth > MinDepth`, `IdleDecayMs > 0`,
+`claimWaiters = 0` and `ensureWarmActive = 0`; under `poolGate` it then requires demand idle time
+`>= IdleDecayMs` and no slot `Claimers`/`WarmupWaiters` (publication and creation-gate invariants
+follow from running on the replenisher thread). When all hold, `warmTarget` returns to
+`minWarmDepth` and excess warm sessions per slot go through the existing discard/cleaner path
+(collectible unload).
 
-`Fsion.Tests.AdaptivePoolTests` (5 facts):
+`StatusInfo` carries additive trailing `WarmTarget`/`WarmMax` after `GenerationId`.
+`writeResponsePayloadWithVersion` writes those two fields only for response version `>= 8`; a v7
+response omits them so the released v0.2.0 v7 client still decodes `daemon status` (its decoder
+requires exact payload consumption). F# `parseResponse` and Zig `protocol.zig` both read the
+warm pair together or neither and fall back both fields to `PoolSize` when absent; the Zig decoder
+also ignores trailing bytes after known status fields like F#. `ProtocolStatusTests` covers a v7
+writer frame, a raw legacy v7 status frame, and a v8 frame; `protocol.zig` has two Zig tests for
+the legacy/pair/trailing cases, and gate `zig-client` runs them. `daemon status --json` adds
+`warmTarget` and `warmMax` without removing any field. Example from the built net10.0 client
+during skill smoke: `{"running":true,...,"poolSize":4,...,"warmTarget":4,"warmMax":4}`.
 
-- `unit burst bumps target to max and decays back to min after idle cooldown` exercises the
-  unit-level claim/replenish/decay state machine with a short cooldown.
-- `burst contention scales warm target within max and subsequent burst hits warm pool` drives a
-  real `fsion`/`fsiond` pair over IPC with `FSION_MAX_WARM_DEPTH=2`, checks `warmTarget` rises
-  `1 -> 2` within `warmMax`, and verifies the following sustained burst does not add cold claims.
-- `idle decay returns warm target and warm sessions to baseline` observes status `warmTarget`
-  returning `4 -> 1`, warm count returning to baseline, and script assemblies unloading.
-- `explicit FSION_WARM_DEPTH pins fixed depth through contention and decay` requires
-  `warmTarget == warmMax == 2` after a burst and after the idle window.
-- `FSION_WARM_DEPTH=0 disables warm pooling and status reports zero target/max` requires
-  `warmTarget == 0` and `warmMax == 0` with no warm sessions retained.
+`Fsion.Tests.AdaptivePoolTests` (6 facts; three unit facts in `AdaptivePoolUnitTests` and three
+black-box facts in `AdaptivePoolBlackBoxTests`):
 
-Focused run before the gate: `AdaptivePoolTests` passed 5/5 on `net11.0`; the full gate legs
-below re-run the complete product suites on both TFMs.
+- `burst contention scales adaptive target within max and later claims stay warm` exercises the
+  unit-level claim/replenish state machine with `IdleDecayMs = 0`.
+- `idle decay returns adaptive target and warm count to min depth` exercises the unit-level
+  cooldown (`IdleDecayMs = 150`) and verifies no alive disposed sessions remain.
+- `warm policy caps env overrides within configured pool size` verifies `WarmPoolPolicy.resolve`
+  clamps both depth overrides to the configured maximum, honors `0`/configured-0 disables, and
+  keeps the default decay.
+- `burst contention scales warm target and a subsequent burst has no cold claims` drives a real
+  `fsion`/`fsiond` pair over IPC with `FSION_MAX_WARM_DEPTH=2` and `FSION_WARM_DECAY_MS=0`,
+  checks `warmTarget` rises `1 -> 2` within `warmMax`, and verifies the following two-script
+  burst does not add cold claims.
+- `idle decay returns warm target count and script assemblies to baseline` uses
+  `FSION_WARM_DECAY_MS=800` after `warmup`, observes `warmTarget` `4 -> 1`, `PoolWarm = 1`,
+  `AliveDisposedSessions = 0`, `ScriptAssemblies <= 1`, and `warmMax` remaining 4.
+- `explicit FSION_WARM_DEPTH pins fixed depth and zero disables warm pooling` sets
+  `FSION_WARM_DEPTH=2`, `FSION_MAX_WARM_DEPTH=4`, `FSION_WARM_DECAY_MS=0` (decay disabled),
+  requires `warmTarget == warmMax == 2` after its burst with no idle window waited, and nests
+  both the `FSION_WARM_DEPTH=0` cold-pool case and a clamp case (`FSION_WARM_DEPTH=9` with
+  `--pool-size 2` reports `poolSize == warmTarget == warmMax == 2`).
+
+The full gate legs in section 6 re-run the complete product suites (including these facts and
+the Zig `protocol.zig` tests) on both TFMs.
 
 ## 3. Hot-path zero-allocation polish
 
-`RunTextWriter.fs` now owns one `DiagnosticNormalizer` (`StdinFs0078` or
+`RunTextWriter.fs` owns one `DiagnosticNormalizer` (`StdinFs0078` or
 `WindowsPath(sourcePath, fileName)`) applied line-by-line over `ReadOnlySpan<char>` chunks only
-when a line changes, with `SafeContainsFrom` scanning appended chunks, `SafeTextBeforeMarker` /
-`TruncateBeforeMarker` / `SafeTextBeforeMarker` for single-materialization exit-marker handling,
-and span-based `indexOfInBuilderFrom` (KMP) for the marker. `FsiEvaluator.fs` reuses the same
-normalizer for buffered and streamed diagnostics, checks interaction whitespace and `#if` headers
-with spans, and scans only newly appended stderr for compiler errors; `SessionHost.fs` skips
-Stdout/Stderr materialization when a captured exit marker already provides the terminal text.
-`ParityTests`, `StreamingTests`, and `StateGuardTests` (50 focused tests on `net11.0` before the
-gate) stayed green with byte-identical plain/JSON/streamed diagnostics and output.
+when a line changes. The `WindowsPath` case applies `normalizeStdinLine` after path rewriting so
+the old stdin FS0078 behavior is preserved unconditionally; `normalizeDiagnosticLine` builds its
+result with `String.Concat` over spans. `SafeContainsFrom` skips chunks before `startIndex` and
+`indexOfInBuilderFrom` uses a pooled-carry chunk scan (no per-call KMP `int[]` allocation);
+`SafeTextBeforeMarker` / `TruncateBeforeMarker` / `SafeTextBeforeMarker` keep exit-marker handling
+to one output materialization. `NormalizeBuffered` keeps only the `builder.Length = 0` early exit
+before the lazy-builder `mapLines` pass. `FsiEvaluator.fs` reuses the same normalizer for buffered
+and streamed diagnostics, checks interaction whitespace and `#if` headers with spans, and scans
+only newly appended stderr for compiler errors; `SessionHost.fs` returns `exitOutcome` directly
+from the evaluation branch when `capturedExit` is `Some` instead of materializing placeholder
+empty outputs. `ParityTests`, `StreamingTests`, and `StateGuardTests` stayed green with
+byte-identical plain/JSON/streamed diagnostics and output.
 
-`GlobalHooks.fs` replaces the dynamic per-site `HookSite` closure/dictionary layout with a fixed
-13-slot flat `HookSnapshot` (`Slots: Delegate[][]`, compile-time slot constants) and a `uint16`
-active-slot bitmask; snapshot/add/remove/diff paths use direct indices and `handlersOf/ofEntries`
-helpers with no name lookup. Multiset duplicate handling, ALC/MVID ownership, named-session
-`SavedHandlers` reattachment, drift detection, and `reactor.qnt` hook ownership semantics are
-unchanged; `IsolationTests`, `StateGuardTests`, `FormalTraceReplayTests`, and `ParityTests` pass.
+`GlobalHooks.fs` replaces the dynamic per-site `HookSite` closure/dictionary layout with one
+fixed 13-entry `HookSlot[]` table (name, field, target, event, event target) and a privately
+constructed `HookSnapshot` whose `uint16 Active` mask is computed by its `Create` factory from
+non-empty slots; snapshot/add/remove/diff paths use direct indices, `slotOfName` returns a `-1`
+sentinel without allocating an option, and `handlersOf/ofEntries` use the integer slot index.
+Multiset duplicate handling, ALC/MVID ownership, named-session `SavedHandlers` reattachment,
+drift detection, and `reactor.qnt` hook ownership semantics are unchanged; `IsolationTests`,
+`StateGuardTests`, `FormalTraceReplayTests`, and `ParityTests` pass.
 
 ## 4. Formal verification
 
-Command (Quint 0.35.0, TLC 2026.12.16, Temurin 25.0.5.1):
+Command (Quint 0.35.0, TLC 2026.12.18, Temurin 25.0.5.1):
 
 ```powershell
 $env:QUINT_BIN = 'Q:\.tools\.npm-global\node_modules\@informalsystems\quint\dist\src\cli.js'
 dotnet fsi build.fsx -- formal
 ```
 
-Result: **FORMAL: PASS**, `11 steps, 0 failed` in **21m 49s**.
+Result: **FORMAL: PASS**, `11 steps, 0 failed` in **19m 55s**.
 
 | Step | Result |
 |---|---|
-| toolchain | PASS (Quint 0.35.0, OpenJDK 25) |
-| reactor: typecheck | PASS |
-| reactor: TLC | PASS, safety holds, **143,670,442 generated / 20,115,285 distinct states, depth 48** (342.20 s), including `adaptiveBounds` (`MIN_WARM <= warmTarget <= MAX_WARM`, `warm <= warmTarget`) |
-| reactor: observations | PASS, **13 reachability witnesses** (108.27 s), including `adaptive-bump` (`observeAdaptiveBump`: target `MAX_WARM` with `ensureState == 0`) and `adaptive-decay` (`observeAdaptiveDecay`: `ensureState == 2`, target `MIN_WARM`, `warm <= MIN_WARM`) |
-| reactor: mutations | PASS, **10 counterexamples** (341.63 s), including `adaptive-bound` (`bumpedWarmTarget` `+2` mutant violates `adaptiveBounds`) |
-| endpoint: typecheck | PASS |
-| endpoint: TLC | PASS, 2,810,145 generated / 1,891,959 distinct, depth 46 (31.10 s) |
-| endpoint: observations | PASS, **32 witnesses** (147.02 s) |
-| endpoint: mutations | PASS, **22 counterexamples** (98.28 s) |
-| conformance | PASS (226.06 s), `FormalTraceReplayTests` against generated traces on **net10.0 and net11.0** |
-| hygiene | PASS, no Apalache state in the repository |
+| toolchain | PASS (Quint 0.35.0, OpenJDK 25, 1.32 s) |
+| reactor: typecheck | PASS (3.68 s) |
+| reactor: TLC | PASS, safety holds, **143,670,442 generated / 20,115,285 distinct states, depth 48** (325.49 s), including `adaptiveBounds` (`MIN_WARM <= warmTarget <= MAX_WARM`, `warm <= warmTarget`) |
+| reactor: observations | PASS, **13 reachability witnesses** (87.12 s), including `adaptive-bump` (`observeAdaptiveBump`: target `MAX_WARM` with `ensureState == 0`) and `adaptive-decay` (`observeAdaptiveDecay`: `ensureState == 2`, target `MIN_WARM`, `warm <= MIN_WARM`) |
+| reactor: mutations | PASS, **11 counterexamples** (308.54 s), including `adaptive-bound` (`bumpedWarmTarget` `+2` mutant violates `adaptiveBounds`) and `decay-trim` (`decayWarmTarget` skipping warm trimming leaves `warm > warmTarget`, violating `adaptiveBounds`) |
+| endpoint: typecheck | PASS (2.98 s) |
+| endpoint: TLC | PASS, 2,810,145 generated / 1,891,959 distinct, depth 46 (30.69 s) |
+| endpoint: observations | PASS, **32 witnesses** (124.57 s) |
+| endpoint: mutations | PASS, **22 counterexamples** (78.86 s) |
+| conformance | PASS (224.76 s), `FormalTraceReplayTests` against generated traces on **net10.0 and net11.0** (including the real adaptive `SessionPool` bump/decay replay) |
+| hygiene | PASS, no Apalache state in the repository (0.00 s) |
 
-The first formal attempt after adding adaptive transitions failed only `observeFifoQueue` at
-`--max-steps=30` (the simulator exhausted 20,000 samples before reaching a two-waiter FIFO queue;
-22.2 s). Raising that witness bound to `50` steps (seed `31`) made all 13 reactor witnesses pass;
-`fifo-queue.itf.json` and the other reactor traces were regenerated and copied into
-`specs/quint/traces/` (13 files, `#meta.source` normalized to `specs/quint/reactor.qnt`). Endpoint
-traces stayed unchanged.
+All 13 reactor traces in `specs/quint/traces/` were regenerated by this run (13 files,
+`#meta.source` normalized to `specs/quint/reactor.qnt`); endpoint traces stayed unchanged. The
+`fifo-queue` witness keeps its seed `31` / max-steps `50` bound; `adaptive-bump` and
+`adaptive-decay` keep seed `3`/30 and seed `1`/40 respectively.
 
 ## 5. Honest 2026 v0.3.0 benchmark evidence
+
+Provenance: these measurements were collected on the Phase-1 Goal 0015 build (commit
+`e1f54d0`, 2026-12-18) with the command below and salt `b0521a2a`. The review follow-up edits
+changed v7 status-frame gating, warm-policy clamping/parsing, tests, docs, and refactors; the
+30-round benchmark was not re-collected after those edits, and the raw data in
+`docs/evidence/0015-benchmark-results.json` are the unmodified Phase-1 run.
 
 Environment recorded by the harness:
 
@@ -162,8 +195,10 @@ per-round hashes are in `docs/evidence/0015-benchmark-results.json`):
 | `diverse` | powershell | 363.9 | 639.9 | 319.2 | 943.8 |
 
 This run was noisy on a shared/virtualized host (for example `hello` fsion mean 112.6 ms with
-stdev 167.0 ms and one 563 ms outlier; dotnet-fsi `hello` mean 2231.7 ms with p95 4314.9 ms).
-Medians are reported above; no outliers were dropped. `fsion` speedups over `dotnet fsi`:
+stdev 167.0 ms and **four periodic outliers at rounds 7, 14, 21, and 28: 577.1, 506.0, 502.4,
+and 521.1 ms**; dotnet-fsi `hello` mean 2231.7 ms with p95 4314.9 ms). The every-7-rounds pattern
+is pre-existing behavior, not a Goal 0015 regression. Medians are reported above; no outliers
+were dropped. `fsion` speedups over `dotnet fsi`:
 `hello` **42.8x**, `typical` **35.2x**, `diverse` **46.5x**; `fsion`/`bun` median ratios were
 0.70x, 0.92x, and 0.73x. Overall AC-07 verdict: **PASS** (`typical` 35.2x >= 20x, 0.924x bun
 <= 1.00x). Goal 0006 thresholds: `hello FSI speedup` 42.8x vs `>= 50x` **FAIL** and `typical FSI
@@ -191,13 +226,19 @@ Daemon started on a separate endpoint with `--pool-size 12` and **no warmup**, r
 - `poolTarget` **1 -> 12**, `poolWarm` **1 -> 12**, `coldClaims` **0 -> 11**, `executed`
   **0 -> 12**, `scriptAssemblies` **1 -> 12**, `aliveDisposedSessions` 0
 - managed heap **45,407,816 -> 387,833,904 bytes** at the post-burst reading (12 warm sessions
-  retained; idle decay returns them to baseline after the 30 s cooldown)
+  retained; this run used `--pool-size 12` rather than the default maximum of 4)
 - item timings: `202.9, 796.5, 753.7, 867.4, 878.8, 751.8, 718.2, 844.0, 719.0, 634.4, 561.9,
   483.6` ms; median **735.4 ms**, p95/max **878.8 ms**
 
 Honest caveat: scaling the target during sequential cold misses does not eliminate the FCS
 creation cost of that first burst when the daemon starts at baseline and no warm pool exists;
-subsequent bursts (and the warm-pool burst above) hit the scaled pool with zero cold claims.
+the warm-pool burst above starts from a full pool and stays at 62.9 ms. This benchmark measured
+only the first adaptive burst from baseline; it did **not** measure a second adaptive burst or
+the default 30 s idle decay. Those behaviors are covered separately by the black-box
+`AdaptivePoolTests`: a subsequent two-script burst at `FSION_MAX_WARM_DEPTH=2` adds no cold
+claims, and `FSION_WARM_DECAY_MS=800` returns `warmTarget` from 4 to 1 with `PoolWarm = 1` and
+`ScriptAssemblies <= 1`. The default 30 s cooldown is a policy setting, not a measured value in
+this benchmark run.
 
 ### Batch mode
 
@@ -206,17 +247,19 @@ process invocations of the same generated scripts. The fsion pool was warmed bef
 path so both rows start from the same full warm pool (a first harness attempt without that reset
 measured the post-batch refill cost and was discarded as an ordering artifact):
 
-| Path | Total ms | Median / item ms | p95 / item ms | Items |
-|---|---:|---:|---:|---:|
-| fsion batch (one process) | 416.4 | 34.7 | — | 12 |
-| fsion CLI (separate processes) | 709.8 | 55.0 | 81.2 | 12 |
-| dotnet fsi CLI (separate processes) | 21,976.1 | 1,810.1 | 2,019.0 | 12 |
+| Path | Total ms | Mean / item (wall) ms | Median / run ms | p95 / run ms | Items |
+|---|---:|---:|---:|---:|---:|
+| fsion batch (one process) | 416.4 | 34.7 | — | — | 12 |
+| fsion CLI (separate processes) | 709.8 | 59.1 | 55.0 | 81.2 | 12 |
+| dotnet fsi CLI (separate processes) | 21,976.1 | 1,831.3 | 1,810.1 | 2,019.0 | 12 |
 
 All 12 batch items exited 0 with byte-identical stdout and matching item ids; `batch` is a
-buffered NDJSON lane, not live streaming. Caveat: `dotnet fsi` pays ~1.8 s per process, so its
+buffered NDJSON lane, not live streaming. The fsion batch row's `Mean / item (wall)` is
+whole-process total divided by 12, not a median (the report column is labeled accordingly);
+CLI median/p95 columns are per separate process run. Caveat: `dotnet fsi` pays ~1.8 s per process, so its
 21.98 s total is dominated by startup; `fsion batch` is **52.8x** faster in total than 12
 `dotnet fsi` processes and **1.7x** faster in total than 12 separate warm `fsion` CLI processes
-(its per-item median is 34.7 ms vs 55.0 ms).
+(its mean wall per item is 34.7 ms vs 59.1 ms mean per CLI run, whose median is 55.0 ms).
 
 ### Typical phase probe
 
@@ -246,26 +289,25 @@ with an isolated endpoint:
 ## 6. Gate legs
 
 - `dotnet fsi build.fsx -- gate --framework net10.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8) on retry: build 4.43 s; Zig client 7.72 s (144,896 bytes); product tests **250 passed /
-  0 failed** (18 m 19 s); harness tests **162 passed / 0 failed** (57 s); line endings 209 tracked
-  and 217 non-ignored files clean; lockfile hygiene clean; LOC guard **93 source files
-  <= 1000**; secret scan clean (217 staged files). The first net10.0 gate attempt failed only
-  `HardeningTests.runtimeconfig enables ConserveMemory and idle working set trims on Windows`
-  (`WorkingSet64 before=44 MB -> after=70 MB`), an environmental memory-trim flake; the focused
-  runtimeconfig tests passed 3/3 in 14 s and the full retry passed 250/250.
+  (8/8): build 18.41 s; Zig client 4.12 s (144,896 bytes, including 2 passing `protocol.zig`
+  Zig tests); product tests **253 passed / 0 failed** (17 m 22 s); harness tests **162 passed /
+  0 failed** (46 s); line endings 217 tracked and 219 non-ignored files clean; lockfile hygiene
+  clean; LOC guard **95 source files <= 1000**; secret scan clean (219 staged files).
 - `dotnet fsi build.fsx -- gate --framework net11.0 --filter "Category!=Perf"`: **GATE PASS**
-  (8/8): build 20.88 s; Zig client 2.78 s (144,896 bytes); product tests **250 passed /
-  0 failed** (16 m 31 s); harness tests **162 passed / 0 failed** (41 s); line endings 209
-  tracked and 217 non-ignored files clean; lockfile hygiene clean; LOC guard **93 source files
-  <= 1000**; secret scan clean (217 staged files).
+  (8/8): build 18.28 s; Zig client 3.91 s (144,896 bytes, including 2 passing `protocol.zig`
+  Zig tests); product tests **253 passed / 0 failed** (17 m 21 s); harness tests **162 passed /
+  0 failed** (49 s); line endings 217 tracked and 219 non-ignored files clean; lockfile hygiene
+  clean; LOC guard **95 source files <= 1000**; secret scan clean (219 staged files).
 
 ## 7. Hygiene and commit
 
 - `git ls-files --eol` and `git ls-files -co --exclude-standard` were checked after the final
   edits: every entry is `i/lf` or `i/none`, and non-ignored text files contain no CR bytes
   (matching the gate `line-endings` result).
-- LOC guard: 93 hand-written source files `<= 1000` LOC, including `bench/run-bench.py` at
-  exactly 1000 and `specs/quint/reactor.qnt` at 918.
+- LOC guard: 95 hand-written source files `<= 1000` LOC; largest touched files are
+  `tests/Fsion.Tests/FormalTraceReplayTests.fs` (998), `specs/quint/reactor.qnt` (917),
+  `bench/bench_modes.py` (681), and `bench/run-bench.py` (618), with no compressed formatting or
+  `;`-chaining in the benchmark scripts.
 - `git status --short` is clean after committing on `feat/goal-0015-adaptive-pool-bench-skill`.
 - No tag, push, or PR created; historical `0005` (and all other pre-existing) evidence is
   untouched; new evidence is additive under `docs/evidence/0015-*`.

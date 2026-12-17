@@ -39,7 +39,7 @@ module private FormalModel =
     let FileWaiter, NoToken, ReadToken, WriteToken = 4, 0, 1, 2
     let NamedTurn, NestedTurn, TurnCount = 1, 2, 3
     let BudgetInf, BudgetFull, BudgetShared = 0, 1, 2
-    let MinWarm, TargetWarm, MaxSessions, TagBuiltin, TagFileV1, TagFileV2 = 1, 2, 4, 0, 1, 2
+    let MinWarm, MaxWarm, MaxSessions, TagBuiltin, TagFileV1, TagFileV2 = 1, 2, 4, 0, 1, 2
     let EpochMarker = "FSION_FORMAL_EPOCH"
     let RelativeSource = "specs/quint/reactor.qnt"
     let epochOf (turn: int) = if turn <= 1 then 1 else 2
@@ -182,7 +182,6 @@ module private FormalModel =
                && (state.Publishing = 0 || state.CreationGate = 0))
               "poolAccounting",
               (state.Warm >= 0
-               && state.Warm <= TargetWarm
                && state.SessionsCreated >= 0
                && state.SessionsCreated <= MaxSessions
                && state.SessionsCreated >= state.Warm + state.Claimers
@@ -193,7 +192,7 @@ module private FormalModel =
                && (state.ClaimedSlotPresent = 0 || state.Slots >= 1))
               "adaptiveBounds",
               (state.WarmTarget >= MinWarm
-               && state.WarmTarget <= TargetWarm
+               && state.WarmTarget <= MaxWarm
                && state.Warm <= state.WarmTarget)
               "retentionProtectsClaimers", (state.Claimers = 0 || state.ClaimedSlotPresent = 1)
               "ensureTagSound",
@@ -345,8 +344,8 @@ module private FormalModel =
               |> List.exists (fun state ->
                   state.ActiveRuns = 0 && state.Status |> List.contains DoneInvalidCwd))
           "retention", (fun states -> states |> List.exists (fun state -> state.Slots = 3 && state.Claimers > 0))
-          "ensure-warm", (fun states -> states |> List.exists (fun state -> state.EnsureState = 2 && state.Warm = TargetWarm))
-          "adaptive-bump", (fun states -> states |> List.exists (fun state -> state.WarmTarget = TargetWarm && state.EnsureState = 0))
+          "ensure-warm", (fun states -> states |> List.exists (fun state -> state.EnsureState = 2 && state.Warm = MaxWarm))
+          "adaptive-bump", (fun states -> states |> List.exists (fun state -> state.WarmTarget = MaxWarm && state.EnsureState = 0))
           "adaptive-decay",
           (fun states ->
               states
@@ -737,7 +736,18 @@ type FormalTraceReplayTests() =
         let processState = ProcessStateGate("fsion-formal-pool-" + Guid.NewGuid().ToString("N"))
         let snapshot = captureGlobalState()
         let cleaner = SessionCleaner(creationGate, processState, snapshot, (fun () -> true), 0.0, ignore)
-        let pool = SessionPool(Spec.Builtin, 1, false, None, creationGate, processState, cleaner, ref 0, ignore)
+        let pool =
+            SessionPool(
+                Spec.Builtin,
+                false,
+                None,
+                creationGate,
+                processState,
+                cleaner,
+                ref 0,
+                ignore,
+                WarmPoolPolicy.fixedDepth 1
+            )
         pool.StartBackgroundReplenisher()
         let waitUntil (context: string) (condition: unit -> bool) =
             let deadline = Environment.TickCount64 + 60000L
@@ -791,6 +801,103 @@ type FormalTraceReplayTests() =
             processState.AbortWedged()
             cleaner.DrainBlocking()
             tryDeleteDirectory tempDir
+
+    [<Fact>]
+    [<Trait("Category", "Formal")>]
+    member _.``SessionPool adaptive bump and idle decay conform to adaptive traces``() =
+        let traceDir = FormalModel.traceDirectory ()
+        let bumpTrace = FormalModel.loadTrace(Path.Combine(traceDir, "adaptive-bump.itf.json"))
+        let decayTrace = FormalModel.loadTrace(Path.Combine(traceDir, "adaptive-decay.itf.json"))
+
+        Assert.True(
+            bumpTrace
+            |> List.exists (fun state -> state.WarmTarget = FormalModel.MaxWarm && state.EnsureState = 0),
+            "adaptive-bump must model a pool-miss target bump without EnsureWarm"
+        )
+
+        Assert.True(
+            decayTrace
+            |> List.exists (fun state ->
+                state.EnsureState = 2
+                && state.WarmTarget = FormalModel.MaxWarm
+                && state.Warm = FormalModel.MaxWarm),
+            "adaptive-decay must reach the full adaptive target before idling"
+        )
+
+        Assert.True(
+            decayTrace
+            |> List.exists (fun state ->
+                state.EnsureState = 2
+                && state.WarmTarget = FormalModel.MinWarm
+                && state.Warm <= FormalModel.MinWarm),
+            "adaptive-decay must trim warm capacity back to the minimum target"
+        )
+
+        use creationGate = new SemaphoreSlim(1, 1)
+        let processState = ProcessStateGate("fsion-formal-adaptive-" + Guid.NewGuid().ToString("N"))
+        let snapshot = captureGlobalState ()
+        let cleaner = SessionCleaner(creationGate, processState, snapshot, (fun () -> true), 0.0, ignore)
+        let policy =
+            { MinDepth = FormalModel.MinWarm
+              MaxDepth = FormalModel.MaxWarm
+              IdleDecayMs = 250L }
+        let pool =
+            SessionPool(Spec.Builtin, false, None, creationGate, processState, cleaner, ref 0, ignore, policy)
+        pool.StartBackgroundReplenisher ()
+
+        let waitUntil (context: string) (condition: unit -> bool) =
+            let deadline = Environment.TickCount64 + 30000L
+            while not (condition ()) && Environment.TickCount64 < deadline do
+                Thread.Sleep 25
+            Assert.True(condition (), context)
+
+        let mutable first = None
+        try
+            waitUntil "the adaptive pool must reach its baseline warm count" (fun () -> pool.PoolCount() = FormalModel.MinWarm)
+            Assert.Equal(FormalModel.MinWarm, pool.TargetPoolSize)
+
+            let entered =
+                processState.Enter(
+                    Directory.GetCurrentDirectory(),
+                    environmentSnapshot (),
+                    false,
+                    Timeout.Infinite,
+                    CancellationToken.None
+                )
+            Assert.True(entered)
+            try
+                first <- Some(pool.Claim(Spec.Builtin, CancellationToken.None))
+                Assert.Equal(FormalModel.MinWarm, pool.TargetPoolSize)
+                use canceled = new CancellationTokenSource()
+                canceled.Cancel()
+                Assert.Throws<OperationCanceledException>(fun () ->
+                    pool.Claim(Spec.Builtin, canceled.Token) |> ignore) |> ignore
+            finally
+                processState.Exit()
+
+            Assert.Equal(FormalModel.MaxWarm, pool.TargetPoolSize)
+            match first with
+            | Some claimed ->
+                cleaner.Release claimed
+                first <- None
+            | None -> failwith "the baseline warm claim did not return a session"
+
+            pool.EnsureWarm Spec.Builtin
+            Assert.Equal(FormalModel.MaxWarm, pool.TargetPoolSize)
+            Assert.Equal(FormalModel.MaxWarm, pool.PoolCount())
+
+            waitUntil "idle decay must restore the minimum target and trim excess warm sessions" (fun () ->
+                pool.TargetPoolSize = FormalModel.MinWarm && pool.PoolCount() <= FormalModel.MinWarm)
+            Assert.Equal(FormalModel.MinWarm, pool.TargetPoolSize)
+            Assert.True(pool.PoolCount() <= FormalModel.MinWarm)
+            cleaner.DrainBlocking ()
+            Assert.Equal(0, cleaner.AliveDisposedCount())
+        finally
+            match first with
+            | Some claimed -> cleaner.Release claimed
+            | None -> ()
+            processState.AbortWedged ()
+            cleaner.DrainBlocking ()
 
     [<Fact>]
     [<Trait("Category", "Formal")>]

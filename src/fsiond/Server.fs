@@ -12,6 +12,7 @@ open Fsion.Ipc
 open Fsion.Protocol
 open Fsiond.Prelude
 open Fsiond.SessionHost
+open Fsiond.SessionPool
 open Fsiond.StreamSink
 
 [<NoComparison>]
@@ -22,6 +23,7 @@ type Options =
       TrimIdleMinutes: float
       Oneshot: bool
       PoolSize: int
+      WarmPolicy: WarmPoolPolicy
       LogPath: string option
       Prelude: Prelude.Spec }
 type [<NoEquality; NoComparison>] private Hooks =
@@ -554,6 +556,7 @@ let run (options: Options) (startListener: unit -> IListener) (releaseOwnership:
             { EndpointName = options.Endpoint.Name
               GenerationId = generationId
               PoolSize = options.PoolSize
+              WarmPolicy = options.WarmPolicy
               SessionTtlMinutes = options.SessionTtlMinutes
               TrimIdleMinutes = options.TrimIdleMinutes
               Oneshot = options.Oneshot

@@ -22,7 +22,7 @@ module reactor {
   pure val DONE_ABORTED = 12 pure val DONE_INVALID_CWD = 13 pure val DONE_NESTED = 14
   pure val CLAIM_WAIT = 15
   pure val BUDGET_INF = 0  pure val BUDGET_FULL = 1 pure val BUDGET_SHARED = 2
-  pure val MIN_WARM = 1 pure val MAX_WARM = 2 pure val TARGET_WARM = MAX_WARM
+  pure val MIN_WARM = 1 pure val MAX_WARM = 2
   pure val MAX_SESSIONS = 4
 
   pure def turns: Set[int] = 0.to(TURN_COUNT - 1)
@@ -607,14 +607,14 @@ module reactor {
     st' =
       st
         .with("warmTarget", MIN_WARM)
-        .with("warm", if (st.warm > MIN_WARM) MIN_WARM else st.warm),
+        .with("warm", if (st.warm > MIN_WARM) MIN_WARM else st.warm),   // mutant:decay-trim
   }
 
   action ensureOk = all {
     st.finished == 0,
     st.ensureState == 1,
     st.poolTag == st.demandedTag,   // mutant:ensure-tag
-    st.warm == TARGET_WARM,
+    st.warm == MAX_WARM,
     st' = st.with("ensureState", 2),
   }
   action ensureFailFast = all {
@@ -786,7 +786,6 @@ module reactor {
 
   val poolAccounting: bool = and {
     st.warm >= 0,
-    st.warm <= TARGET_WARM,
     st.sessionsCreated >= 0,
     st.sessionsCreated <= MAX_SESSIONS,
     st.sessionsCreated >= st.warm + st.claimers,
@@ -906,7 +905,7 @@ module reactor {
   // A claim pins the pool: the third activated spec is not trimmed until claims drain.
   val observeRetention: bool = st.slots == 3 and st.claimers > 0
 
-  val observeEnsureWarm: bool = st.ensureState == 2 and st.warm == TARGET_WARM
+  val observeEnsureWarm: bool = st.ensureState == 2 and st.warm == MAX_WARM
 
   // A cold pool miss raises the adaptive target to MAX_WARM without an EnsureWarm activation.
   val observeAdaptiveBump: bool = st.warmTarget == MAX_WARM and st.ensureState == 0

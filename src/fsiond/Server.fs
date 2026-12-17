@@ -12,7 +12,6 @@ open Fsion.Ipc
 open Fsion.Protocol
 open Fsiond.Prelude
 open Fsiond.SessionHost
-open Fsiond.SessionPool
 open Fsiond.StreamSink
 
 [<NoComparison>]

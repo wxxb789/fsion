@@ -240,7 +240,7 @@ def adaptive_burst(fsion_runner, data: dict, work_dir: Path, env: dict, timeout:
                 if metrics["poolWarm"] >= 1:
                     before = metrics
                     break
-            except (OSError, TimeoutError):
+            except (OSError, TimeoutError, EOFError, ValueError):
                 pass
             time.sleep(0.1)
         if before is None:

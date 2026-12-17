@@ -45,6 +45,7 @@ type SessionPool
     let coldClaims = ref 0
     let mutable warmTarget = minWarmDepth
     let mutable lastDemandMs = Environment.TickCount64
+    let mutable replenishCycles = 0L
 
     let createSession failedWarmOut spec =
         createWarmSession
@@ -407,6 +408,7 @@ type SessionPool
 
                 drainDiscarded ()
                 cleaner.DrainIfQuietOrCapped()
+            Interlocked.Increment(&replenishCycles) |> ignore
 
     member _.StartBackgroundReplenisher() =
         if not oneshot then
@@ -423,6 +425,9 @@ type SessionPool
     member _.TargetPoolSize = lock poolGate (fun () -> warmTarget)
 
     member _.MaxPoolSize = maxWarmDepth
+
+    /// Completed background replenisher iterations; testable view for deterministic decay/cleanup sync.
+    member _.ReplenisherCycles = Volatile.Read(&replenishCycles)
 
     member _.ColdClaims = coldClaims.Value
 

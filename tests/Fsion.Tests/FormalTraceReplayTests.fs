@@ -671,6 +671,13 @@ module private FormalModel =
         finally
             remove saved
             failIfAttached 0 "finally must detach the replayed handler"
+
+let private waitUntil (context: string) (condition: unit -> bool) =
+    let deadline = Environment.TickCount64 + 60000L
+    while not (condition ()) && Environment.TickCount64 < deadline do
+        Thread.Sleep 10
+    Assert.True(condition (), context)
+
 [<Collection("Serial")>]
 
 type FormalTraceReplayTests() =
@@ -749,11 +756,6 @@ type FormalTraceReplayTests() =
                 WarmPoolPolicy.fixedDepth 1
             )
         pool.StartBackgroundReplenisher()
-        let waitUntil (context: string) (condition: unit -> bool) =
-            let deadline = Environment.TickCount64 + 60000L
-            while not (condition ()) && Environment.TickCount64 < deadline do
-                Thread.Sleep 10
-            Assert.True(condition (), context)
         let tempDir = createTempDir "formal-prelude"
         let preludePath = Path.Combine(tempDir, "prelude-1.fsx")
         let secondPath = Path.Combine(tempDir, "prelude-2.fsx")
@@ -840,16 +842,10 @@ type FormalTraceReplayTests() =
         let policy =
             { MinDepth = FormalModel.MinWarm
               MaxDepth = FormalModel.MaxWarm
-              IdleDecayMs = 250L }
+              IdleDecayMs = 1000L }
         let pool =
             SessionPool(Spec.Builtin, false, None, creationGate, processState, cleaner, ref 0, ignore, policy)
         pool.StartBackgroundReplenisher ()
-
-        let waitUntil (context: string) (condition: unit -> bool) =
-            let deadline = Environment.TickCount64 + 30000L
-            while not (condition ()) && Environment.TickCount64 < deadline do
-                Thread.Sleep 25
-            Assert.True(condition (), context)
 
         let mutable first = None
         try
@@ -890,6 +886,9 @@ type FormalTraceReplayTests() =
                 pool.TargetPoolSize = FormalModel.MinWarm && pool.PoolCount() <= FormalModel.MinWarm)
             Assert.Equal(FormalModel.MinWarm, pool.TargetPoolSize)
             Assert.True(pool.PoolCount() <= FormalModel.MinWarm)
+            let decayCycle = pool.ReplenisherCycles
+            waitUntil "the replenisher must finish its post-decay cleanup cycle" (fun () ->
+                pool.ReplenisherCycles > decayCycle)
             cleaner.DrainBlocking ()
             Assert.Equal(0, cleaner.AliveDisposedCount())
         finally

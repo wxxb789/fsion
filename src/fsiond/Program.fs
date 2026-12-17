@@ -11,7 +11,6 @@ open Fsiond.Ambient
 open Fsiond.Prelude
 open Fsiond.RuntimeGuards
 open Fsiond.Server
-open Fsiond.SessionPool
 
 [<NoComparison>]
 type private Options =

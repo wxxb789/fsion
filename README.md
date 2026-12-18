@@ -28,7 +28,7 @@ fsion path/to/script.fsx
 ```
 
 `mise` selects the canonical-RID release asset (`win`/`osx`/`linux`, `x64`/`arm64`); pin a
-version with `mise use -g github:wxxb789/fsion@0.2.0`.
+version with `mise use -g github:wxxb789/fsion@0.3.0`.
 
 ### Verified installer scripts
 
@@ -66,7 +66,7 @@ a symlink (Homebrew/mise/`~/.local/bin` style). Set `FSIOND_PATH` only to overri
 ```yaml
 - uses: wxxb789/fsion/.github/actions/setup-fsion@<pinned-sha>
   with:
-    version: 0.2.0   # or omit / "latest"
+    version: 0.3.0   # or omit / "latest"
 - run: fsion -e 'printfn "hello from CI"'
 ```
 
@@ -89,8 +89,7 @@ Windows `win-x64` (`net10.0`) Goal 0015 / v0.3.0 development benchmark on 2026-1
 interleaved rounds per workload after three warmups (`--phase-samples 12`). Every round
 generated fresh F# / TS / JS / Python / PowerShell source and verified byte-identical stdout
 across all seven runners (`fsion`, `dotnet-fsi`, `bun` 1.4.5, `node` 26.15.0, `python` 3.12.10,
-`pwsh` 7.7.1, `powershell` 5.1). The `fsion --version` string remains `0.2.0` until the v0.3.0
-release tag is cut.
+`pwsh` 7.7.1, `powershell` 5.1).
 
 | Workload | `fsion` median | `bun` | `node` | `python` | `powershell` 5.1 | `pwsh` 7.7.1 | `dotnet fsi` | `fsion` speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|---|

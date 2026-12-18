@@ -13,8 +13,8 @@ and hook snapshot bookkeeping, measure the shipped v0.3.0 behavior instead of re
 numbers, and give coding agents and new users a direct entry point through an installable Agent
 Skill and an accurate README.
 
-Read [Core Design](../core-design.md), [Runtime Invariants](../runtime-invariants.md),
-[Converged Specification](../specs/2026-11-22-fsion-core-design.md), and the repository / goal
+Read [Core Design](../../core-design.md), [Runtime Invariants](../../runtime-invariants.md),
+[Converged Specification](../../specs/2026-11-22-fsion-core-design.md), and the repository / goal
 agent instructions. Preserve the zero-CRT Zig client, 100% F# daemon, private IPC, hot-path
 latency budget, public semantics, protocol parity, repository gate, archived contracts, and
 historical evidence.

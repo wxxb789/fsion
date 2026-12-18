@@ -6,16 +6,12 @@ Read [Core Design](../core-design.md) for enduring architectural invariants and 
 
 ## Lifecycle Convention
 
-- **Active queue**: `0015` (adaptive `SessionPool` sizing, hot-path zero-alloc polish, honest 2026 v0.3.0 benchmarks, Agent Skill, and README positioning).
+- **Active queue**: none.
 - **Archive**: Once a goal's outcome is accepted, move the completed goal file into `docs/goals/archive/` (adjusting relative links for the `archive/` directory depth only). Never rewrite archived contracts (exceptions: owner-authorized privacy/security redaction or relative-link repair, preserving all scope, completion criteria, and measurements verbatim).
 
 ## Active Series
 
-Active: [0015-adaptive-pool-hotpath-benchmarks-and-agent-skill.md](0015-adaptive-pool-hotpath-benchmarks-and-agent-skill.md)
-(bounded adaptive `SessionPool` warm depth with idle decay and `FSION_WARM_DEPTH` pinning plus
-formal alignment, single-pass diagnostic/output handling in `FsiEvaluator`, a 13-slot bitmask
-`GlobalHooks` layout, honest v0.3.0 benchmarks, an installable fsion Agent Skill, and README
-positioning on the merged `main` after Goals `0013` and `0014`).
+None. The v0.3.0 series (`0013`–`0015`) is completed and archived below.
 
 The archived Quint series was deliberately contractive: `0011` covered in-process reactor admission and pool ownership, while `0012` covered cross-process endpoint, multiplexed IPC and generation recovery on the harness established by `0011`. Do not add a third goal just to track implementation work. GC, weak-reference and handle cleanup remain covered by `SessionTests`, `IsolationTests` and `StateGuardTests` rather than a separate formal goal. The series is grounded in the [runtime invariants](../runtime-invariants.md) after the Seams A–D remediation, including ALC-scoped hook ownership, taint retirement, startup leases and multiplexed connections. Goal number `0010` is reserved for the existing [unified Zig client benchmark evidence](../evidence/0010-benchmark-report.md); no missing historical goal contract is invented.
 
@@ -23,6 +19,7 @@ The archived Quint series was deliberately contractive: `0011` covered in-proces
 
 | Goal | Status | Prerequisite | Intended Outcome |
 |---|---|---|---|
+| [0015-adaptive-pool-hotpath-benchmarks-and-agent-skill.md](archive/0015-adaptive-pool-hotpath-benchmarks-and-agent-skill.md) | Completed (merged `c7d9a4f`) | `0014` | Bounded adaptive `SessionPool` warm depth with idle decay and `FSION_WARM_DEPTH` pinning, single-pass span-based `FsiEvaluator`/`RunTextWriter` handling and a 13-slot bitmask `GlobalHooks`, honest v0.3.0 benchmarks, an installable Agent Skill, and README positioning |
 | [0014-agent-batch-safety-streaming-v8-and-load-graph.md](archive/0014-agent-batch-safety-streaming-v8-and-load-graph.md) | Completed (merged `5c6f081`) | `0013` | Opt-in non-replayable `batch` items with `outcomeUnknown`, Protocol v8 live `stdout`/`stderr` streaming with pooled frame buffers and lazy stdin, transitive `#load` prelude hashing, the FCS reflection canary, and Native Assets NuGet coverage |
 | [0013-zero-friction-install-and-fsi-cli-dropin.md](archive/0013-zero-friction-install-and-fsi-cli-dropin.md) | Completed (merged `7e28cd9`) | `0012` | Verified distribution/installers, runtime roll-forward, POSIX symlink daemon discovery, `dotnet fsi` CLI drop-in flags, `--check`, and lightweight `daemon status --json` / `doctor` |
 | [0001-native-cli-and-warm-reactor-slice.md](archive/0001-native-cli-and-warm-reactor-slice.md) | Completed | None | 100% F# (`net10.0;net11.0`) NativeAOT `fsion` thin client + auto-started `fsiond` in-memory reactor over private local IPC with `dotnet fsi` output/exit parity |
@@ -37,4 +34,4 @@ The archived Quint series was deliberately contractive: `0011` covered in-proces
 | [0011-quint-reactor-admission-and-pool.md](archive/0011-quint-reactor-admission-and-pool.md) | Completed | None | Executable Quint model (TLC 15.7M distinct states, 11 witnesses, 9 mutants) and thin ITF conformance replay for hook isolation, ProcessStateGate epochs, SessionPool publication/retention and named-session turn ownership |
 | [0012-quint-endpoint-lifecycle-and-ipc-recovery.md](archive/0012-quint-endpoint-lifecycle-and-ipc-recovery.md) | Completed | `0011` | Executable Quint endpoint model (TLC 1.89M distinct states, 29 witnesses, 19 mutants) and thin ITF conformance replay for cold-start leases, endpoint ownership and retirement, generation tombstones, multiplexed IPC and batch reconnect |
 
-Evidence: [../evidence/0001-evidence.md](../evidence/0001-evidence.md), [../evidence/0002-evidence.md](../evidence/0002-evidence.md), [../evidence/0003-evidence.md](../evidence/0003-evidence.md), [../evidence/0004-evidence.md](../evidence/0004-evidence.md), [../evidence/0005-evidence.md](../evidence/0005-evidence.md), [../evidence/0006-evidence.md](../evidence/0006-evidence.md), [../evidence/0007-evidence.md](../evidence/0007-evidence.md), [../evidence/0008-evidence.md](../evidence/0008-evidence.md), [../evidence/0009-evidence.md](../evidence/0009-evidence.md), [../evidence/0011-formal-verification.md](../evidence/0011-formal-verification.md), [../evidence/0012-formal-verification.md](../evidence/0012-formal-verification.md), [../evidence/0013-evidence.md](../evidence/0013-evidence.md), [../evidence/0014-evidence.md](../evidence/0014-evidence.md).
+Evidence: [../evidence/0001-evidence.md](../evidence/0001-evidence.md), [../evidence/0002-evidence.md](../evidence/0002-evidence.md), [../evidence/0003-evidence.md](../evidence/0003-evidence.md), [../evidence/0004-evidence.md](../evidence/0004-evidence.md), [../evidence/0005-evidence.md](../evidence/0005-evidence.md), [../evidence/0006-evidence.md](../evidence/0006-evidence.md), [../evidence/0007-evidence.md](../evidence/0007-evidence.md), [../evidence/0008-evidence.md](../evidence/0008-evidence.md), [../evidence/0009-evidence.md](../evidence/0009-evidence.md), [../evidence/0011-formal-verification.md](../evidence/0011-formal-verification.md), [../evidence/0012-formal-verification.md](../evidence/0012-formal-verification.md), [../evidence/0013-evidence.md](../evidence/0013-evidence.md), [../evidence/0014-evidence.md](../evidence/0014-evidence.md), [../evidence/0015-evidence.md](../evidence/0015-evidence.md).

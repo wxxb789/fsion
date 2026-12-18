@@ -5,6 +5,22 @@ All notable changes to **fsion** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-18
+
+### Added
+- **Zero-friction distribution & installers**: verified `scripts/install.sh` (Linux/macOS) and `scripts/install.ps1` (Windows) with SHA-256 verification against `SHA256SUMS.txt`, `mise` installation (`mise use -g github:wxxb789/fsion`), the composite `.github/actions/setup-fsion` GitHub Action, `win-arm64` and `linux-arm64` release bundles, and an isolated real-archive packaging smoke test from a fresh temporary directory outside the repository without `FSIOND_PATH` or repository path dependencies.
+- **`dotnet fsi` CLI drop-in and `--check`**: drop-in flags (`-d:`/`--define:` repeatable conditional defines applied to execution and `--check` and restored afterwards, `--exec`, `--quiet`, `--nologo`, and `--` script-argument pass-through), `fsion --check [--json]` FCS typecheck-only lane with no execution and compiler diagnostics, and lightweight `daemon status --json` / `daemon doctor [--json]` introspection that never triggers `SessionHost.Metrics()`, pool refill, or forced GC.
+- **Protocol v8 live output streaming**: default plain `stdout`/`stderr` streaming with `StdoutChunk`/`StderrChunk` frames, `ArrayPool<byte>` frame buffers, byte-budget progress-based drain backpressure, and lazy stdin forwarding (`PullStdinStream` allocated only on the first actual read); `--json` and `batch` remain buffered.
+- **Batch outcome safety**: opt-in non-replayable items via `"replayable": false` or `batch --no-retry`, reporting `outcomeUnknown` instead of silently replaying after post-dispatch transport loss; incremental linear NDJSON scanning in `StdinLineReader` and rejection of unknown flags/item keys.
+- **Transitive prelude graph hashing and runtime guards**: `#load`/`#I` dependency graph hashing parsed through the `FSharp.Compiler.Service` AST for automatic warm-pool and NuGet-cache refresh on transitive edits; startup FCS reflection canary in `RuntimeGuards`; Native Assets NuGet cache tests on Windows, Linux, and macOS.
+- **Bounded adaptive `SessionPool` and formal verification**: adaptive warm-depth scaling on misses with idle decay (`FSION_WARM_DEPTH` pin, `FSION_MAX_WARM_DEPTH` cap, `FSION_WARM_DECAY_MS` cooldown, all clamped to `--pool-size`), additive v8+ `warmTarget`/`warmMax` status fields in `daemon status --json` and plain status, updated `specs/quint/reactor.qnt` (TLC 20.1M distinct states, 13 witnesses, 11 mutants, real adaptive `SessionPool` conformance replay) and `specs/quint/endpoint.qnt` (32 witnesses, 22 mutants).
+- **Agent Skill and 2026 benchmark suite**: installable `skills/fsion/SKILL.md`, benchmark harness extensions in `bench/bench_modes.py`, and the 2026 v0.3.0 evidence in `docs/evidence/0015-evidence.md`, `docs/evidence/0015-benchmark-report.md`, and `docs/evidence/0015-benchmark-results.json`.
+
+### Changed
+- **POSIX daemon discovery and runtime roll-forward**: symlinked `fsion` resolves its real executable path (`/proc/self/exe` on Linux, `realpath(3)` on macOS) to locate the sibling `fsiond`, and `fsiond` declares `<RollForward>Major</RollForward>`.
+- **Hot-path zero-allocation polish**: single-pass span-based diagnostics and output handling in `FsiEvaluator`/`RunTextWriter` with single output materialization, and a fixed 13-slot flat `HookSlot[]` + `uint16` active bitmask in `GlobalHooks`.
+- **Documentation**: updated `README.md` for v0.3.0 positioning, install quick start (`mise`, `install.sh`, `install.ps1`, `setup-fsion`), honest 2026 benchmark table, CLI/adaptive-pool/Agent Skill pointers, and boundary notes; install version pins remain `0.2.0` until the `v0.3.0` release assets exist.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added
@@ -31,5 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Initial public release of **fsion** (`fsion` zero-CRT Zig thin client + `fsiond` CoreCLR reactor daemon) with Windows, Linux, and macOS `net10.0` ReadyToRun bundles.
 
+[0.3.0]: https://github.com/wxxb789/fsion/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/wxxb789/fsion/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/wxxb789/fsion/releases/tag/v0.1.0

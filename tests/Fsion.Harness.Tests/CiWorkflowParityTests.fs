@@ -290,26 +290,25 @@ type CiWorkflowParityTests() =
         Assert.Contains("build", needs)
 
     [<Fact>]
-    member _.MatrixCoversThreeOperatingSystemsAndTwoFrameworks() =
+    member _.MatrixCoversWindowsAndLinuxOnBothFrameworks() =
         let root = workflow ()
 
         Assert.Equal<string list>(
-            [ "macos-latest"; "ubuntu-latest"; "windows-latest" ],
+            [ "ubuntu-latest"; "windows-latest" ],
             matrixValues root gateJobName "os" |> List.sort
         )
 
         Assert.Equal<string list>([ "net10.0"; "net11.0" ], matrixValues root gateJobName "tfm")
 
     [<Fact>]
-    member _.MatrixRunsFiveLegsAfterExcludingMacNet11() =
+    member _.MatrixRunsAllFourLegs() =
         let legs =
             effectiveMatrixLegs (workflow ()) gateJobName
             |> List.map (fun (os, tfm) -> os + " / " + tfm)
             |> List.sort
 
         Assert.Equal<string list>(
-            [ "macos-latest / net10.0"
-              "ubuntu-latest / net10.0"
+            [ "ubuntu-latest / net10.0"
               "ubuntu-latest / net11.0"
               "windows-latest / net10.0"
               "windows-latest / net11.0" ],

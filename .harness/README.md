@@ -1,7 +1,6 @@
 # .harness/ — fsion development harness
 
-Development-only F# harness (`IsPackable=false`). Root `build.fsx` (`<=30` LOC) is
-the single entrypoint delegating to `.harness/` modules.
+Development-only F# harness (`IsPackable=false`); root `build.fsx` (`<=30` LOC) delegates to these modules.
 
 ```bash
 dotnet fsi build.fsx -- gate [--framework all|net10.0|net11.0] [--filter <expr>] [--group <name>] [--json]
@@ -9,6 +8,7 @@ dotnet fsi build.fsx -- --list [--json]
 dotnet fsi build.fsx -- client --output <dir> [--framework net10.0|net11.0] [--runtime <rid>]
 dotnet fsi build.fsx -- package [--framework net10.0|net11.0] [--runtime <rid>] [--output <dir>] [--skip-smoke-test]
 dotnet fsi build.fsx -- formal
+dotnet fsi build.fsx -- bump-version patch|minor|major
 ```
 
 ## Layout
@@ -26,6 +26,7 @@ dotnet fsi build.fsx -- formal
 | `LocGuard.fs` | enforces `<= 1,000 LOC` cap on hand-written source files (skips generated/vendored/binary) |
 | `Test.fs`, `Gate.fs` | per-TFM `dotnet test --no-build`, check registry, human & `--json` (`schema_version: 1`) |
 | `Formal.fs` | pinned Quint + JDK 25 toolchain check, TLC model check, ITF reachability traces, mutation witnesses, ITF conformance replay |
+| `Version.fs` | `VERSION_STR` bump in `common.zig` for `version-bump.yml` |
 | `Package.fs`, `Cli.fs` | ReadyToRun host bundle, cross-arch archive legs, extracted-archive smoke test + `.harness/` exclusion; CLI dispatch |
 | `tests/Fsion.Harness.Tests` | xUnit harness tests + YamlDotNet CI-parity and SHA-pinning proofs |
 
@@ -74,6 +75,6 @@ never participates in the per-PR `gate` matrix.
   `.github/workflows/release.yml` calls it before publishing. It is intentionally outside the per-PR
   `gate` matrix; fast `Category=Formal` conformance tests still run inside the gate.
 - `CiWorkflowParityTests.fs` parses workflows with `YamlDotNet` to verify CI parity and SHA pins.
-- Non-harness scripts: `bench/*.py` are standalone benchmark harnesses (not part of the gate).
+- `bench/run-bench.fsx` (BenchmarkDotNet) is only typechecked by the gate; `no-python` keeps the repo F#-only.
 - Windows: argv-only spawns, `Kill(true)` process-tree timeout, MSBuild node-reuse guards,
   8.3 short-path canonicalization, and CWD-independent invocation from `$TEMP`.

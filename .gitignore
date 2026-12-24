@@ -9,9 +9,6 @@ BenchmarkDotNet.Artifacts/
 .ionide/
 *.suo
 *.user
-__pycache__/
-*.py[cod]
-.venv/
 bench/.work/
 .tmp-artifacts/
 local/

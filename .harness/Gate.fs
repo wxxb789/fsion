@@ -36,11 +36,13 @@ module Gate =
     let checks: CheckSpec list =
         [ { Id = "build"; Title = "Build solution (Release)"; Group = "build"; Required = true }
           { Id = "zig-client"; Title = "Build unified Zig native client"; Group = "build"; Required = true }
+          { Id = "bench-typecheck"; Title = "Typecheck F# benchmark scripts"; Group = "build"; Required = true }
           { Id = "product-tests"; Title = "Run Fsion.Tests black-box suite"; Group = "tests"; Required = true }
           { Id = "harness-tests"; Title = "Run Fsion.Harness.Tests suite"; Group = "tests"; Required = true }
           { Id = "line-endings"; Title = "Verify LF line endings"; Group = "hygiene"; Required = true }
           { Id = "lockfile-hygiene"; Title = "Verify lockfile and feed hygiene"; Group = "hygiene"; Required = true }
           { Id = "loc-guard"; Title = "Verify hand-written source files <= 1000 LOC"; Group = "hygiene"; Required = true }
+          { Id = "no-python"; Title = "Verify no Python sources (F# scripts only)"; Group = "hygiene"; Required = true }
           { Id = "secrets"; Title = "Scan working tree for secrets (gitleaks)"; Group = "hygiene"; Required = false } ]
 
     let groups: string list = [ "all"; "build"; "tests"; "hygiene" ]
@@ -66,6 +68,16 @@ module Gate =
 
     let harnessTestArguments (framework: string) : string list =
         Test.arguments Test.HarnessProject framework ""
+
+    let BenchEntrypoint = "bench/run-bench.fsx"
+
+    let benchTypecheckArguments: string list = [ "fsi"; "--typecheck-only"; BenchEntrypoint ]
+
+    /// Repository-relative paths of Python sources; harness, tests, and benchmarks are F# only.
+    let pythonSources (files: string seq) : string list =
+        files
+        |> Seq.filter (fun file -> file.EndsWith(".py", StringComparison.OrdinalIgnoreCase))
+        |> List.ofSeq
 
     let isCiEnvironment () : bool =
         let value = Environment.GetEnvironmentVariable "CI" |> Option.ofObj |> Option.defaultValue ""
@@ -280,6 +292,10 @@ module Gate =
 
                 Client.testProtocol repoRoot quiet |> ignore
                 Pass, String.concat ", " built, []
+            | "bench-typecheck" ->
+                match runCommand quiet repoRoot "dotnet" benchTypecheckArguments with
+                | Ok _ -> Pass, BenchEntrypoint, []
+                | Error(msg, lines) -> Fail, msg, lines
             | "product-tests" ->
                 let mutable failure: (string * string list) option = None
 
@@ -348,6 +364,15 @@ module Gate =
                 | Ok(_, findings) ->
                     let lines = findings |> List.map LocGuard.formatFinding |> List.truncate 25
                     Fail, sprintf "%d source file(s) exceed %d LOC" findings.Length LocGuard.HardCap, lines
+            | "no-python" ->
+                let files = Proc.runCaptureIn repoRoot "git" [ "ls-files"; "-co"; "--exclude-standard" ]
+
+                if files.ExitCode <> 0 then
+                    Fail, sprintf "git ls-files -co failed (%d)" files.ExitCode, Output.nonEmptyLines files.Stderr |> Array.toList
+                else
+                    match pythonSources (Output.nonEmptyLines files.Stdout) with
+                    | [] -> Pass, "no .py files", []
+                    | found -> Fail, sprintf "%d Python file(s); port them to F#" found.Length, found |> List.truncate 25
             | "secrets" ->
                 match Secrets.run repoRoot with
                 | Secrets.Pass detail -> Pass, detail, []

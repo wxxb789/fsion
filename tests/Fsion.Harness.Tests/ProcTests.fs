@@ -4,9 +4,32 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Text
+open System.Threading
+open System.Threading.Tasks
 open Xunit
 open Fsion.Harness
 open Fsion.Harness.Tests.Support
+
+// `dotnet fsi` is the portable child process: it is always present wherever the harness runs.
+let private writeScript (directory: string) (name: string) (lines: string list) : string =
+    let path = Path.Combine(directory, name)
+    File.WriteAllText(path, String.Join("\n", lines) + "\n")
+    path
+
+// A shell child that starts a long-lived grandchild sharing its stdout, records the grandchild
+// pid, then sleeps; shells start in well under a second even on a loaded host.
+let private spawnTreeCommand (pidFile: string) : string * string list =
+    if OperatingSystem.IsWindows() then
+        "powershell",
+        [ "-NoProfile"
+          "-NonInteractive"
+          "-Command"
+          "$p = Start-Process -FilePath ping -ArgumentList '-n','120','127.0.0.1' -NoNewWindow -PassThru; "
+          + sprintf "[IO.File]::WriteAllText('%s', [string]$p.Id); Start-Sleep -Seconds 60" (pidFile.Replace("'", "''")) ]
+    else
+        "sh", [ "-c"; "sleep 120 & echo $! > \"$0\"; sleep 60"; pidFile ]
+
+let private childTimeout = TimeSpan.FromSeconds 10.0
 
 type BoundedCaptureTests() =
     [<Fact>]
@@ -32,15 +55,16 @@ type BoundedCaptureTests() =
 
     [<Fact>]
     member _.ConcurrentStdoutAndStderrCaptureDoesNotDeadlockAndBoundsLargeOutput() =
-        let script =
-            "import sys\n"
-            + "sys.stdout.write('O' * 200000)\n"
-            + "sys.stderr.write('E' * 200000)\n"
-            + "sys.stdout.flush()\n"
-            + "sys.stderr.flush()\n"
+        use temp = new TempDirectory()
 
-        let python = if OperatingSystem.IsWindows() then "python" else "python3"
-        let res = Proc.runCaptureBounded 4096 repositoryRoot [] (Some(TimeSpan.FromSeconds 30.0)) python [ "-c"; script ]
+        let script =
+            writeScript
+                temp.Path
+                "flood.fsx"
+                [ "System.Console.Out.Write(System.String('O', 200000))"
+                  "System.Console.Error.Write(System.String('E', 200000))" ]
+
+        let res = Proc.runCaptureBounded 4096 temp.Path [] (Some(TimeSpan.FromSeconds 60.0)) "dotnet" [ "fsi"; script ]
         Assert.Equal(0, res.ExitCode)
         Assert.True res.Truncated
         Assert.Contains("bytes elided", res.Stdout)
@@ -49,29 +73,28 @@ type BoundedCaptureTests() =
     [<Fact>]
     member _.TimedOutChildTreeIsKilled() =
         use temp = new TempDirectory()
-        let childPidFile = Path.Combine(temp.Path, "grandchild.pid")
-        let python = if OperatingSystem.IsWindows() then "python" else "python3"
+        let structuredPidFile = Path.Combine(temp.Path, "grandchild.pid")
+        let throwingPidFile = Path.Combine(temp.Path, "grandchild2.pid")
 
-        let script =
-            "import pathlib, subprocess, sys, time\n"
-            + "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            + "pathlib.Path(sys.argv[1]).write_text(str(p.pid), encoding='utf-8')\n"
-            + "time.sleep(60)\n"
+        let structured =
+            Task.Run(fun () ->
+                let executable, arguments = spawnTreeCommand structuredPidFile
+                Proc.tryRunCaptureBounded Proc.MaxCaptureBytes temp.Path [] (Some childTimeout) executable arguments)
 
-        let timedResult =
-            Proc.tryRunCaptureBounded
-                Proc.MaxCaptureBytes
-                temp.Path
-                []
-                (Some(TimeSpan.FromSeconds 1.5))
-                python
-                [ "-c"; script; childPidFile ]
+        let throwing =
+            Task.Run(fun () ->
+                let executable, arguments = spawnTreeCommand throwingPidFile
+                Assert.Throws<Exception>(fun () ->
+                    Proc.runCapture temp.Path [] (Some childTimeout) executable arguments |> ignore))
 
+        let timedResult = structured.GetAwaiter().GetResult()
         Assert.True timedResult.TimedOut
         Assert.Equal(-1, timedResult.ExitCode)
+        Assert.Contains("timed out", throwing.GetAwaiter().GetResult().Message)
 
-        if File.Exists childPidFile then
-            let grandchildPid = int (File.ReadAllText(childPidFile).Trim())
+        for pidFile in [ structuredPidFile; throwingPidFile ] do
+            Assert.True(File.Exists pidFile, "the child script did not spawn its grandchild before the timeout")
+            let grandchildPid = int (File.ReadAllText(pidFile).Trim())
             let deadline = DateTime.UtcNow.AddSeconds 5.0
             let mutable stillAlive = true
 
@@ -79,34 +102,9 @@ type BoundedCaptureTests() =
                 try
                     use p = Process.GetProcessById grandchildPid
                     stillAlive <- not p.HasExited
-                    if stillAlive then System.Threading.Thread.Sleep 50
+                    if stillAlive then Thread.Sleep 50
                 with
                 | :? ArgumentException -> stillAlive <- false
                 | :? InvalidOperationException -> stillAlive <- false
 
-            Assert.False(stillAlive, sprintf "grandchild process %d survived tryRunCaptureBounded timeout kill" grandchildPid)
-
-        let childPidFile2 = Path.Combine(temp.Path, "grandchild2.pid")
-
-        let ex =
-            Assert.Throws<Exception>(fun () ->
-                Proc.runCapture temp.Path [] (Some(TimeSpan.FromSeconds 1.5)) python [ "-c"; script; childPidFile2 ]
-                |> ignore)
-
-        Assert.Contains("timed out", ex.Message)
-
-        if File.Exists childPidFile2 then
-            let grandchildPid = int (File.ReadAllText(childPidFile2).Trim())
-            let deadline = DateTime.UtcNow.AddSeconds 5.0
-            let mutable stillAlive = true
-
-            while stillAlive && DateTime.UtcNow < deadline do
-                try
-                    use p = Process.GetProcessById grandchildPid
-                    stillAlive <- not p.HasExited
-                    if stillAlive then System.Threading.Thread.Sleep 50
-                with
-                | :? ArgumentException -> stillAlive <- false
-                | :? InvalidOperationException -> stillAlive <- false
-
-            Assert.False(stillAlive, sprintf "grandchild process %d survived process-tree timeout kill" grandchildPid)
+            Assert.False(stillAlive, sprintf "grandchild process %d survived the timeout tree kill" grandchildPid)

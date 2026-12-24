@@ -15,6 +15,7 @@
 #load ".harness/Gate.fs"
 #load ".harness/Formal.fs"
 #load ".harness/Package.fs"
+#load ".harness/Version.fs"
 #load ".harness/Cli.fs"
 open System
 open Fsion.Harness

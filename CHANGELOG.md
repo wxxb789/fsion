@@ -5,6 +5,12 @@ All notable changes to **fsion** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Benchmark harness ported to F# + BenchmarkDotNet**: `bench/run-bench.py`, `bench_modes.py`, and `workloads.py` are replaced by `dotnet fsi bench/run-bench.fsx` (`Workloads`, `Measure`, `Latency`, `Modes`, `Report.fsx`). BenchmarkDotNet (`RunStrategy.Monitoring`, one fresh script per iteration with byte-exact stdout verification) drives the per-runner latency matrix and statistics; Argu parses flags; daemon metrics use the `#load`ed `Fsion.Protocol` sources. Cases now run sequentially per `(workload, runner)` instead of interleaved rounds, and results move to `schema: 3`.
+- **No Python anywhere**: `ProcTests` use shell children instead of `python`, `version-bump.yml` calls the new `dotnet fsi build.fsx -- bump-version patch|minor|major`, and the gate adds `bench-typecheck` and `no-python` checks.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

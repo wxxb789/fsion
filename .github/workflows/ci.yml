@@ -24,15 +24,11 @@ jobs:
       matrix:
         os:
           - windows-latest
-          - macos-latest
+          # macOS CI disabled 2026-12-24: GitHub-hosted macOS runner capacity; restore by reverting this line.
           - ubuntu-latest
         tfm:
           - net10.0
           - net11.0
-        exclude:
-          # macOS bills at 10x; net11.0 is covered by ubuntu and windows, macOS/Zig by net10.0.
-          - os: macos-latest
-            tfm: net11.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

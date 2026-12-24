@@ -328,12 +328,13 @@ The smoke test extracts the produced archive and asserts
 archive; it requires `--skip-smoke-test` because the bundle cannot execute on the other
 architecture. ReadyToRun applies to the host-architecture bundle only.
 
-### 3-OS CI
+### CI
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs one job per OS and TFM:
-Windows, macOS, and Linux each build, publish, and run correctness tests for `net10.0`
+Windows and Linux each build, publish, and run correctness tests for `net10.0`
 and `net11.0` in parallel. On each OS, only the `net10.0` job smoke-tests and uploads
 the distribution bundle plus the cross-architecture `win-arm64`/`linux-arm64` archives.
+The macOS CI leg is temporarily disabled; macOS release packaging is unchanged.
 The `gate` command:
 
 ```bash

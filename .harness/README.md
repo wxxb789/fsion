@@ -67,12 +67,12 @@ never participates in the per-PR `gate` matrix.
 ## CI Wiring & Platform Notes
 
 - `.github/workflows/ci.yml` runs `build.fsx -- gate --framework ${{ matrix.tfm }} --filter "Category!=Perf"`
-  across 3 OSes x 2 TFMs and `build.fsx -- package --framework net10.0`, with SHA-256-verified
+  on Windows and Linux for both TFMs and `build.fsx -- package --framework net10.0`, with SHA-256-verified
   `gitleaks 8.30.1` installed via `.github/actions/install-gitleaks` and 100% SHA-pinned actions.
 - `.github/workflows/formal.yml` is a manual `workflow_dispatch` / reusable `workflow_call` job on
   `ubuntu-latest`; it installs the pinned Quint and Temurin JDK 25 and runs `build.fsx -- formal`.
-  `.github/workflows/release.yml` calls it before publishing. It is intentionally outside the 3-OS x
-  2-TFM per-PR `gate` matrix; fast `Category=Formal` conformance tests still run inside the gate.
+  `.github/workflows/release.yml` calls it before publishing. It is intentionally outside the per-PR
+  `gate` matrix; fast `Category=Formal` conformance tests still run inside the gate.
 - `CiWorkflowParityTests.fs` parses workflows with `YamlDotNet` to verify CI parity and SHA pins.
 - Non-harness scripts: `bench/*.py` are standalone benchmark harnesses (not part of the gate).
 - Windows: argv-only spawns, `Kill(true)` process-tree timeout, MSBuild node-reuse guards,

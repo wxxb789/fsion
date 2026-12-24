@@ -250,3 +250,56 @@ type FormalHarnessTests() =
         let dup = spec + spec
         Assert.Throws<Exception>(fun () -> Formal.applyMutation dup "demo" "true" |> ignore)
         |> ignore
+
+type VersionBumpTests() =
+    [<Theory>]
+    [<InlineData("patch", "1.4.10")>]
+    [<InlineData("minor", "1.5.0")>]
+    [<InlineData("major", "2.0.0")>]
+    member _.BumpRewritesOnlyTheVersionLine(level: string, expected: string) =
+        let source = "const std = @import(\"std\");\npub const VERSION_STR = \"1.4.9\";\npub const OTHER = 1;\n"
+        let updated, version = Version.bumpSource level source
+        Assert.Equal(expected, version)
+        Assert.Equal(source.Replace("1.4.9", expected), updated)
+
+    [<Fact>]
+    member _.BumpRejectsMissingOrDuplicateVersionLines() =
+        Assert.ThrowsAny<Exception>(fun () -> Version.bumpSource "patch" "pub const X = 1;\n" |> ignore) |> ignore
+        let twice = "pub const VERSION_STR = \"1.0.0\";\npub const VERSION_STR = \"1.0.0\";\n"
+        Assert.ThrowsAny<Exception>(fun () -> Version.bumpSource "patch" twice |> ignore) |> ignore
+
+    [<Fact>]
+    member _.RepositoryVersionLineIsBumpable() =
+        let source = File.ReadAllText(Path.Combine(repositoryRoot, Version.SourcePath))
+        let _, version = Version.bumpSource "patch" source
+        Assert.Matches(@"^\d+\.\d+\.\d+$", version)
+
+    [<Fact>]
+    member _.BumpVersionCommandRequiresOneKnownLevel() =
+        match Cli.parse [| "bump-version"; "minor" |] with
+        | Cli.Parsed(Cli.BumpVersionCommand "minor") -> ()
+        | other -> failwithf "unexpected parse result: %A" other
+
+        for argv in [ [| "bump-version" |]; [| "bump-version"; "huge" |]; [| "bump-version"; "patch"; "minor" |] ] do
+            match Cli.parse argv with
+            | Cli.UsageError(Some message) -> Assert.Contains("bump-version", message)
+            | other -> failwithf "unexpected parse result for %A: %A" argv other
+
+type ScriptPolicyTests() =
+    [<Fact>]
+    member _.PythonSourcesAreDetectedCaseInsensitively() =
+        Assert.Equal<string list>(
+            [ "bench/run.py"; "tools/X.PY" ],
+            Gate.pythonSources [ "bench/run.py"; "bench/run-bench.fsx"; "tools/X.PY"; "py/readme.md"; "a.pyc.txt" ]
+        )
+
+    [<Fact>]
+    member _.BenchTypecheckRunsTheEntrypointWithoutExecutingIt() =
+        Assert.Equal<string list>([ "fsi"; "--typecheck-only"; "bench/run-bench.fsx" ], Gate.benchTypecheckArguments)
+        Assert.True(File.Exists(Path.Combine(repositoryRoot, Gate.BenchEntrypoint)))
+
+    [<Fact>]
+    member _.RepositoryHasNoPythonSources() =
+        let files = Support.run repositoryRoot "git" [ "ls-files"; "-co"; "--exclude-standard" ]
+        Assert.Equal(0, files.ExitCode)
+        Assert.Empty(Gate.pythonSources (Output.nonEmptyLines files.Stdout))

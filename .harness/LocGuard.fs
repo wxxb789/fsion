@@ -23,7 +23,6 @@ module LocGuard =
               ".fsx"
               ".cs"
               ".zig"
-              ".py"
               ".qnt"
               ".ts"
               ".js"

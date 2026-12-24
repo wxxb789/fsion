@@ -113,8 +113,10 @@ carried 12 fresh `typical` NDJSON items in **416.4 ms** total (34.7 ms mean wall
 versus 709.8 ms for 12 separate `fsion` CLI invocations (55.0 ms median) and 21,976.1 ms for 12
 `dotnet fsi` CLI invocations (1,810.1 ms median); `batch` is buffered NDJSON, not live streaming.
 
-After the build and test gate has finished, run `python bench/run-bench.py --phase-samples 12`
-from the repository root. It writes `docs/evidence/0015-benchmark-report.md` and
+After the build and test gate has finished, run `dotnet fsi bench/run-bench.fsx --phase-samples 12`
+(from any directory). BenchmarkDotNet drives the per-runner latency matrix
+(`RunStrategy.Monitoring`, one fresh script per iteration); the F# harness adds the burst, batch,
+adaptive-pool, and phase modes. It writes `docs/evidence/0015-benchmark-report.md` and
 `0015-benchmark-results.json`; exit 0 means the run completed and stdout parity held across all
 discovered runners (non-Windows hosts automatically skip Windows PowerShell 5.1). Never run the
 benchmark concurrently with the test suite.
@@ -364,7 +366,7 @@ to run only that comparison.
 | `scripts/` | Verified end-user installers (`install.sh`, `install.ps1`) |
 | `tests/Fsion.Tests` | Black-box tests driving the built `fsion` over real IPC against `dotnet fsi` |
 | `tests/Fsion.Harness.Tests` | Unit tests for the build harness plus the real-YAML `ci.yml` parity proof |
-| `bench/` | Interleaved unseen-script benchmark (`run-bench.py`, `data.json`) |
+| `bench/` | BenchmarkDotNet unseen-script benchmark in F# scripts (`run-bench.fsx`, `data.json`) |
 | `skills/fsion/` | Installable Agent Skill for coding agents (`SKILL.md`) |
 | `.harness/` | F# harness modules behind the entrypoint (see [`.harness/README.md`](.harness/README.md)) |
 | `build.fsx` | Thin dispatcher for `dotnet fsi build.fsx -- gate\|client\|package` |

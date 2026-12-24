@@ -46,48 +46,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 11.0.x
+
       - name: Bump VERSION_STR
         id: version
         env:
           BUMP: ${{ inputs.bump }}
-        run: |
-          python3 - <<'PY'
-          import os, pathlib, re
-
-          path = pathlib.Path("src/fsion-client/common.zig")
-          text = path.read_text(encoding="utf-8")
-          m = re.search(r'^pub const VERSION_STR = "(\d+)\.(\d+)\.(\d+)";$', text, re.MULTILINE)
-          if not m:
-              raise SystemExit("could not find semver VERSION_STR in src/fsion-client/common.zig")
-          major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
-          bump = os.environ["BUMP"]
-          if bump == "patch":
-              patch += 1
-          elif bump == "minor":
-              minor += 1
-              patch = 0
-          elif bump == "major":
-              major += 1
-              minor = 0
-              patch = 0
-          else:
-              raise SystemExit(f"unsupported bump: {bump}")
-
-          new_ver = f"{major}.{minor}.{patch}"
-          updated = re.sub(
-              r'^pub const VERSION_STR = "\d+\.\d+\.\d+";$',
-              f'pub const VERSION_STR = "{new_ver}";',
-              text,
-              count=1,
-              flags=re.MULTILINE,
-          )
-          assert "\r" not in updated
-          path.write_text(updated, encoding="utf-8", newline="\n")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"version={new_ver}\n")
-              out.write(f"tag=v{new_ver}\n")
-          print(f"Bumped VERSION_STR to {new_ver}")
-          PY
+        run: dotnet fsi build.fsx -- bump-version "$BUMP"
 
       - name: Commit, tag, and push atomically
         env:

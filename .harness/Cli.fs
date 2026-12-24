@@ -11,6 +11,7 @@ module Cli =
         | ClientCommand of output: string * framework: string * runtime: string * protocolAssembly: string option
         | PackageCommand of framework: string * runtime: string * output: string * skipSmokeTest: bool
         | FormalCommand
+        | BumpVersionCommand of level: string
 
     type ParseResult =
         | Parsed of Command
@@ -24,6 +25,7 @@ module Cli =
         writer.WriteLine "  dotnet fsi build.fsx -- client --output <dir> [--framework net10.0|net11.0] [--runtime <rid>] [--protocol-assembly <path>]"
         writer.WriteLine "  dotnet fsi build.fsx -- package [--framework net10.0|net11.0] [--runtime <rid>] [--output <dir>] [--skip-smoke-test]"
         writer.WriteLine "  dotnet fsi build.fsx -- formal"
+        writer.WriteLine "  dotnet fsi build.fsx -- bump-version patch|minor|major"
 
     let private isSupportedFramework (framework: string) : bool =
         framework = "net10.0" || framework = "net11.0"
@@ -54,6 +56,10 @@ module Cli =
                 | [||] -> Parsed(ListCommand false)
                 | [| "--json" |] -> Parsed(ListCommand true)
                 | extra -> UsageError(Some("unknown option: " + extra.[0]))
+            elif command = "bump-version" then
+                match arguments |> Array.skip 1 with
+                | [| level |] when Version.isLevel level -> Parsed(BumpVersionCommand level)
+                | _ -> UsageError(Some "bump-version requires exactly one of: patch, minor, major")
             else
                 let isGateLike = command = "gate" || command = "check"
                 let mutable framework = if isGateLike then "all" else "net10.0"
@@ -177,3 +183,4 @@ module Cli =
                 Package.run (Repo.repoRoot ()) runtime framework outputDirectory skipSmokeTest
                 0
             | FormalCommand -> Formal.run (Repo.repoRoot ())
+            | BumpVersionCommand level -> Version.run (Repo.repoRoot ()) level

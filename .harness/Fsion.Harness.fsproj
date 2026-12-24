@@ -21,6 +21,7 @@
     <Compile Include="Gate.fs" />
     <Compile Include="Formal.fs" />
     <Compile Include="Package.fs" />
+    <Compile Include="Version.fs" />
     <Compile Include="Cli.fs" />
   </ItemGroup>
 
